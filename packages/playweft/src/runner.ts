@@ -1633,6 +1633,7 @@ async function executeWorkUnitInLanes(
       }
       if (needReplace) {
         if (hops >= 3) {
+          lane.terminateHard();
           const remaining = initialHookKeys.slice(i + 1);
           if (remaining.length > 0) {
             firstErr ??= `Emergency cleanup hop limit exceeded; skipped remaining hooks [${remaining.join(", ")}]`;
@@ -1644,6 +1645,20 @@ async function executeWorkUnitInLanes(
       }
     }
     return { lane, error: firstErr };
+  };
+
+  const runPendingAfterAllOnLane = async (
+    lane: TerminableWorkerLane,
+    t: CollectedTest,
+    attempt: number,
+    pendingIds: number[],
+  ): Promise<string | null> => {
+    if (pendingIds.length === 0) return null;
+    const toRun = pendingIds.splice(0);
+    if (lane.quarantined) {
+      return `Emergency cleanup replacement budget exhausted; abandoned pending afterAll for suites [${toRun.join(", ")}]`;
+    }
+    return lane.runAfterAllForSuites(t.file, toRun, unit.projectName, unit.projectTimeout);
   };
 
   if (unit.serialGroup) {
@@ -1759,19 +1774,16 @@ async function executeWorkUnitInLanes(
               reportCleanupFailure(t, attempt, aeRes.error);
             }
           }
-          if (scopePendingAfterAllSuiteIds.length > 0) {
-            const toRun = scopePendingAfterAllSuiteIds.splice(0);
-            const aaErr = await freshLane.runAfterAllForSuites(
-              t.file,
-              toRun,
-              unit.projectName,
-              unit.projectTimeout,
-            );
-            if (aaErr) {
-              groupFailed = true;
-              hadGroupCleanupFailure = true;
-              reportCleanupFailure(t, attempt, aaErr);
-            }
+          const aaErr = await runPendingAfterAllOnLane(
+            freshLane,
+            t,
+            attempt,
+            scopePendingAfterAllSuiteIds,
+          );
+          if (aaErr) {
+            groupFailed = true;
+            hadGroupCleanupFailure = true;
+            reportCleanupFailure(t, attempt, aaErr);
           }
         }
       }
@@ -1941,18 +1953,15 @@ async function executeWorkUnitInLanes(
               reportCleanupFailure(t, attempt, aeRes.error);
             }
           }
-          if (scopePendingAfterAllSuiteIds.length > 0) {
-            const toRun = scopePendingAfterAllSuiteIds.splice(0);
-            const aaErr = await freshLane.runAfterAllForSuites(
-              t.file,
-              toRun,
-              unit.projectName,
-              unit.projectTimeout,
-            );
-            if (aaErr) {
-              hadTestCleanupFailure = true;
-              reportCleanupFailure(t, attempt, aaErr);
-            }
+          const aaErr = await runPendingAfterAllOnLane(
+            freshLane,
+            t,
+            attempt,
+            scopePendingAfterAllSuiteIds,
+          );
+          if (aaErr) {
+            hadTestCleanupFailure = true;
+            reportCleanupFailure(t, attempt, aaErr);
           }
         } else {
           curLane.terminateHard();
