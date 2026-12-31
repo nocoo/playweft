@@ -92,6 +92,7 @@ export type LaneResponse =
       needsAfterEach?: boolean;
       pendingAfterAllSuiteIds?: number[];
       pendingAfterEachKeys?: string[];
+      indeterminateHook?: string | null;
       diagnostics: Array<Record<string, unknown>>;
     }
   | {
@@ -192,6 +193,7 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
             .filter((s) => s.afterAll.length > 0)
             .map((s) => s.suiteId);
           let lastPendingAfterEachKeys: string[] = [];
+          let lastIndeterminateHook: string | null = null;
           const outcome = await executeSingleCaseInLane(
             target,
             msg.unit,
@@ -217,6 +219,7 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
             (update) => {
               lastPendingAfterAllSuiteIds = update.pendingAfterAllSuiteIds;
               lastPendingAfterEachKeys = update.pendingAfterEachKeys;
+              lastIndeterminateHook = update.indeterminateHook;
               postMessage({
                 type: "lifecycle_update",
                 reqId: msg.reqId,
@@ -234,6 +237,7 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
             needsAfterEach,
             pendingAfterAllSuiteIds: lastPendingAfterAllSuiteIds,
             pendingAfterEachKeys: lastPendingAfterEachKeys,
+            indeterminateHook: lastIndeterminateHook,
             diagnostics,
           });
           break;

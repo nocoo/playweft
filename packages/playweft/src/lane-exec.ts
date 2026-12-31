@@ -623,9 +623,12 @@ export async function executeSingleCaseInLane(
       }
     } else {
       // Cooperative completion or failure: run `afterEach` & fixture teardowns with bounded deadlines (`P1-12`)
-      // and emit per-hook checkpoints (`R6-P1-03`) so hard termination never replays completed hooks.
+      // and emit per-hook checkpoints (`R6-P1-03` & `R7-P1-03`). Only mark a hook completed after its actual
+      // promise settles; on teardown timeout, preserve `indeterminateHook`, stop running further cleanup in
+      // this poisoned isolate, and hand genuinely unstarted hooks to the clean replacement lane!
+      let afterEachPoisoned = false;
       if (enteredTestLifecycle) {
-        for (const s of [...t.suiteChain].reverse()) {
+        outerAfterEach: for (const s of [...t.suiteChain].reverse()) {
           for (let j = 0; j < s.afterEach.length; j++) {
             const hook = s.afterEach[j]!;
             const hookKey = `${s.suiteId}:${j}`;
@@ -634,39 +637,58 @@ export async function executeSingleCaseInLane(
               pendingAfterEachKeys: [...remainingAfterEachKeys],
               indeterminateHook: hookKey,
             });
+            let hookSettled = false;
+            const hookPromise = (async () => {
+              await prepareFixturesForFn(hook);
+              await hook(resolvedFixtures, testInfo);
+            })();
+            void hookPromise.then(
+              () => {
+                hookSettled = true;
+              },
+              () => {
+                hookSettled = true;
+              },
+            );
             try {
-              await withBoundedTeardown(
-                (async () => {
-                  await prepareFixturesForFn(hook);
-                  await hook(resolvedFixtures, testInfo);
-                })(),
-                TEARDOWN_TIMEOUT_MS,
-                "afterEach hook",
-              );
+              await withBoundedTeardown(hookPromise, TEARDOWN_TIMEOUT_MS, "afterEach hook");
             } catch (aeErr) {
               cleanupErrors.push(aeErr);
-              if (aeErr instanceof Error && aeErr.message.includes("timed out after")) {
+              if (!hookSettled) {
                 slot.quarantined = true;
+                afterEachPoisoned = true;
+                remainingAfterEachKeys = remainingAfterEachKeys.filter((k) => k !== hookKey);
+                onLifecycleUpdate?.({
+                  pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
+                  pendingAfterEachKeys: [...remainingAfterEachKeys],
+                  indeterminateHook: hookKey,
+                });
+                if (remainingAfterEachKeys.length > 0) {
+                  onNeedsExternalAfterEach?.();
+                }
+                break outerAfterEach;
               }
-            } finally {
-              remainingAfterEachKeys = remainingAfterEachKeys.filter((k) => k !== hookKey);
-              onLifecycleUpdate?.({
-                pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
-                pendingAfterEachKeys: [...remainingAfterEachKeys],
-                indeterminateHook: null,
-              });
             }
+            remainingAfterEachKeys = remainingAfterEachKeys.filter((k) => k !== hookKey);
+            onLifecycleUpdate?.({
+              pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
+              pendingAfterEachKeys: [...remainingAfterEachKeys],
+              indeterminateHook: null,
+            });
           }
         }
       }
 
-      for (const td of [...teardowns].reverse()) {
-        try {
-          await withBoundedTeardown(td(), TEARDOWN_TIMEOUT_MS, "Fixture teardown");
-        } catch (tdErr) {
-          cleanupErrors.push(tdErr);
-          if (tdErr instanceof Error && tdErr.message.includes("timed out after")) {
-            slot.quarantined = true;
+      if (!afterEachPoisoned) {
+        for (const td of [...teardowns].reverse()) {
+          try {
+            await withBoundedTeardown(td(), TEARDOWN_TIMEOUT_MS, "Fixture teardown");
+          } catch (tdErr) {
+            cleanupErrors.push(tdErr);
+            if (tdErr instanceof Error && tdErr.message.includes("timed out after")) {
+              slot.quarantined = true;
+              break;
+            }
           }
         }
       }

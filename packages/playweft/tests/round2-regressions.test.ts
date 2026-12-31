@@ -1755,11 +1755,18 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
                    await new Promise(() => {});
                  }
                });
+               test("hard kill refuses poisoned page fixture even if retry skips", async ({}, info) => {
+                 if (info.retry === 0) {
+                   await new Promise(() => {});
+                 }
+                 test.skip(true, "skip on retry must not erase cleanup failure");
+               });
              });\n`,
           );
           const pSum = await runPlayweftSuite({ cwd: poisonDir });
           bunExpect(pSum.passed).toBe(2);
-          bunExpect(pSum.failed).toBe(4);
+          bunExpect(pSum.failed).toBe(5);
+          bunExpect(pSum.skipped).toBe(0);
           bunExpect(readFileSync(nonCoopAfterEachFlag, "utf8")).toBe("200");
           bunExpect(readFileSync(serialAfterEachFlag, "utf8")).toBe("200");
           bunExpect(readFileSync(serialAfterAllLog, "utf8").trim().split("\n")).toEqual(["ran"]);
@@ -1843,6 +1850,143 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
         } finally {
           rmSync(cancelDir, { recursive: true, force: true });
         }
+
+        // R7-P1-01: Synchronous `new Worker(...)` constructor failure MUST settle the wave promptly without stranding!
+        const ctorFailDir = mkdtempSync(join(tmpdir(), "pw-r7-ctor-fail-"));
+        const OrigWorker = globalThis.Worker;
+        try {
+          writeFileSync(
+            join(ctorFailDir, "playwright.config.ts"),
+            `export default { testDir: ".", workers: 1, timeout: 5_000 };\n`,
+          );
+          writeFileSync(
+            join(ctorFailDir, "ctor.spec.ts"),
+            `import { test } from ${JSON.stringify(playweftEntry)};
+             test("never runs when Worker ctor fails", async () => {});\n`,
+          );
+          (globalThis as unknown as { Worker: unknown }).Worker = class BrokenWorker {
+            constructor() {
+              throw new Error("synthetic_worker_ctor_oom");
+            }
+          };
+          const t0 = performance.now();
+          let ctorErr: Error | null = null;
+          try {
+            await runPlayweftSuite({ cwd: ctorFailDir });
+          } catch (e) {
+            ctorErr = e as Error;
+          }
+          bunExpect(ctorErr).not.toBeNull();
+          bunExpect(ctorErr!.message).toContain("synthetic_worker_ctor_oom");
+          bunExpect(performance.now() - t0).toBeLessThan(2_000);
+        } finally {
+          globalThis.Worker = OrigWorker;
+          rmSync(ctorFailDir, { recursive: true, force: true });
+        }
+
+        // R7-P2-02 & R7-P3-01: Serial afterAll failure never exceeds collected test count,
+        // and ordinary afterAll failure emits structured CLEANUP_INFRASTRUCTURE_ERROR diagnostic.
+        const afterAllDiagDir = mkdtempSync(join(tmpdir(), "pw-r7-afterall-diag-"));
+        try {
+          writeFileSync(
+            join(afterAllDiagDir, "playwright.config.ts"),
+            `export default { testDir: ".", workers: 1, timeout: 5_000, retries: 0 };\n`,
+          );
+          writeFileSync(
+            join(afterAllDiagDir, "serial-aa.spec.ts"),
+            `import { test } from ${JSON.stringify(playweftEntry)};
+             test.describe("serial aa", () => {
+               test.describe.configure({ mode: "serial" });
+               test.afterAll(() => { throw new Error("serial-afterall-boom"); });
+               test("s1", async () => {});
+               test("s2", async () => {});
+             });\n`,
+          );
+          writeFileSync(
+            join(afterAllDiagDir, "serial-poison-ae.spec.ts"),
+            `import { test } from ${JSON.stringify(playweftEntry)};
+             test.describe("serial poison ae", () => {
+               test.describe.configure({ mode: "serial", timeout: 80 });
+               test.beforeAll(() => {});
+               test.afterAll(() => { throw new Error("serial-clean-afterall-boom"); });
+               test.afterEach(async ({ page }) => { await page.title(); });
+               test("sp1", async () => { await new Promise(() => {}); });
+             });\n`,
+          );
+          writeFileSync(
+            join(afterAllDiagDir, "ordinary-aa.spec.ts"),
+            `import { test } from ${JSON.stringify(playweftEntry)};
+             test.describe("ordinary aa", () => {
+               test.afterAll(() => { throw new Error("ordinary-afterall-boom"); });
+               test("o1", async () => {});
+             });\n`,
+          );
+          const aaSum = await runPlayweftSuite({ cwd: afterAllDiagDir });
+          bunExpect(aaSum.passed + aaSum.failed + aaSum.skipped).toBeLessThanOrEqual(5);
+          bunExpect(aaSum.failed).toBe(3);
+          bunExpect(aaSum.failureFramesPath).not.toBeNull();
+          const aaDiag = readFileSync(aaSum.failureFramesPath!, "utf8");
+          bunExpect(aaDiag).toContain("serial-afterall-boom");
+          bunExpect(aaDiag).toContain("serial-clean-afterall-boom");
+          bunExpect(aaDiag).toContain("ordinary-afterall-boom");
+        } finally {
+          rmSync(afterAllDiagDir, { recursive: true, force: true });
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  bunTest(
+    "R7-P1-03: timed-out afterEach marks indeterminate, stops poisoned isolate, runs only unstarted hooks on clean lane, and is never erased by passing retry",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "pw-r7-indet-ae-"));
+      const playweftEntry = join(import.meta.dir, "../src/index.ts");
+      try {
+        const hook1CallsLog = join(dir, "hook1-calls.log");
+        const hook1PoisonFlag = join(dir, "hook1-poison.flag");
+        const hook2RanLog = join(dir, "hook2-ran.log");
+        writeFileSync(
+          join(dir, "playwright.config.ts"),
+          `export default { testDir: ".", workers: 1, timeout: 2_000, retries: 1 };\n`,
+        );
+        writeFileSync(
+          join(dir, "indet-ae.spec.ts"),
+          `import { appendFileSync, writeFileSync } from "node:fs";
+           import { test } from ${JSON.stringify(playweftEntry)};
+           test.afterEach(async ({}, info) => {
+             appendFileSync(${JSON.stringify(hook1CallsLog)}, "h1:" + info.retry + "\\n");
+             if (info.retry === 0) {
+               // Schedule delayed side effect past the 5000ms teardown budget; coordinator MUST kill Worker before it fires!
+               setTimeout(() => {
+                 writeFileSync(${JSON.stringify(hook1PoisonFlag)}, "POISONED");
+               }, 5_250);
+               await new Promise(() => {});
+             }
+           });
+           test.afterEach(async ({}, info) => {
+             await new Promise((r) => setTimeout(r, 150));
+             appendFileSync(${JSON.stringify(hook2RanLog)}, "h2:" + info.retry + "\\n");
+           });
+           test("first attempt hangs in hook1, second attempt passes cleanly", async () => {});\n`,
+        );
+        const sum = await runPlayweftSuite({ cwd: dir });
+        // Retry passed, but attempt 1's indeterminate hook1 timeout MUST keep the test failed!
+        bunExpect(sum.failed).toBe(1);
+        bunExpect(sum.passed).toBe(0);
+        // Hook 1 ran once on retry=0 (timed out -> NOT replayed on clean lane!) and once on retry=1
+        bunExpect(readFileSync(hook1CallsLog, "utf8").trim().split("\n")).toEqual(["h1:0", "h1:1"]);
+        // Hook 2 ran on clean lane for retry=0 AND normally for retry=1
+        bunExpect(readFileSync(hook2RanLog, "utf8").trim().split("\n")).toEqual(["h2:0", "h2:1"]);
+        // Wait past 5250ms to confirm poisoned Worker was killed and never wrote hook1PoisonFlag
+        await Bun.sleep(350);
+        bunExpect(existsSync(hook1PoisonFlag)).toBe(false);
+        bunExpect(sum.failureFramesPath).not.toBeNull();
+        const diag = readFileSync(sum.failureFramesPath!, "utf8");
+        bunExpect(diag).toContain("CLEANUP_INFRASTRUCTURE_ERROR");
+        bunExpect(diag).toContain("Indeterminate afterEach hook");
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

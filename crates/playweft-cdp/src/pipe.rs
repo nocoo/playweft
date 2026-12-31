@@ -210,8 +210,23 @@ fn set_cloexec(fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-const MAX_SINGLE_COMMAND_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum serialized CDP frame size: 256 MiB application upload ceiling + 1 MiB CDP JSON envelope & NUL overhead (`docs/02` §2.2 & `R7-P2-03`).
+const MAX_SINGLE_COMMAND_BYTES: usize = 256 * 1024 * 1024 + 1024 * 1024;
 const MAX_WRITER_QUEUED_BYTES: usize = 128 * 1024 * 1024;
+
+/// Zero-allocation byte counter used to determine exact serialized CDP frame size BEFORE acquiring
+/// `WriterBytePermit` so contended callers never retain large `Vec<u8>` buffers outside the budget (`R7-P1-05`).
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 struct WriterByteBudget {
     queued: Mutex<usize>,
@@ -239,6 +254,15 @@ impl WriterByteBudget {
             )));
         }
         loop {
+            // Check absolute deadline BEFORE granting capacity even on the uncontended fast path (`R7-P2-01`)!
+            if let Some((dur, dl)) = deadline
+                && Instant::now() >= dl
+            {
+                return Err(CdpError::CommandTimeout {
+                    method: method.to_string(),
+                    timeout_ms: dur.as_millis() as u64,
+                });
+            }
             let notified = self.notify.notified();
             {
                 let mut q = self.queued.lock();
@@ -246,8 +270,8 @@ impl WriterByteBudget {
                     return Err(CdpError::ConnectionClosed);
                 }
                 // Exclusive large-frame pass-through (`R6-P1-01`): when the writer queue is empty,
-                // any single valid command up to `MAX_SINGLE_COMMAND_BYTES` (256 MiB) is admitted
-                // immediately; otherwise wait with deadline-aware backpressure until queued + frame_bytes <= 128 MiB.
+                // any single valid command up to `MAX_SINGLE_COMMAND_BYTES` is admitted immediately;
+                // otherwise wait with deadline-aware backpressure until queued + frame_bytes <= 128 MiB.
                 if *q == 0 || q.saturating_add(frame_bytes) <= MAX_WRITER_QUEUED_BYTES {
                     *q = q.saturating_add(frame_bytes);
                     return Ok(WriterBytePermit {
@@ -414,6 +438,7 @@ impl CdpPipeTransport {
         let writer_in_flight = Arc::clone(&in_flight);
         let writer_closed = Arc::clone(&closed_flag);
         let writer_epoch = Arc::clone(&browser_epoch);
+        let writer_budget_w = Arc::clone(&writer_budget);
         let mut write_file = File::from(parent_write_fd);
         let writer_handle = thread::Builder::new()
             .name("playweft-cdp-fd3-writer".into())
@@ -428,7 +453,12 @@ impl CdpPipeTransport {
                     };
                     payload.push(0);
                     if write_all_eintr(&mut write_file, &payload).is_err() {
-                        settle_all_closed(&writer_in_flight, &writer_closed, &writer_epoch);
+                        settle_all_closed(
+                            &writer_in_flight,
+                            &writer_closed,
+                            &writer_epoch,
+                            &writer_budget_w,
+                        );
                         break;
                     }
                 }
@@ -438,6 +468,7 @@ impl CdpPipeTransport {
         let reader_in_flight = Arc::clone(&in_flight);
         let reader_closed = Arc::clone(&closed_flag);
         let reader_epoch = Arc::clone(&browser_epoch);
+        let writer_budget_r = Arc::clone(&writer_budget);
         let mut read_file = File::from(parent_read_fd);
         let reader_handle = thread::Builder::new()
             .name("playweft-cdp-fd4-reader".into())
@@ -448,13 +479,23 @@ impl CdpPipeTransport {
                 loop {
                     match read_file.read(&mut chunk) {
                         Ok(0) => {
-                            settle_all_closed(&reader_in_flight, &reader_closed, &reader_epoch);
+                            settle_all_closed(
+                                &reader_in_flight,
+                                &reader_closed,
+                                &reader_epoch,
+                                &writer_budget_r,
+                            );
                             break;
                         }
                         Ok(n) => {
                             frames.clear();
                             if splitter.push_chunk(&chunk[..n], &mut frames).is_err() {
-                                settle_all_closed(&reader_in_flight, &reader_closed, &reader_epoch);
+                                settle_all_closed(
+                                    &reader_in_flight,
+                                    &reader_closed,
+                                    &reader_epoch,
+                                    &writer_budget_r,
+                                );
                                 break;
                             }
                             for frame in frames.drain(..) {
@@ -510,7 +551,12 @@ impl CdpPipeTransport {
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => {
-                            settle_all_closed(&reader_in_flight, &reader_closed, &reader_epoch);
+                            settle_all_closed(
+                                &reader_in_flight,
+                                &reader_closed,
+                                &reader_epoch,
+                                &writer_budget_r,
+                            );
                             break;
                         }
                     }
@@ -615,15 +661,29 @@ impl CdpPipeTransport {
                 "params": params,
             })
         };
-        let encoded =
-            serde_json::to_vec(&msg).map_err(|e| CdpError::InvalidInput(e.to_string()))?;
-        let frame_bytes = encoded.len().saturating_add(1);
-        // Deadline-aware aggregate CDP writer byte budget (`R6-P1-01`) with exclusive pass-through
-        // for valid single commands up to 256 MiB when the writer queue is empty.
+        // Zero-allocation exact frame sizing BEFORE acquiring `WriterBytePermit` (`R7-P1-05`)
+        // so contended commands never retain large serialized `Vec<u8>` buffers outside the budget!
+        let mut counter = CountingWriter(0);
+        serde_json::to_writer(&mut counter, &msg)
+            .map_err(|e| CdpError::InvalidInput(e.to_string()))?;
+        let frame_bytes = counter.0.saturating_add(1);
         let byte_permit = self
             .writer_budget
             .acquire(frame_bytes, &self.closed_flag, method, deadline)
             .await?;
+
+        let mut encoded = Vec::with_capacity(counter.0);
+        serde_json::to_writer(&mut encoded, &msg)
+            .map_err(|e| CdpError::InvalidInput(e.to_string()))?;
+
+        if let Some((orig_dur, dl)) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(CdpError::CommandTimeout {
+                method: method.to_string(),
+                timeout_ms: orig_dur.as_millis() as u64,
+            });
+        }
 
         let (tx, rx) = oneshot::channel();
         {
@@ -696,8 +756,12 @@ impl CdpPipeTransport {
 
     pub fn shutdown(&self) {
         let taken_tx = { self.write_tx.lock().take() };
-        settle_all_closed(&self.in_flight, &self.closed_flag, &self.browser_epoch);
-        self.writer_budget.notify.notify_waiters();
+        settle_all_closed(
+            &self.in_flight,
+            &self.closed_flag,
+            &self.browser_epoch,
+            &self.writer_budget,
+        );
         if let Some(tx) = taken_tx {
             let _ = tx.try_send(WriterMsg::Shutdown);
             drop(tx);
@@ -757,6 +821,7 @@ fn settle_all_closed(
     in_flight: &Mutex<InFlightMap>,
     closed_flag: &AtomicBool,
     browser_epoch: &AtomicU64,
+    writer_budget: &WriterByteBudget,
 ) {
     let drained: Vec<oneshot::Sender<Result<Value, CdpError>>> = {
         let mut guard = in_flight.lock();
@@ -768,6 +833,8 @@ fn settle_all_closed(
         browser_epoch.fetch_add(1, Ordering::SeqCst);
         guard.pending.drain().map(|(_k, v)| v).collect()
     };
+    // Wake every command awaiting writer byte-budget admission on ANY terminal transport failure (`R7-P1-04`).
+    writer_budget.notify.notify_waiters();
     for tx in drained {
         let _ = tx.send(Err(CdpError::ConnectionClosed));
     }
@@ -914,6 +981,50 @@ mod tests {
             .expect("woken after large permit drop");
         assert_eq!(budget.current_queued(), small_10m);
         drop(small_permit);
+        assert_eq!(budget.current_queued(), 0);
+
+        // 5. R7-P2-01: Already-expired deadline MUST fail even when the writer queue is empty!
+        let expired_dl = Instant::now()
+            .checked_sub(Duration::from_millis(5))
+            .unwrap();
+        let expired_err = budget
+            .acquire(
+                1024,
+                &closed,
+                "Runtime.evaluate",
+                Some((Duration::from_millis(1), expired_dl)),
+            )
+            .await
+            .err()
+            .expect("expired deadline must fail on empty budget");
+        assert!(matches!(expired_err, CdpError::CommandTimeout { .. }));
+        assert_eq!(budget.current_queued(), 0);
+
+        // 6. R7-P1-04: Terminal `settle_all_closed` MUST wake blocked no-deadline waiters with ConnectionClosed
+        //    even while the first large permit is still held!
+        let held_permit = budget
+            .acquire(large_140m, &closed, "Runtime.evaluate", None)
+            .await
+            .expect("acquire held large permit");
+        let b3 = Arc::clone(&budget);
+        let c3 = Arc::clone(&closed);
+        let blocked_waiter =
+            tokio::spawn(async move { b3.acquire(small_10m, &c3, "Page.navigate", None).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let in_flight = Mutex::new(InFlightMap {
+            closed: false,
+            pending: HashMap::new(),
+        });
+        let epoch = AtomicU64::new(1);
+        settle_all_closed(&in_flight, &closed, &epoch, &budget);
+        let closed_err = tokio::time::timeout(Duration::from_secs(1), blocked_waiter)
+            .await
+            .expect("waiter must wake promptly on transport closure")
+            .expect("join")
+            .err()
+            .expect("must return ConnectionClosed");
+        assert!(matches!(closed_err, CdpError::ConnectionClosed));
+        drop(held_permit);
         assert_eq!(budget.current_queued(), 0);
     }
 }

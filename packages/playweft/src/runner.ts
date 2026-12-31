@@ -120,9 +120,8 @@ class TerminableWorkerLane {
     this.engineId = engineId;
     this.projectIdx = projectIdx;
     this.registry = registry;
-    this.registry.add(this);
-    this.worker = new Worker(new URL("./worker-lane.ts", import.meta.url).href, { smol: true });
 
+    // Initialize ALL settlement primitives BEFORE constructing `Worker` or publishing to `registry` (`R7-P1-01`).
     let exitSettled = false;
     this.exitPromise = new Promise<void>((res) => {
       this.resolveExit = () => {
@@ -154,6 +153,19 @@ class TerminableWorkerLane {
     // Suppress unhandled rejection if `readyPromise` is aborted before `waitReady()` attaches.
     void this.readyPromise.catch(() => {});
     this.abortReady = rejectReady;
+
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL("./worker-lane.ts", import.meta.url).href, { smol: true });
+    } catch (err) {
+      this.terminated = true;
+      this.quarantined = true;
+      rejectReady(err instanceof Error ? err : new Error(String(err)));
+      this.resolveExit();
+      throw err;
+    }
+    this.worker = worker;
+
     readyTimer = setTimeout(() => {
       this.quarantined = true;
       this.terminateHard();
@@ -217,13 +229,20 @@ class TerminableWorkerLane {
       this.resolveExit();
     });
 
-    const initMsg: LaneRequest = {
-      type: "init",
-      engineId: engineId.toString(),
-      defaultTimeoutMs,
-      projectIdx,
-    };
-    this.worker.postMessage(initMsg);
+    this.registry.add(this);
+
+    try {
+      const initMsg: LaneRequest = {
+        type: "init",
+        engineId: engineId.toString(),
+        defaultTimeoutMs,
+        projectIdx,
+      };
+      this.worker.postMessage(initMsg);
+    } catch (err) {
+      this.terminateHard();
+      throw err;
+    }
   }
 
   async waitReady(): Promise<void> {
@@ -303,6 +322,7 @@ class TerminableWorkerLane {
     needsAfterEach: boolean;
     pendingAfterAllSuiteIds: number[];
     pendingAfterEachKeys: string[];
+    indeterminateHook: string | null;
     diagnostics: Array<Record<string, unknown>>;
   }> {
     const reqId = this.nextReqId++;
@@ -346,6 +366,7 @@ class TerminableWorkerLane {
         needsAfterEach: Boolean(res.needsAfterEach),
         pendingAfterAllSuiteIds: res.pendingAfterAllSuiteIds ?? lc?.pendingAfterAllSuiteIds ?? [],
         pendingAfterEachKeys: res.pendingAfterEachKeys ?? lc?.pendingAfterEachKeys ?? [],
+        indeterminateHook: res.indeterminateHook ?? lc?.indeterminateHook ?? null,
         diagnostics: res.diagnostics,
       };
     } catch (err) {
@@ -1237,7 +1258,11 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
             runCancelled = true;
             pendingUnits.length = 0;
             for (const l of [...allLanes]) {
-              l.terminateHard();
+              try {
+                l.terminateHard();
+              } catch {
+                // Never allow individual lane cleanup to prevent `rejectWave` (`R7-P1-01`).
+              }
             }
             idleLanes.length = 0;
             rejectWave(err instanceof Error ? err : new Error(String(err)));
@@ -1600,6 +1625,15 @@ async function executeWorkUnitInLanes(
           outcome = res.outcome;
           needsAfterEach = res.needsAfterEach;
           pendingAfterEachKeys = res.pendingAfterEachKeys;
+          if (res.indeterminateHook) {
+            groupFailed = true;
+            hadGroupCleanupFailure = true;
+            reportCleanupFailure(
+              t,
+              attempt,
+              `Indeterminate afterEach hook '${res.indeterminateHook}' timed out inside poisoned Worker`,
+            );
+          }
           for (const sid of res.pendingAfterAllSuiteIds) {
             if (!scopePendingAfterAllSuiteIds.includes(sid)) {
               scopePendingAfterAllSuiteIds.push(sid);
@@ -1709,7 +1743,12 @@ async function executeWorkUnitInLanes(
       }
 
       if (isFinalAttempt) {
-        return { passed: attemptPassed, failed: 1, flaky: 0, skipped: attemptSkipped };
+        // Ensure serial outcome totals never exceed `unit.tests.length` when a cleanup failure is latched (`R7-P2-02`).
+        const adjustedPassed =
+          attemptPassed + attemptSkipped >= unit.tests.length
+            ? Math.max(0, attemptPassed - 1)
+            : attemptPassed;
+        return { passed: adjustedPassed, failed: 1, flaky: 0, skipped: attemptSkipped };
       }
       if (getLane().quarantined) {
         await replaceQuarantinedLane();
@@ -1766,6 +1805,15 @@ async function executeWorkUnitInLanes(
         outcome = res.outcome;
         needsAfterEach = res.needsAfterEach;
         pendingAfterEachKeys = res.pendingAfterEachKeys;
+        if (res.indeterminateHook) {
+          outcome = "failed";
+          hadTestCleanupFailure = true;
+          reportCleanupFailure(
+            t,
+            attempt,
+            `Indeterminate afterEach hook '${res.indeterminateHook}' timed out inside poisoned Worker`,
+          );
+        }
         for (const sid of res.pendingAfterAllSuiteIds) {
           if (!scopePendingAfterAllSuiteIds.includes(sid)) {
             scopePendingAfterAllSuiteIds.push(sid);
@@ -1844,7 +1892,12 @@ async function executeWorkUnitInLanes(
         }
       }
       if (outcome === "skipped") {
-        skipped += 1;
+        // Unresolved cleanup infrastructure failure overrides a subsequent skipped retry (`R7-P1-02`)!
+        if (hadTestCleanupFailure) {
+          failed += 1;
+        } else {
+          skipped += 1;
+        }
         break;
       }
       if (outcome === "passed") {
@@ -1881,8 +1934,13 @@ async function executeWorkUnitInLanes(
   scopePendingAfterAllSuiteIds.length = 0;
   if (afterAllErr) {
     failed += 1;
-    const redacted = redactSensitiveNative(afterAllErr);
-    console.error(`  ✗ [${unit.projectName}] afterAll hook failed:\n    ${redacted}`);
+    const repTest = unit.tests[unit.tests.length - 1];
+    if (repTest) {
+      reportCleanupFailure(repTest, 1, afterAllErr);
+    } else {
+      const redacted = redactSensitiveNative(afterAllErr);
+      console.error(`  ✗ [${unit.projectName}] afterAll hook failed:\n    ${redacted}`);
+    }
   }
   return { passed, failed, flaky, skipped };
 }
