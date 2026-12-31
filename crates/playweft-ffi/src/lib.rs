@@ -31,7 +31,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -46,6 +46,7 @@ pub const ERR_BLOB_GONE: isize = -6;
 pub const ERR_SHORT_BUF: isize = -7;
 pub const ERR_BLOB_QUOTA: isize = -8;
 pub const ERR_INTERNAL_PANIC: isize = -9;
+pub const ERR_INSUFFICIENT_RESOURCES: isize = -10;
 
 const DEFAULT_QUEUE_CAP_FRAMES: usize = 1024;
 const DEFAULT_QUEUE_CAP_BYTES: usize = 32 * 1024 * 1024;
@@ -141,9 +142,76 @@ struct QueuedSubmission {
     settle_token: u64,
     hdr: RequestHeader,
     payload: Bytes,
+    queued_frame_bytes: usize,
     submitted_at: Instant,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
+}
+
+/// Tracks active operations and lease-wide cancellation so `OpCtxRelease` cancels and quiesces
+/// all already-dispatched operations BEFORE recycling or disposing the page (`R2-P0-02`).
+struct LeaseLifecycle {
+    cancelled: AtomicBool,
+    cancel_notify: Notify,
+    active_ops: AtomicUsize,
+    ops_zero_notify: Notify,
+}
+
+impl LeaseLifecycle {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
+            active_ops: AtomicUsize::new(0),
+            ops_zero_notify: Notify::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    async fn await_quiesced(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.ops_zero_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_ops.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let _ = tokio::time::timeout(deadline - now, notified).await;
+        }
+    }
+}
+
+struct LeaseOpGuard(Arc<LeaseLifecycle>);
+
+impl LeaseOpGuard {
+    fn ensure_active(&self) -> Result<(), (WireStatus, String)> {
+        if self.0.is_cancelled() {
+            Err((WireStatus::TargetClosed, "context lease closed".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for LeaseOpGuard {
+    fn drop(&mut self) {
+        if self.0.active_ops.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.ops_zero_notify.notify_waiters();
+        }
+    }
 }
 
 struct SlotLease {
@@ -155,6 +223,7 @@ struct SlotLease {
     page_id: u64,
     sub_id: Option<u32>,
     sub_stop: Arc<AtomicBool>,
+    lifecycle: Arc<LeaseLifecycle>,
 }
 
 struct PortInbox {
@@ -163,6 +232,7 @@ struct PortInbox {
     notify_broken: bool,
     need_queue_credit: bool,
     need_inflight_credit: bool,
+    need_control_credit: bool,
     queued_frames: usize,
     queued_bytes: usize,
     control_inflight: usize,
@@ -184,7 +254,7 @@ pub struct Port {
     queue_cap_bytes: usize,
     inflight_cap: usize,
     notify_read_fd: OwnedFd,
-    notify_write_fd: Arc<OwnedFd>,
+    notify_write_fd: Mutex<Option<Arc<OwnedFd>>>,
     work_notify: Arc<Notify>,
     #[cfg(any(test, feature = "test-synthetic-ops"))]
     synthetic_barrier_tripped: AtomicBool,
@@ -206,7 +276,7 @@ impl Port {
             queue_cap_bytes: DEFAULT_QUEUE_CAP_BYTES,
             inflight_cap: inflight_cap.max(1),
             notify_read_fd: read_fd,
-            notify_write_fd: Arc::new(write_fd),
+            notify_write_fd: Mutex::new(Some(Arc::new(write_fd))),
             work_notify: Arc::new(Notify::new()),
             #[cfg(any(test, feature = "test-synthetic-ops"))]
             synthetic_barrier_tripped: AtomicBool::new(false),
@@ -218,6 +288,7 @@ impl Port {
                 notify_broken: false,
                 need_queue_credit: false,
                 need_inflight_credit: false,
+                need_control_credit: false,
                 queued_frames: 0,
                 queued_bytes: 0,
                 control_inflight: 0,
@@ -237,6 +308,25 @@ impl Port {
             retired_slots: Mutex::new(HashSet::new()),
             next_slot_id: AtomicU32::new(1),
         }))
+    }
+
+    fn take_ping_fd(&self, g: &mut PortInbox) -> Option<Arc<OwnedFd>> {
+        if !g.pipe_armed && !g.notify_broken {
+            let fd_opt = self.notify_write_fd.lock().clone();
+            if fd_opt.is_some() {
+                g.pipe_armed = true;
+            }
+            fd_opt
+        } else {
+            None
+        }
+    }
+
+    /// Marks the notification writer broken and drops the write-end FD so the kernel immediately
+    /// delivers EOF (`end`/`close`) to the JS `Socket` reader, activating fallback polling (`R2-P2-02`)!
+    fn mark_notify_broken(&self) {
+        self.inbox.lock().notify_broken = true;
+        let _ = self.notify_write_fd.lock().take();
     }
 
     fn allocate_slot_id(&self) -> Result<(u16, u16), String> {
@@ -301,23 +391,26 @@ impl Port {
             g.completion_deque.push_back(entry);
 
             let non_control_inflight = g.in_flight.len().saturating_sub(g.control_inflight);
+            let mut emit_credit = false;
             if g.need_inflight_credit && non_control_inflight < self.inflight_cap {
                 g.need_inflight_credit = false;
+                emit_credit = true;
+            }
+            if g.need_control_credit && g.control_inflight < MAX_CONTROL_INFLIGHT {
+                g.need_control_credit = false;
+                emit_credit = true;
+            }
+            if emit_credit {
                 g.completion_deque.push_back(encode_write_credit_entry());
             }
 
-            if !g.pipe_armed && !g.notify_broken {
-                g.pipe_armed = true;
-                Some(Arc::clone(&self.notify_write_fd))
-            } else {
-                None
-            }
+            self.take_ping_fd(&mut g)
         };
 
         if let Some(fd) = write_fd_to_ping
             && !ping_notify_fd(&fd)
         {
-            self.inbox.lock().notify_broken = true;
+            self.mark_notify_broken();
         }
         true
     }
@@ -350,25 +443,33 @@ impl Port {
             );
             g.completion_deque.push_back(entry);
 
-            if !g.pipe_armed && !g.notify_broken {
-                g.pipe_armed = true;
-                Some(Arc::clone(&self.notify_write_fd))
-            } else {
-                None
-            }
+            self.take_ping_fd(&mut g)
         };
 
         if let Some(fd) = write_fd_to_ping
             && !ping_notify_fd(&fd)
         {
-            self.inbox.lock().notify_broken = true;
+            self.mark_notify_broken();
         }
     }
 
-    /// Pushes an immediate synchronous ack (e.g., `OpCancel` ack itself, which never entered `in_flight`).
-    fn push_immediate_ack(&self, req_id: u32, slot_id: u16, slot_gen: u16, payload: Bytes) {
+    /// Pushes an immediate synchronous ack after validating `req_id` does not collide with an
+    /// active in-flight request (`R2-P2-01`).
+    fn push_immediate_ack_checked(
+        &self,
+        req_id: u32,
+        slot_id: u16,
+        slot_gen: u16,
+        payload: Bytes,
+    ) -> Result<(), isize> {
         let write_fd_to_ping = {
             let mut g = self.inbox.lock();
+            if g.closing {
+                return Err(ERR_PORT_CLOSED);
+            }
+            if g.in_flight.contains_key(&req_id) {
+                return Err(ERR_DUPLICATE_REQ);
+            }
             let entry = encode_completion_or_blob(
                 &mut g,
                 FrameKind::CommandResult,
@@ -381,19 +482,15 @@ impl Port {
                 payload,
             );
             g.completion_deque.push_back(entry);
-            if !g.pipe_armed && !g.notify_broken {
-                g.pipe_armed = true;
-                Some(Arc::clone(&self.notify_write_fd))
-            } else {
-                None
-            }
+            self.take_ping_fd(&mut g)
         };
 
         if let Some(fd) = write_fd_to_ping
             && !ping_notify_fd(&fd)
         {
-            self.inbox.lock().notify_broken = true;
+            self.mark_notify_broken();
         }
+        Ok(())
     }
 
     fn pop_submission(&self) -> Option<QueuedSubmission> {
@@ -401,7 +498,7 @@ impl Port {
             let mut g = self.inbox.lock();
             let item = g.submission_deque.pop_front()?;
             g.queued_frames = g.queued_frames.saturating_sub(1);
-            g.queued_bytes = g.queued_bytes.saturating_sub(item.payload.len());
+            g.queued_bytes = g.queued_bytes.saturating_sub(item.queued_frame_bytes);
 
             let mut ping = None;
             if g.need_queue_credit
@@ -410,10 +507,7 @@ impl Port {
             {
                 g.need_queue_credit = false;
                 g.completion_deque.push_back(encode_write_credit_entry());
-                if !g.pipe_armed && !g.notify_broken {
-                    g.pipe_armed = true;
-                    ping = Some(Arc::clone(&self.notify_write_fd));
-                }
+                ping = self.take_ping_fd(&mut g);
             }
             (item, ping)
         };
@@ -421,7 +515,7 @@ impl Port {
         if let Some(fd) = write_fd_to_ping
             && !ping_notify_fd(&fd)
         {
-            self.inbox.lock().notify_broken = true;
+            self.mark_notify_broken();
         }
         Some(popped)
     }
@@ -598,6 +692,7 @@ type SupervisedFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> +
 struct SchedulerRuntimeState {
     controller: AimdController,
     rlimit_nofile: usize,
+    mem_budget_mb: f64,
     tick_seq: u64,
     started_at: Instant,
 }
@@ -608,6 +703,7 @@ pub struct Engine {
     rt: Mutex<Option<tokio::runtime::Runtime>>,
     rt_handle: tokio::runtime::Handle,
     mux: tokio::sync::Mutex<Option<Arc<CdpBrowserMux>>>,
+    peak_active_leases: AtomicUsize,
     ports: Mutex<HashMap<u64, Arc<Port>>>,
     next_port_id: AtomicU32,
     next_port_gen: AtomicU32,
@@ -626,6 +722,12 @@ fn engine_registry() -> &'static Mutex<HashMap<u64, Arc<Engine>>> {
 }
 
 fn query_rlimit_nofile() -> usize {
+    if let Ok(env_fd) = std::env::var("PLAYWEFT_RLIMIT_NOFILE")
+        && let Ok(parsed) = env_fd.trim().parse::<usize>()
+        && parsed > 0
+    {
+        return parsed;
+    }
     let mut lim = libc::rlimit {
         rlim_cur: 1024,
         rlim_max: 1024,
@@ -636,6 +738,38 @@ fn query_rlimit_nofile() -> usize {
     } else {
         1024
     }
+}
+
+fn count_open_fds() -> usize {
+    if let Ok(env_used) = std::env::var("PLAYWEFT_FD_USED")
+        && let Ok(parsed) = env_used.trim().parse::<usize>()
+    {
+        return parsed;
+    }
+    for dir in ["/proc/self/fd", "/dev/fd"] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            return rd.count();
+        }
+    }
+    32
+}
+
+fn sample_current_rss_mb() -> f64 {
+    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+        && let Some(pages_str) = statm.split_whitespace().nth(1)
+        && let Ok(pages) = pages_str.parse::<u64>()
+    {
+        let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        return ((pages * page_sz) as f64) / (1024.0 * 1024.0);
+    }
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 && usage.ru_maxrss > 0 {
+        if cfg!(target_os = "macos") {
+            return (usage.ru_maxrss as f64) / (1024.0 * 1024.0);
+        }
+        return (usage.ru_maxrss as f64) / 1024.0;
+    }
+    64.0
 }
 
 fn detect_container_or_env_caps(host_cpu: f64, host_mem_mb: f64) -> (f64, f64) {
@@ -673,20 +807,20 @@ fn detect_container_or_env_caps(host_cpu: f64, host_mem_mb: f64) -> (f64, f64) {
 
     if let Ok(env_mem) = std::env::var("PLAYWEFT_MEM_LIMIT_MB")
         && let Ok(parsed) = env_mem.trim().parse::<f64>()
-        && parsed > 0.0
     {
         mem_mb = mem_mb.min(parsed);
     }
 
-    (cpu.max(1.0), mem_mb.max(256.0))
+    (cpu, mem_mb)
 }
 
 impl Engine {
-    pub fn init(mut config: EngineConfig) -> Result<Arc<Self>, String> {
-        let raw_cpu = config.cpu_cores.unwrap_or(4.0).max(1.0);
-        let raw_mem_mb = config.total_mem_mb.unwrap_or(8192.0).max(256.0);
+    pub fn init(mut config: EngineConfig) -> Result<Arc<Self>, isize> {
+        let raw_cpu = config.cpu_cores.unwrap_or(4.0);
+        let raw_mem_mb = config.total_mem_mb.unwrap_or(8192.0);
         let (cpu_cores, mem_mb) = detect_container_or_env_caps(raw_cpu, raw_mem_mb);
         let rlimit_nofile = query_rlimit_nofile();
+        let fd_used_initial = count_open_fds();
         let tier = HardwareTier::classify(cpu_cores, mem_mb / 1024.0);
         if config.renderer_limit == 0 {
             config.renderer_limit = tier.renderer_process_limit();
@@ -698,9 +832,10 @@ impl Engine {
             mem_server_resv_mb: if config.has_local_server { 256.0 } else { 0.0 },
             has_local_dynamic_server: config.has_local_server,
             rlimit_nofile,
-            fd_used_initial: 32,
+            fd_used_initial,
         };
-        let c_hard = compute_startup_hard_cap(&probe).unwrap_or(1);
+        // Propagate `InsufficientResourceError` directly instead of overriding 0 to 1 (`R2-P1-04`)!
+        let c_hard = compute_startup_hard_cap(&probe).map_err(|_| ERR_INSUFFICIENT_RESOURCES)?;
         if std::env::var("PLAYWEFT_MEM_LIMIT_MB").is_ok() {
             config.renderer_limit = config.renderer_limit.min(c_hard).max(1);
         }
@@ -712,6 +847,7 @@ impl Engine {
         }
         let u_global = config.global_workers_cap.unwrap_or(c_hard).max(1);
         let controller = AimdController::new(tier, c_hard, u_global);
+        let mem_budget_mb = (0.75 * mem_mb).max(1.0);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -720,7 +856,7 @@ impl Engine {
             .enable_all()
             .thread_name("playweft-tokio")
             .build()
-            .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+            .map_err(|_| ERR_INVALID_ARG)?;
 
         let (task_tx, mut task_rx) = tokio::sync::mpsc::unbounded_channel::<(
             TaskOwner,
@@ -769,6 +905,7 @@ impl Engine {
             rt: Mutex::new(Some(rt)),
             rt_handle: rt_handle.clone(),
             mux: tokio::sync::Mutex::new(None),
+            peak_active_leases: AtomicUsize::new(0),
             ports: Mutex::new(HashMap::new()),
             next_port_id: AtomicU32::new(1),
             next_port_gen: AtomicU32::new(1),
@@ -778,6 +915,7 @@ impl Engine {
             scheduler: Mutex::new(SchedulerRuntimeState {
                 controller,
                 rlimit_nofile,
+                mem_budget_mb,
                 tick_seq: 0,
                 started_at: Instant::now(),
             }),
@@ -795,21 +933,69 @@ impl Engine {
         Ok(engine)
     }
 
-    pub fn recommend_target_concurrency(&self, active_total: usize, completed_delta: usize) -> i32 {
-        let browser_dead = self
+    /// Evaluates one AIMD scheduler tick using real FD, RSS, CDP RTT, request-age, and Bun event-loop lag telemetry (`docs/05` §3-4, `R2-P1-04`).
+    /// Returns `>= 0` (`0` = zero admission allowed during `DRAIN`/FD exhaustion!) or `-2` on terminal `ResourceExhaustedError`.
+    pub fn recommend_target_concurrency(
+        &self,
+        active_total: usize,
+        completed_delta: usize,
+        bun_lag_us: u32,
+    ) -> i32 {
+        let (browser_dead, rtt_cdp_ms, a_max_ms) = self
             .mux
             .try_lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|m| !m.is_healthy()))
-            .unwrap_or(false);
-        let open_ports = self.ports.lock().len();
-        let est_fds = 32 + open_ports * 4 + active_total * 24;
+            .and_then(|g| {
+                g.as_ref().map(|m| {
+                    let peak = m.peak_active_leases();
+                    self.record_peak_leases(peak);
+                    (
+                        !m.is_healthy(),
+                        m.last_cdp_rtt_ms(),
+                        m.max_inflight_req_age_ms(),
+                    )
+                })
+            })
+            .unwrap_or((false, 1.0, 0));
+
+        let rlimit_now = query_rlimit_nofile();
+        let fd_used = count_open_fds();
+        let host_rss_mb = sample_current_rss_mb();
+        let est_tree_rss_mb = host_rss_mb + (active_total as f64) * 75.0;
+        let l_bun_ms = (bun_lag_us as f64) / 1000.0;
+
         let mut st = self.scheduler.lock();
+        st.rlimit_nofile = rlimit_now;
         st.tick_seq = st.tick_seq.saturating_add(1);
-        let fd_slots = compute_fd_slots(st.rlimit_nofile, est_fds);
-        let allowed = fd_slots.min(st.controller.c_cap);
+        let fd_slots = compute_fd_slots(st.rlimit_nofile, fd_used);
+        // `docs/05` §1.1: `total_allowed(t) = min(U_global, C_hard, active_total + C_fd(t))` (unless FD budget itself is 0 with 0 active!).
+        let dyn_fd_total = if fd_slots == 0
+            && fd_used.saturating_add(32) >= ((st.rlimit_nofile as f64 * 0.75).floor() as usize)
+        {
+            0
+        } else {
+            active_total.saturating_add(fd_slots)
+        };
+        let allowed = dyn_fd_total.min(st.controller.c_cap);
+        let m_ratio = if let Ok(force_m) = std::env::var("PLAYWEFT_FORCE_M_RATIO")
+            && let Ok(v) = force_m.trim().parse::<f64>()
+        {
+            v
+        } else {
+            (est_tree_rss_mb / st.mem_budget_mb).clamp(0.0, 2.0)
+        };
         let tick = st.tick_seq;
-        let now_ms = st.started_at.elapsed().as_millis() as u64;
+        let now_ms = if let Ok(step_str) = std::env::var("PLAYWEFT_SCHED_TICK_STEP_MS")
+            && let Ok(step_ms) = step_str.trim().parse::<u64>()
+        {
+            tick.saturating_sub(1).saturating_mul(step_ms)
+        } else if let Ok(force_now) = std::env::var("PLAYWEFT_SCHED_NOW_MS")
+            && let Ok(v) = force_now.trim().parse::<u64>()
+        {
+            v
+        } else {
+            st.started_at.elapsed().as_millis() as u64
+        };
         match st.controller.step(TickInput {
             tick,
             now_ms,
@@ -817,18 +1003,42 @@ impl Engine {
             completed_delta,
             total_allowed: allowed,
             r_ttfb: TtfbRatio::None,
-            a_max_ms: 0,
-            rtt_cdp_ms: 1.0,
-            l_bun_ms: 1.0,
-            m_ratio: 0.45,
+            a_max_ms,
+            rtt_cdp_ms,
+            l_bun_ms,
+            m_ratio,
             psi_pct: 0.0,
             mac_vm_critical: false,
             browser_disconnected: browser_dead,
             heartbeat_failed: false,
         }) {
             Ok(c) => c as i32,
-            Err(_) => -1,
+            Err(_) => -2,
         }
+    }
+
+    fn record_peak_leases(&self, candidate: usize) {
+        let mut prev = self.peak_active_leases.load(Ordering::Acquire);
+        while candidate > prev {
+            match self.peak_active_leases.compare_exchange_weak(
+                prev,
+                candidate,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+
+    pub fn peak_active_leases(&self) -> usize {
+        if let Ok(g) = self.mux.try_lock()
+            && let Some(ref m) = *g
+        {
+            self.record_peak_leases(m.peak_active_leases());
+        }
+        self.peak_active_leases.load(Ordering::Acquire)
     }
 
     async fn ensure_mux(&self) -> Result<Arc<CdpBrowserMux>, CdpError> {
@@ -839,6 +1049,8 @@ impl Engine {
             return Ok(Arc::clone(existing));
         }
         if let Some(old) = guard.take() {
+            self.record_peak_leases(old.peak_active_leases());
+            old.await_cleanup_tasks(Duration::from_secs(2)).await;
             old.shutdown();
         }
         let exe = self.config.headless_executable.as_ref().map(PathBuf::from);
@@ -952,16 +1164,20 @@ impl Engine {
             );
         }
 
-        let leased_slots: Vec<(Arc<CdpBrowserMux>, u64, String)> = {
+        let leased_slots: Vec<(Arc<CdpBrowserMux>, u64, String, Arc<LeaseLifecycle>)> = {
             let mut slots = port.slots.lock();
             slots
                 .drain()
                 .map(|(_, sl)| {
+                    sl.lifecycle.cancel();
                     sl.sub_stop.store(true, Ordering::Release);
                     if let Some(n) = sl.mux.page_notify(sl.page_id) {
                         n.notify_waiters();
                     }
-                    (sl.mux, sl.page_id, sl.browser_context_id)
+                    if let Some(w) = sl.mux.wake_notify(sl.page_id) {
+                        w.notify_waiters();
+                    }
+                    (sl.mux, sl.page_id, sl.browser_context_id, sl.lifecycle)
                 })
                 .collect()
         };
@@ -971,16 +1187,19 @@ impl Engine {
         if !leased_slots.is_empty() {
             if sync_release {
                 self.rt_handle.block_on(async move {
-                    for (mux, _pid, cid) in leased_slots {
+                    for (mux, _pid, cid, lc) in leased_slots {
+                        lc.await_quiesced(Duration::from_secs(2)).await;
                         let _ = mux.release_context(&cid).await;
                     }
                 });
             } else {
-                self.rt_handle.spawn(async move {
-                    for (mux, _pid, cid) in leased_slots {
+                for (mux, _pid, cid, lc) in leased_slots {
+                    let mux_ref = Arc::clone(&mux);
+                    mux_ref.spawn_tracked_cleanup(async move {
+                        lc.await_quiesced(Duration::from_secs(2)).await;
                         let _ = mux.release_context(&cid).await;
-                    }
-                });
+                    });
+                }
             }
         }
         0
@@ -991,7 +1210,7 @@ impl Engine {
             return ERR_PORT_CLOSED;
         };
 
-        let (hdr, mut payload) = match decode_request_frame(frame_slice) {
+        let (hdr, payload) = match decode_request_frame(frame_slice) {
             Ok(v) => v,
             Err(_) => return ERR_PROTOCOL,
         };
@@ -1010,23 +1229,42 @@ impl Engine {
                         if g.closing {
                             return ERR_PORT_CLOSED;
                         }
-                        if g.chunk_bytes_total.saturating_add(chunk_data.len())
-                            > MAX_CHUNKED_REQ_BYTES
-                        {
-                            return ERR_BLOB_QUOTA;
+                        if g.in_flight.contains_key(&hdr.req_id) {
+                            return ERR_DUPLICATE_REQ;
                         }
-                        g.chunk_bytes_total += chunk_data.len();
-                        g.chunk_uploads
-                            .entry(chunk_id)
-                            .or_default()
-                            .extend_from_slice(chunk_data);
+                        if hdr.subcode == 1 {
+                            if let Some(removed) = g.chunk_uploads.remove(&chunk_id) {
+                                g.chunk_bytes_total =
+                                    g.chunk_bytes_total.saturating_sub(removed.len());
+                            }
+                        } else {
+                            let next_total = g.chunk_bytes_total.saturating_add(chunk_data.len());
+                            let cur_upload_len = g
+                                .chunk_uploads
+                                .get(&chunk_id)
+                                .map(Vec::len)
+                                .unwrap_or(0)
+                                .saturating_add(chunk_data.len());
+                            if next_total > MAX_CHUNKED_REQ_BYTES
+                                || cur_upload_len > MAX_CHUNKED_REQ_BYTES
+                            {
+                                return ERR_BLOB_QUOTA;
+                            }
+                            g.chunk_bytes_total = next_total;
+                            g.chunk_uploads
+                                .entry(chunk_id)
+                                .or_default()
+                                .extend_from_slice(chunk_data);
+                        }
                     }
-                    port.push_immediate_ack(
+                    if let Err(code) = port.push_immediate_ack_checked(
                         hdr.req_id,
                         hdr.slot_id,
                         hdr.slot_gen,
                         Bytes::from_static(b"{\"uploaded\":true}"),
-                    );
+                    ) {
+                        return code;
+                    }
                     return 0;
                 }
                 TransportControl::ReadBlob => {
@@ -1035,26 +1273,13 @@ impl Engine {
             }
         }
 
-        if (hdr.hdr_flags & HDR_FLAG_CHUNKED_LARGE_REQ) != 0
-            && payload.len() == 4
-            && payload[0] != b'{'
-        {
-            let chunk_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            let assembled = {
-                let mut g = port.inbox.lock();
-                let Some(buf) = g.chunk_uploads.remove(&chunk_id) else {
-                    return ERR_BLOB_GONE;
-                };
-                g.chunk_bytes_total = g.chunk_bytes_total.saturating_sub(buf.len());
-                Bytes::from(buf)
-            };
-            payload = assembled;
-        }
-
-        // 1:1 pre-reserved control path (`OpCancel` & `OpRouteDecision` ONLY):
-        // unambiguous payload format and atomic `settle_command` (`P1-02`, `P1-03`).
+        // Unambiguous `OpCancel` (`R2-P2-01`): `subcode == 1` => 4-byte LE `u32` (safe for `req_id == 123 == 0x7b`!),
+        // `subcode == 0` => JSON `{"targetReqId": N}` (or legacy 4-byte when `subcode == 0` and non-JSON).
         if hdr.opcode == OpcodeKind::Business(RequestOpcode::OpCancel) {
-            let target_req_id = if payload.len() == 4 && payload[0] != b'{' {
+            let target_req_id = if hdr.subcode == 1 {
+                if payload.len() != 4 {
+                    return ERR_PROTOCOL;
+                }
                 u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
             } else {
                 match serde_json::from_slice::<Value>(&payload)
@@ -1062,14 +1287,23 @@ impl Engine {
                     .and_then(|v| v.get("targetReqId").and_then(Value::as_u64))
                 {
                     Some(id) => id as u32,
+                    None if payload.len() == 4 => {
+                        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    }
                     None => return ERR_PROTOCOL,
                 }
             };
-            let target_info = {
+            {
                 let g = port.inbox.lock();
                 if g.closing {
                     return ERR_PORT_CLOSED;
                 }
+                if g.in_flight.contains_key(&hdr.req_id) {
+                    return ERR_DUPLICATE_REQ;
+                }
+            }
+            let target_info = {
+                let g = port.inbox.lock();
                 g.in_flight.get(&target_req_id).map(|e| {
                     (
                         e.settle_token,
@@ -1096,12 +1330,14 @@ impl Engine {
                     Bytes::from_static(b"{\"error\":\"cancelled\"}"),
                 );
             }
-            port.push_immediate_ack(
+            if let Err(code) = port.push_immediate_ack_checked(
                 hdr.req_id,
                 hdr.slot_id,
                 hdr.slot_gen,
                 Bytes::from_static(b"{\"cancelled\":true}"),
-            );
+            ) {
+                return code;
+            }
             return 0;
         }
 
@@ -1121,6 +1357,7 @@ impl Engine {
                     return ERR_DUPLICATE_REQ;
                 }
                 if g.control_inflight >= MAX_CONTROL_INFLIGHT {
+                    g.need_control_credit = true;
                     return ERR_BACKPRESSURE;
                 }
                 let tok = g.next_settle_token;
@@ -1149,10 +1386,12 @@ impl Engine {
                 slot_gen: hdr.slot_gen,
                 submitted_at,
             };
+            let qlen = payload.len();
             let sub = QueuedSubmission {
                 settle_token,
                 hdr,
                 payload,
+                queued_frame_bytes: qlen,
                 submitted_at,
                 cancel_flag,
                 cancel_notify,
@@ -1169,9 +1408,26 @@ impl Engine {
             return 0;
         }
 
+        let is_chunk_ref = (hdr.hdr_flags & HDR_FLAG_CHUNKED_LARGE_REQ) != 0;
+        if !is_chunk_ref && payload.len() > port.queue_cap_bytes {
+            // Single unchunked frames larger than `queue_cap_bytes` can never fit: reject immediately (`R2-P1-01`)!
+            return ERR_INVALID_ARG;
+        }
+        let chunk_ref_id = if is_chunk_ref {
+            if payload.len() != 4 {
+                return ERR_PROTOCOL;
+            }
+            Some(u32::from_le_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+            ]))
+        } else {
+            None
+        };
+
         let submitted_at = Instant::now();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
+        let queued_frame_bytes = payload.len();
 
         {
             let mut g = port.inbox.lock();
@@ -1181,8 +1437,13 @@ impl Engine {
             if g.in_flight.contains_key(&hdr.req_id) {
                 return ERR_DUPLICATE_REQ;
             }
+            if let Some(cid) = chunk_ref_id
+                && !g.chunk_uploads.contains_key(&cid)
+            {
+                return ERR_BLOB_GONE;
+            }
             if g.queued_frames >= port.queue_cap_frames
-                || g.queued_bytes.saturating_add(payload.len()) > port.queue_cap_bytes
+                || g.queued_bytes.saturating_add(queued_frame_bytes) > port.queue_cap_bytes
             {
                 g.need_queue_credit = true;
                 return ERR_BACKPRESSURE;
@@ -1192,10 +1453,18 @@ impl Engine {
                 g.need_inflight_credit = true;
                 return ERR_BACKPRESSURE;
             }
+            let final_payload = if let Some(cid) = chunk_ref_id {
+                // Consume the assembled upload ONLY AFTER admission succeeds so retries never lose it (`R2-P1-01`)!
+                let buf = g.chunk_uploads.remove(&cid).unwrap();
+                g.chunk_bytes_total = g.chunk_bytes_total.saturating_sub(buf.len());
+                Bytes::from(buf)
+            } else {
+                payload
+            };
             let tok = g.next_settle_token;
             g.next_settle_token = g.next_settle_token.wrapping_add(1).max(1);
             g.queued_frames += 1;
-            g.queued_bytes += payload.len();
+            g.queued_bytes += queued_frame_bytes;
             g.in_flight.insert(
                 hdr.req_id,
                 InFlightEntry {
@@ -1211,7 +1480,8 @@ impl Engine {
             g.submission_deque.push_back(QueuedSubmission {
                 settle_token: tok,
                 hdr,
-                payload,
+                payload: final_payload,
+                queued_frame_bytes,
                 submitted_at,
                 cancel_flag,
                 cancel_notify,
@@ -1310,6 +1580,10 @@ impl Engine {
             .rt_handle
             .block_on(async { self.mux.lock().await.take() });
         if let Some(mux) = mux_opt {
+            self.record_peak_leases(mux.peak_active_leases());
+            self.rt_handle.block_on(async {
+                mux.await_cleanup_tasks(Duration::from_secs(3)).await;
+            });
             mux.shutdown();
         }
         if let Some(rt) = self.rt.lock().take() {
@@ -1364,64 +1638,6 @@ impl Engine {
         #[cfg(any(test, feature = "test-synthetic-ops"))]
         if op == RequestOpcode::OpCdpPassthrough && hdr.subcode >= 0xFF00 {
             self.handle_synthetic_test_op(&port, &sub, rem_budget).await;
-            return;
-        }
-
-        // Fast-settle `OpCtxRelease` / `OpClose(0)` right after detaching `port.slots` (`P1-01`),
-        // then complete `mux.release_context` inside this same supervised `JoinSet` task so JS workers
-        // immediately pipeline the next test while `Engine::shutdown` still drains all releases!
-        if op == RequestOpcode::OpCtxRelease || (op == RequestOpcode::OpClose && hdr.subcode == 0) {
-            let removed = {
-                let mut slots = port.slots.lock();
-                match slots.get(&hdr.slot_id) {
-                    Some(sl) if sl.slot_gen == hdr.slot_gen => Ok(slots.remove(&hdr.slot_id)),
-                    Some(sl) => Err(format!(
-                        "stale slot_gen {} (expected {})",
-                        hdr.slot_gen, sl.slot_gen
-                    )),
-                    None => Ok(None),
-                }
-            };
-            let elapsed_us = sub.submitted_at.elapsed().as_micros().min(u32::MAX as u128) as u32;
-            match removed {
-                Ok(maybe_sl) => {
-                    if let Some(ref sl) = maybe_sl {
-                        sl.sub_stop.store(true, Ordering::Release);
-                        if let Some(n) = sl.mux.page_notify(sl.page_id) {
-                            n.notify_waiters();
-                        }
-                        if let Some(w) = sl.mux.wake_notify(sl.page_id) {
-                            w.notify_waiters();
-                        }
-                    }
-                    port.settle_command(
-                        hdr.req_id,
-                        token,
-                        WireStatus::Ok,
-                        hdr.slot_id,
-                        hdr.slot_gen,
-                        0,
-                        elapsed_us,
-                        Bytes::from_static(b"{\"released\":true}"),
-                    );
-                    if let Some(sl) = maybe_sl {
-                        let _ = sl.mux.release_context(&sl.browser_context_id).await;
-                    }
-                }
-                Err(msg) => {
-                    let err_json = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
-                    port.settle_command(
-                        hdr.req_id,
-                        token,
-                        WireStatus::TargetClosed,
-                        hdr.slot_id,
-                        hdr.slot_gen,
-                        0,
-                        elapsed_us,
-                        Bytes::from(err_json),
-                    );
-                }
-            }
             return;
         }
 
@@ -1626,11 +1842,21 @@ impl Engine {
         rem_budget: Option<u64>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<(u32, Bytes), (WireStatus, String)> {
-        // Respect disabled timeouts (`rem_budget == None`) without a fake 300s cap (`P1-07`).
-        let cdp_timeout = rem_budget
-            .map(Duration::from_millis)
-            .unwrap_or_else(|| Duration::from_secs(86_400));
         let deadline = rem_budget.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let step_timeout = |dl_opt: Option<Instant>,
+                            timeout_status: WireStatus,
+                            reason: &str|
+         -> Result<Duration, (WireStatus, String)> {
+            match dl_opt {
+                Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                    Some(d) if !d.is_zero() => Ok(d),
+                    _ => Err((timeout_status, reason.to_string())),
+                },
+                // Truly unbounded when `timeout == 0` (`R2-P1-09`: ~10 years avoids `Instant::now() + dur` overflow!)
+                None => Ok(Duration::from_secs(315_360_000)),
+            }
+        };
+        let cdp_timeout = step_timeout(deadline, WireStatus::Timeout, "operation timed out")?;
         let args: Value = if payload.is_empty() {
             json!({})
         } else {
@@ -1638,39 +1864,44 @@ impl Engine {
                 .map_err(|e| (WireStatus::InputErr, format!("invalid JSON payload: {e}")))?
         };
 
-        let resolve_page =
-            |port: &Arc<Port>,
-             slot_id: u16,
-             slot_gen: u16|
-             -> Result<(Arc<CdpBrowserMux>, u64, String), (WireStatus, String)> {
-                let slots = port.slots.lock();
-                let sl = slots.get(&slot_id).ok_or_else(|| {
-                    (
-                        WireStatus::TargetClosed,
-                        format!("slot {slot_id} is closed"),
-                    )
-                })?;
-                if sl.slot_gen != slot_gen {
-                    return Err((
-                        WireStatus::TargetClosed,
-                        format!("stale slot_gen {slot_gen} (expected {})", sl.slot_gen),
-                    ));
-                }
-                if !sl.mux.is_healthy()
-                    || sl.mux.conn_id() != sl.mux_conn_id
-                    || sl.mux.current_epoch() != sl.browser_epoch
-                {
-                    return Err((
-                        WireStatus::TargetClosed,
-                        "browser connection or epoch retired".into(),
-                    ));
-                }
-                Ok((
-                    Arc::clone(&sl.mux),
-                    sl.page_id,
-                    sl.browser_context_id.clone(),
-                ))
-            };
+        type ResolvedPageLease = (Arc<CdpBrowserMux>, u64, String, LeaseOpGuard);
+        let resolve_page = |port: &Arc<Port>,
+                            slot_id: u16,
+                            slot_gen: u16|
+         -> Result<ResolvedPageLease, (WireStatus, String)> {
+            let slots = port.slots.lock();
+            let sl = slots.get(&slot_id).ok_or_else(|| {
+                (
+                    WireStatus::TargetClosed,
+                    format!("slot {slot_id} is closed"),
+                )
+            })?;
+            if sl.slot_gen != slot_gen {
+                return Err((
+                    WireStatus::TargetClosed,
+                    format!("stale slot_gen {slot_gen} (expected {})", sl.slot_gen),
+                ));
+            }
+            if sl.lifecycle.is_cancelled() {
+                return Err((WireStatus::TargetClosed, "context lease closed".into()));
+            }
+            if !sl.mux.is_healthy()
+                || sl.mux.conn_id() != sl.mux_conn_id
+                || sl.mux.current_epoch() != sl.browser_epoch
+            {
+                return Err((
+                    WireStatus::TargetClosed,
+                    "browser connection or epoch retired".into(),
+                ));
+            }
+            sl.lifecycle.active_ops.fetch_add(1, Ordering::AcqRel);
+            Ok((
+                Arc::clone(&sl.mux),
+                sl.page_id,
+                sl.browser_context_id.clone(),
+                LeaseOpGuard(Arc::clone(&sl.lifecycle)),
+            ))
+        };
 
         match op {
             RequestOpcode::OpCtxLease => {
@@ -1686,6 +1917,7 @@ impl Engine {
                     .lease_context(opts)
                     .await
                     .map_err(|e| map_cdp_err(&mux, None, e))?;
+                self.record_peak_leases(mux.peak_active_leases());
                 let (slot_id, slot_gen) = match port.allocate_slot_id() {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -1693,6 +1925,7 @@ impl Engine {
                         return Err((WireStatus::InputErr, e));
                     }
                 };
+                let lifecycle = Arc::new(LeaseLifecycle::new());
                 port.slots.lock().insert(
                     slot_id,
                     SlotLease {
@@ -1704,6 +1937,7 @@ impl Engine {
                         page_id,
                         sub_id: None,
                         sub_stop: Arc::new(AtomicBool::new(false)),
+                        lifecycle: Arc::clone(&lifecycle),
                     },
                 );
                 // Linearized post-insert close/cancel check (`P1-05`):
@@ -1722,6 +1956,8 @@ impl Engine {
                         }
                     };
                     if should_release {
+                        lifecycle.cancel();
+                        lifecycle.await_quiesced(Duration::from_secs(2)).await;
                         let _ = mux.release_context(&ctx_id).await;
                     }
                     return Err((WireStatus::Cancelled, "context lease cancelled".into()));
@@ -1737,7 +1973,8 @@ impl Engine {
                 Ok((seq, json_bytes(&resp)))
             }
             RequestOpcode::OpCtxRelease | RequestOpcode::OpClose if hdr.subcode == 0 => {
-                // Validate `slot_gen` under the SAME lock BEFORE removing (`P1-01`).
+                // Single unified release implementation (`R2-P0-02` & `R2-P3-02`):
+                // atomically invalidates lease, cancels & quiesces all active operations, then releases context!
                 let removed = {
                     let mut slots = port.slots.lock();
                     match slots.get(&hdr.slot_id) {
@@ -1755,6 +1992,7 @@ impl Engine {
                     }
                 };
                 if let Some(sl) = removed {
+                    sl.lifecycle.cancel();
                     sl.sub_stop.store(true, Ordering::Release);
                     if let Some(n) = sl.mux.page_notify(sl.page_id) {
                         n.notify_waiters();
@@ -1762,6 +2000,7 @@ impl Engine {
                     if let Some(w) = sl.mux.wake_notify(sl.page_id) {
                         w.notify_waiters();
                     }
+                    sl.lifecycle.await_quiesced(Duration::from_secs(3)).await;
                     sl.mux
                         .release_context(&sl.browser_context_id)
                         .await
@@ -1771,7 +2010,8 @@ impl Engine {
             }
             RequestOpcode::OpClose => {
                 // subcode 2: release remote JSHandle / ElementHandle
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 if let Some(obj_id) = args.get("objectId").and_then(Value::as_str) {
                     let _ = mux.release_handle(page_id, obj_id).await;
                 }
@@ -1781,7 +2021,8 @@ impl Engine {
                 ))
             }
             RequestOpcode::OpNav => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, lease_guard) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                lease_guard.ensure_active()?;
                 let res = match hdr.subcode {
                     1 => {
                         let url = args
@@ -1834,7 +2075,8 @@ impl Engine {
                 Ok((mux.current_event_seq(page_id) as u32, json_bytes(&res)))
             }
             RequestOpcode::OpWaitLoad => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 if hdr.subcode == 3 {
                     let cur = mux
                         .current_url(page_id)
@@ -1866,7 +2108,8 @@ impl Engine {
                 ))
             }
             RequestOpcode::OpEmulate => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 match hdr.subcode {
                     1 => {
                         let w = args.get("width").and_then(Value::as_u64).unwrap_or(1280) as u32;
@@ -1898,7 +2141,8 @@ impl Engine {
                 ))
             }
             RequestOpcode::OpClock => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 let fixed_ms = args
                     .get("fixedTimeMs")
                     .and_then(Value::as_f64)
@@ -1913,7 +2157,8 @@ impl Engine {
                 ))
             }
             RequestOpcode::OpCtxInitScript => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 let script = args
                     .get("source")
                     .and_then(Value::as_str)
@@ -1928,7 +2173,8 @@ impl Engine {
                 ))
             }
             RequestOpcode::OpCtxOffline => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 let offline = args
                     .get("offline")
                     .and_then(Value::as_bool)
@@ -1942,7 +2188,8 @@ impl Engine {
                 ))
             }
             RequestOpcode::OpCtxCookies => {
-                let (mux, page_id, ctx_id) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, ctx_id, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 match hdr.subcode {
                     1 => {
                         let res = mux
@@ -1992,7 +2239,8 @@ impl Engine {
                 }
             }
             RequestOpcode::OpEval => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, lease_guard) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                lease_guard.ensure_active()?;
                 let frame_id = args.get("frameId").and_then(Value::as_str);
                 let res = match hdr.subcode {
                     // 1: main world returnByValue; 2: isolated world returnByValue; 3: return objectId handle
@@ -2035,6 +2283,16 @@ impl Engine {
                         .await
                         .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?
                     }
+                    // 5: describe_element_frames via true handle session (`R2-P2-06`)
+                    5 => {
+                        let obj_id = args
+                            .get("objectId")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| (WireStatus::InputErr, "missing objectId".into()))?;
+                        mux.describe_element_frames(page_id, obj_id, cdp_timeout)
+                            .await
+                            .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?
+                    }
                     _ => return Err((WireStatus::InputErr, "unknown OpEval subcode".into())),
                 };
                 if let Some(exc) = res.get("exceptionDetails") {
@@ -2049,7 +2307,9 @@ impl Engine {
                 Ok((mux.current_event_seq(page_id) as u32, json_bytes(&res)))
             }
             RequestOpcode::OpInputRaw => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, lease_guard) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                step_timeout(deadline, WireStatus::Timeout, "raw input timed out")?;
+                lease_guard.ensure_active()?;
                 match hdr.subcode {
                     1 => {
                         let key = args
@@ -2098,7 +2358,8 @@ impl Engine {
                 ))
             }
             RequestOpcode::OpLocatorQuery => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, lease_guard) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                lease_guard.ensure_active()?;
                 let isolated = args
                     .get("isolated")
                     .and_then(Value::as_bool)
@@ -2136,7 +2397,7 @@ impl Engine {
                 Ok((mux.current_event_seq(page_id) as u32, json_bytes(&res)))
             }
             RequestOpcode::OpLocatorAssert | RequestOpcode::OpPageAssert => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, lease_guard) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 let wake = mux
                     .wake_notify(page_id)
                     .ok_or_else(|| (WireStatus::TargetClosed, "page closed".into()))?;
@@ -2155,13 +2416,24 @@ impl Engine {
                     let is_not = args.get("isNot").and_then(Value::as_bool).unwrap_or(false);
 
                     loop {
+                        lease_guard.ensure_active()?;
                         let notified = page_notify.notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
+                        let lease_cancelled = lease_guard.0.cancel_notify.notified();
+                        tokio::pin!(lease_cancelled);
+                        lease_cancelled.as_mut().enable();
                         let cur_url = mux
                             .current_url(page_id)
                             .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                         let matched = if is_regex {
+                            let eval_budget = step_timeout(
+                                deadline,
+                                WireStatus::AssertFail,
+                                &format!(
+                                    "Expected page URL to match '{expected}', received '{cur_url}'"
+                                ),
+                            )?;
                             let check_expr = format!(
                                 "new RegExp({}, {}).test({})",
                                 serde_json::to_string(expected).unwrap(),
@@ -2169,13 +2441,7 @@ impl Engine {
                                 serde_json::to_string(&cur_url).unwrap()
                             );
                             match mux
-                                .eval_in_world(
-                                    page_id,
-                                    true,
-                                    &check_expr,
-                                    true,
-                                    Duration::from_secs(2),
-                                )
+                                .eval_in_world(page_id, true, &check_expr, true, eval_budget)
                                 .await
                             {
                                 Ok(v) => {
@@ -2225,6 +2491,12 @@ impl Engine {
                         };
                         let ok = if is_not { !matched } else { matched };
                         if ok {
+                            step_timeout(
+                                deadline,
+                                WireStatus::AssertFail,
+                                "assertion deadline expired before completion",
+                            )?;
+                            lease_guard.ensure_active()?;
                             return Ok((
                                 mux.current_event_seq(page_id) as u32,
                                 json_bytes(&json!({ "pass": true, "actual": cur_url })),
@@ -2246,7 +2518,10 @@ impl Engine {
                             Some(dl) => (dl - now).min(Duration::from_millis(25)),
                             None => Duration::from_millis(25),
                         };
-                        let _ = tokio::time::timeout(wait_dur, notified).await;
+                        tokio::select! {
+                            _ = &mut lease_cancelled => return Err((WireStatus::TargetClosed, "context lease closed".into())),
+                            _ = tokio::time::timeout(wait_dur, notified) => {}
+                        }
                     }
                 }
 
@@ -2270,15 +2545,15 @@ impl Engine {
                 let mut last_reason = String::from("assertion timed out");
                 let mut poll_step: u32 = 0;
                 loop {
+                    lease_guard.ensure_active()?;
                     let notified = wake.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    let eval_timeout = match deadline {
-                        Some(dl) => dl
-                            .saturating_duration_since(Instant::now())
-                            .max(Duration::from_millis(100)),
-                        None => Duration::from_secs(30),
-                    };
+                    let lease_cancelled = lease_guard.0.cancel_notify.notified();
+                    tokio::pin!(lease_cancelled);
+                    lease_cancelled.as_mut().enable();
+                    let eval_timeout =
+                        step_timeout(deadline, WireStatus::AssertFail, &last_reason)?;
                     let eval_res = if let Some(fn_name) = pw_fn {
                         mux.call_pw_fn(page_id, fn_name, pw_args, true, eval_timeout)
                             .await
@@ -2311,6 +2586,12 @@ impl Engine {
                                     val.get("status").and_then(Value::as_str).unwrap_or("retry");
                                 match status {
                                     "pass" => {
+                                        step_timeout(
+                                            deadline,
+                                            WireStatus::AssertFail,
+                                            &last_reason,
+                                        )?;
+                                        lease_guard.ensure_active()?;
                                         return Ok((
                                             mux.current_event_seq(page_id) as u32,
                                             json_bytes(val),
@@ -2365,11 +2646,14 @@ impl Engine {
                         Some(dl) => (dl - now).min(Duration::from_millis(backoff_ms)),
                         None => Duration::from_millis(backoff_ms),
                     };
-                    let _ = tokio::time::timeout(wait_dur, notified).await;
+                    tokio::select! {
+                        _ = &mut lease_cancelled => return Err((WireStatus::TargetClosed, "context lease closed".into())),
+                        _ = tokio::time::timeout(wait_dur, notified) => {}
+                    }
                 }
             }
             RequestOpcode::OpLocatorAction => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, lease_guard) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 let wake = mux
                     .wake_notify(page_id)
                     .ok_or_else(|| (WireStatus::TargetClosed, "page closed".into()))?;
@@ -2403,15 +2687,15 @@ impl Engine {
 
                 let ready_val = 'action_attempt: loop {
                     let candidate = loop {
+                        lease_guard.ensure_active()?;
                         let notified = wake.notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
-                        let eval_timeout = match deadline {
-                            Some(dl) => dl
-                                .saturating_duration_since(Instant::now())
-                                .max(Duration::from_millis(100)),
-                            None => Duration::from_secs(30),
-                        };
+                        let lease_cancelled = lease_guard.0.cancel_notify.notified();
+                        tokio::pin!(lease_cancelled);
+                        lease_cancelled.as_mut().enable();
+                        let eval_timeout =
+                            step_timeout(deadline, WireStatus::Timeout, &last_reason)?;
                         let eval_res = if let Some(fn_name) = pw_fn {
                             mux.call_pw_fn(page_id, fn_name, pw_args, true, eval_timeout)
                                 .await
@@ -2444,7 +2728,15 @@ impl Engine {
                                         .and_then(Value::as_str)
                                         .unwrap_or("retry")
                                     {
-                                        "ready" | "done" => break val.clone(),
+                                        "ready" | "done" => {
+                                            step_timeout(
+                                                deadline,
+                                                WireStatus::Timeout,
+                                                &last_reason,
+                                            )?;
+                                            lease_guard.ensure_active()?;
+                                            break val.clone();
+                                        }
                                         "strict_violation" => {
                                             let m = val
                                                 .get("message")
@@ -2502,7 +2794,10 @@ impl Engine {
                             Some(dl) => (dl - now).min(Duration::from_millis(backoff_ms)),
                             None => Duration::from_millis(backoff_ms),
                         };
-                        let _ = tokio::time::timeout(wait_dur, notified).await;
+                        tokio::select! {
+                            _ = &mut lease_cancelled => return Err((WireStatus::TargetClosed, "context lease closed".into())),
+                            _ = tokio::time::timeout(wait_dur, notified) => {}
+                        }
                     };
 
                     if candidate.get("status").and_then(Value::as_str) != Some("ready") {
@@ -2517,13 +2812,19 @@ impl Engine {
                         .unwrap_or("left")
                         .to_string();
 
+                    step_timeout(deadline, WireStatus::Timeout, &last_reason)?;
+                    lease_guard.ensure_active()?;
+
                     match action_kind {
                         "click" | "check" | "uncheck" | "dblclick" => {
                             if !force && (verify_hit_steps.is_some() || verify_hit_fn.is_some()) {
-                                // Two-phase hover + pre-press hit verification (`docs/03` §4.1, `P1-16`)!
+                                // Two-phase hover + pre-press hit verification (`docs/03` §4.1, `P1-16`, `R2-P1-09`, `R2-P2-08`)!
                                 mux.dispatch_input(page_id, InputAction::Hover { x, y })
                                     .await
                                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
+                                let hit_budget =
+                                    step_timeout(deadline, WireStatus::Timeout, &last_reason)?;
+                                lease_guard.ensure_active()?;
                                 let hit_eval = if let Some(steps_val) = verify_hit_steps {
                                     let rect_val =
                                         candidate.get("rect").cloned().unwrap_or(Value::Null);
@@ -2532,7 +2833,7 @@ impl Engine {
                                         "verifyHitAtPoint",
                                         &[steps_val.clone(), json!(x), json!(y), rect_val],
                                         true,
-                                        Duration::from_secs(2),
+                                        hit_budget,
                                     )
                                     .await
                                 } else {
@@ -2545,14 +2846,8 @@ impl Engine {
                                         })
                                         .unwrap_or_else(|| "null".into());
                                     let check_expr = format!("({vfn})({x}, {y}, {rect_json})");
-                                    mux.eval_in_world(
-                                        page_id,
-                                        true,
-                                        &check_expr,
-                                        true,
-                                        Duration::from_secs(2),
-                                    )
-                                    .await
+                                    mux.eval_in_world(page_id, true, &check_expr, true, hit_budget)
+                                        .await
                                 };
                                 let hit_ok = match hit_eval {
                                     Ok(v) => {
@@ -2561,6 +2856,15 @@ impl Engine {
                                             .and_then(Value::as_str)
                                         {
                                             last_reason = m.to_string();
+                                        }
+                                        if v.pointer("/result/value/strictViolation")
+                                            .and_then(Value::as_bool)
+                                            == Some(true)
+                                        {
+                                            return Err((
+                                                WireStatus::InputErr,
+                                                format!("StrictModeViolationError: {last_reason}"),
+                                            ));
                                         }
                                         v.pointer("/result/value/ok")
                                             .and_then(Value::as_bool)
@@ -2582,9 +2886,15 @@ impl Engine {
                                     {
                                         return Err((WireStatus::Timeout, last_reason));
                                     }
-                                    tokio::time::sleep(Duration::from_millis(8)).await;
+                                    let wait_dur = match deadline {
+                                        Some(dl) => (dl - now).min(Duration::from_millis(8)),
+                                        None => Duration::from_millis(8),
+                                    };
+                                    tokio::time::sleep(wait_dur).await;
                                     continue 'action_attempt;
                                 }
+                                step_timeout(deadline, WireStatus::Timeout, &last_reason)?;
+                                lease_guard.ensure_active()?;
                                 let press_act = if action_kind == "dblclick" {
                                     InputAction::MouseDblPressRelease { x, y, button }
                                 } else {
@@ -2652,13 +2962,15 @@ impl Engine {
 
                     // Post-condition verification for `check` / `uncheck` (`docs/03` §4.1)!
                     if let Some(steps_val) = args.get("postVerifySteps") {
+                        let post_budget =
+                            step_timeout(deadline, WireStatus::Timeout, &last_reason)?;
                         let vres = mux
                             .call_pw_fn(
                                 page_id,
                                 "isCheckedBySteps",
                                 &[steps_val.clone(), json!(action_kind == "check")],
                                 true,
-                                Duration::from_secs(2),
+                                post_budget,
                             )
                             .await
                             .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
@@ -2671,8 +2983,10 @@ impl Engine {
                     } else if let Some(verify_expr) =
                         args.get("postVerifyExpr").and_then(Value::as_str)
                     {
+                        let post_budget =
+                            step_timeout(deadline, WireStatus::Timeout, &last_reason)?;
                         let vres = mux
-                            .eval_in_world(page_id, true, verify_expr, true, Duration::from_secs(2))
+                            .eval_in_world(page_id, true, verify_expr, true, post_budget)
                             .await
                             .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                         if vres.pointer("/result/value").and_then(Value::as_bool) != Some(true) {
@@ -2692,7 +3006,8 @@ impl Engine {
                 ))
             }
             RequestOpcode::OpSubscribe => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 let sub_id = args.get("subId").and_then(Value::as_u64).unwrap_or(1) as u32;
                 let since_seq = args.get("sinceSeq").and_then(Value::as_u64).unwrap_or(0);
 
@@ -2794,7 +3109,8 @@ impl Engine {
                 Ok((0, Bytes::from_static(b"{\"unsubscribed\":true}")))
             }
             RequestOpcode::OpRouteRegister => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 mux.set_page_route_enabled(page_id, true)
                     .await
                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
@@ -2804,7 +3120,8 @@ impl Engine {
                 ))
             }
             RequestOpcode::OpRouteUnregister => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 mux.set_page_route_enabled(page_id, false)
                     .await
                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
@@ -2820,7 +3137,8 @@ impl Engine {
                         "response body reads must use OpWaitLoad subcode 2".into(),
                     ));
                 }
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 let pause_id = args
                     .get("pauseId")
                     .and_then(Value::as_u64)
@@ -2839,7 +3157,8 @@ impl Engine {
                 ))
             }
             RequestOpcode::OpScreenshot => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 let sid = mux
                     .main_session_id(page_id)
                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
@@ -2856,7 +3175,8 @@ impl Engine {
                 Ok((mux.current_event_seq(page_id) as u32, json_bytes(&res)))
             }
             RequestOpcode::OpCdpPassthrough => {
-                let (mux, page_id, _) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 let sid = mux
                     .main_session_id(page_id)
                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
@@ -3064,7 +3384,7 @@ pub unsafe extern "C" fn pw_engine_init(cfg_ptr: *const u8, cfg_len: usize) -> i
         };
         match Engine::init(cfg) {
             Ok(eng) => eng.id as i64,
-            Err(_) => ERR_INVALID_ARG as i64,
+            Err(code) => code as i64,
         }
     }))
     .unwrap_or(ERR_INTERNAL_PANIC as i64)
@@ -3086,14 +3406,30 @@ pub extern "C" fn pw_engine_target_concurrency(
     engine_id: u64,
     active_total: u32,
     completed_delta: u32,
+    bun_lag_us: u32,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(eng) = engine_registry().lock().get(&engine_id).cloned() else {
             return -1;
         };
-        eng.recommend_target_concurrency(active_total as usize, completed_delta as usize)
+        eng.recommend_target_concurrency(
+            active_total as usize,
+            completed_delta as usize,
+            bun_lag_us,
+        )
     }))
     .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pw_engine_peak_active_leases(engine_id: u64) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(eng) = engine_registry().lock().get(&engine_id).cloned() else {
+            return 0;
+        };
+        eng.peak_active_leases() as u32
+    }))
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -3689,6 +4025,180 @@ mod tests {
         let ch_rel = CompletionHeader::decode(&buf[..n_rel]).unwrap();
         assert_eq!(ch_rel.req_id, 304);
         assert_eq!(ch_rel.status, WireStatus::Ok);
+
+        pw_engine_shutdown(eng_id);
+    }
+
+    #[test]
+    fn chunked_33mib_upload_survives_backpressure_and_binary_cancel_123_and_startup_cap() {
+        // 1. Insufficient startup memory budget fails closed (`ERR_INSUFFICIENT_RESOURCES`, `R2-P1-04`).
+        let low_cfg = serde_json::to_vec(&json!({
+            "cpu_cores": 4.0,
+            "total_mem_mb": 128.0,
+            "lazy_browser": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            unsafe { pw_engine_init(low_cfg.as_ptr(), low_cfg.len()) },
+            ERR_INSUFFICIENT_RESOURCES as i64
+        );
+
+        // 2. `inflight_cap = 1` engine to verify `32 MiB + 1 B` chunked upload survives backpressure (`R2-P1-01`),
+        //    duplicate immediate-ack req_id rejection, and binary `OpCancel` on `req_id = 123` (`0x7b`, `R2-P2-01`).
+        let cfg = serde_json::to_vec(&json!({
+            "queue_cap_frames": 4,
+            "inflight_cap": 1,
+            "lazy_browser": true,
+        }))
+        .unwrap();
+        let eng_id = unsafe { pw_engine_init(cfg.as_ptr(), cfg.len()) } as u64;
+        assert!(eng_id > 0);
+        let port = pw_port_open(eng_id);
+        assert_ne!(port, 0);
+
+        // Occupy the sole in-flight slot with `req_id = 123` (`0x7b == '{'`)!
+        let f_hold = build_req_frame(
+            RequestOpcode::OpCdpPassthrough,
+            0xFF01,
+            123,
+            TimeoutSpec::Disabled,
+            b"{}",
+        );
+        assert_eq!(
+            unsafe { pw_submit(eng_id, port, f_hold.as_ptr(), f_hold.len()) },
+            0
+        );
+        // Let the port worker dequeue `123` into in-flight execution.
+        thread::sleep(Duration::from_millis(15));
+
+        // Duplicate `req_id = 123` on an immediate-ack control frame MUST be rejected (`R2-P2-01`)!
+        let mut dup_cancel = build_req_frame(
+            RequestOpcode::OpCancel,
+            1,
+            123,
+            TimeoutSpec::Millis(1000),
+            &123u32.to_le_bytes(),
+        );
+        assert_eq!(
+            unsafe { pw_submit(eng_id, port, dup_cancel.as_ptr(), dup_cancel.len()) },
+            ERR_DUPLICATE_REQ
+        );
+
+        // Upload `32 MiB + 1 B` (`33,554,433 B`) across 9 chunks (`<= 4 MiB` each) (`R2-P1-01`).
+        let total_large = 32 * 1024 * 1024 + 1;
+        let chunk_sz = 4 * 1024 * 1024;
+        let chunk_id: u32 = 9001;
+        let mut uploaded = 0usize;
+        let mut upload_req_id = 500u32;
+        let mut drain_buf = vec![0u8; 4096];
+        while uploaded < total_large {
+            let take = (total_large - uploaded).min(chunk_sz);
+            let mut body = Vec::with_capacity(4 + take);
+            body.extend_from_slice(&chunk_id.to_le_bytes());
+            body.resize(4 + take, b'A');
+            let hdr = RequestHeader {
+                hdr_flags: 0,
+                opcode: OpcodeKind::Transport(TransportControl::UploadChunk),
+                subcode: 0,
+                req_id: upload_req_id,
+                slot_id: 0,
+                slot_gen: 0,
+                timeout: TimeoutSpec::Millis(2000),
+                wire_len: body.len() as u32,
+            };
+            let mut raw = vec![0u8; HEADER_LEN + body.len()];
+            let mut h = [0u8; HEADER_LEN];
+            hdr.encode_into(&mut h);
+            raw[..HEADER_LEN].copy_from_slice(&h);
+            raw[HEADER_LEN..].copy_from_slice(&body);
+            assert_eq!(
+                unsafe { pw_submit(eng_id, port, raw.as_ptr(), raw.len()) },
+                0
+            );
+            let _ = wait_and_drain(eng_id, port, &mut drain_buf);
+            uploaded += take;
+            upload_req_id += 1;
+        }
+
+        // Submit the business request referencing `chunk_id = 9001` while `inflight_cap = 1` is FULL!
+        // It MUST hit `ERR_BACKPRESSURE` WITHOUT losing the assembled `33,554,433 B` upload buffer!
+        let large_hdr = RequestHeader {
+            hdr_flags: HDR_FLAG_CHUNKED_LARGE_REQ,
+            opcode: OpcodeKind::Business(RequestOpcode::OpCdpPassthrough),
+            subcode: 0xFF00,
+            req_id: 700,
+            slot_id: 0,
+            slot_gen: 0,
+            timeout: TimeoutSpec::Millis(5000),
+            wire_len: 4,
+        };
+        let mut large_frame = [0u8; HEADER_LEN + 4];
+        let mut lh = [0u8; HEADER_LEN];
+        large_hdr.encode_into(&mut lh);
+        large_frame[..HEADER_LEN].copy_from_slice(&lh);
+        large_frame[HEADER_LEN..].copy_from_slice(&chunk_id.to_le_bytes());
+        assert_eq!(
+            unsafe { pw_submit(eng_id, port, large_frame.as_ptr(), large_frame.len()) },
+            ERR_BACKPRESSURE
+        );
+
+        // Cancel `req_id = 123` using binary `subcode = 1` (`0x7b 0x00 0x00 0x00`) with non-colliding `req_id = 701`!
+        RequestHeader {
+            hdr_flags: 0,
+            opcode: OpcodeKind::Business(RequestOpcode::OpCancel),
+            subcode: 1,
+            req_id: 701,
+            slot_id: 0,
+            slot_gen: 0,
+            timeout: TimeoutSpec::Millis(1000),
+            wire_len: 4,
+        }
+        .encode_into((&mut dup_cancel[..HEADER_LEN]).try_into().unwrap());
+        assert_eq!(
+            unsafe { pw_submit(eng_id, port, dup_cancel.as_ptr(), dup_cancel.len()) },
+            0
+        );
+
+        // Drain cancellation + `WriteCredit`, then retry `large_frame`: it MUST succeed and echo all `33,554,433 B`!
+        let _ = wait_and_drain(eng_id, port, &mut drain_buf);
+        assert_eq!(
+            unsafe { pw_submit(eng_id, port, large_frame.as_ptr(), large_frame.len()) },
+            0
+        );
+        let mut got_large = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !got_large && Instant::now() < deadline {
+            let n = wait_and_drain(eng_id, port, &mut drain_buf) as usize;
+            let mut off = 0;
+            while off < n {
+                let ch = CompletionHeader::decode(&drain_buf[off..]).unwrap();
+                if ch.frame_kind == FrameKind::CommandResult && ch.req_id == 700 {
+                    assert_eq!(ch.status, WireStatus::Ok);
+                    assert_eq!(ch.storage_mode, StorageMode::LargeBlobRef);
+                    let bref =
+                        LargeBlobRef::decode(&drain_buf[off + HEADER_LEN..off + HEADER_LEN + 16])
+                            .unwrap();
+                    assert_eq!(bref.logical_len as usize, total_large);
+                    let mut out_blob = vec![0u8; total_large];
+                    assert_eq!(
+                        unsafe {
+                            pw_take_blob(
+                                eng_id,
+                                port,
+                                bref.blob_id,
+                                bref.blob_gen,
+                                out_blob.as_mut_ptr(),
+                                out_blob.len(),
+                            )
+                        },
+                        total_large as isize
+                    );
+                    got_large = true;
+                }
+                off += HEADER_LEN + ch.wire_len as usize;
+            }
+        }
+        assert!(got_large, "expected 33 MiB chunked echo completion");
 
         pw_engine_shutdown(eng_id);
     }

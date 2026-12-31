@@ -79,10 +79,18 @@ export type FixtureDefFn = (
   testInfo: TestInfo,
 ) => Promise<void>;
 
-export type FixtureMap = Record<
+export interface RegisteredFixtureDef {
+  defId: number;
+  fn: FixtureDefFn;
+  scope: "test" | "worker";
+}
+
+export type FixtureInputMap = Record<
   string,
   FixtureDefFn | [FixtureDefFn, { scope?: "test" | "worker" }]
 >;
+
+export type FixtureMap = Record<string, RegisteredFixtureDef>;
 
 export interface TestInfo {
   title: string;
@@ -114,6 +122,7 @@ export interface CollectedTest {
   lock?: string;
   suiteChain: SuiteNode[];
   fixtures: FixtureMap;
+  fixtureRegistryId: number;
 }
 
 export interface SuiteNode {
@@ -275,7 +284,24 @@ export function extractFixtureNames(fn: (...args: any[]) => unknown): string[] {
   return names;
 }
 
-function makeTestObject(inheritedFixtures: FixtureMap): any {
+let nextFixtureRegistryId = 1;
+let nextFixtureDefId = 1;
+
+function normalizeFixtures(inherited: FixtureMap, custom: FixtureInputMap): FixtureMap {
+  const out: FixtureMap = { ...inherited };
+  for (const [k, raw] of Object.entries(custom)) {
+    const fn = Array.isArray(raw) ? raw[0] : raw;
+    const scope = Array.isArray(raw) ? (raw[1]?.scope ?? "test") : "test";
+    out[k] = {
+      defId: nextFixtureDefId++,
+      fn,
+      scope,
+    };
+  }
+  return out;
+}
+
+function makeTestObject(inheritedFixtures: FixtureMap, registryId = nextFixtureRegistryId++): any {
   const registerCase = (
     title: string,
     detailsOrFn: { tag?: string | string[]; lock?: string } | TestBodyFn,
@@ -309,6 +335,7 @@ function makeTestObject(inheritedFixtures: FixtureMap): any {
       lock,
       suiteChain: [...col.stack],
       fixtures: inheritedFixtures,
+      fixtureRegistryId: registryId,
     };
     currentSuite.children.push(entry);
     col.tests.push(entry);
@@ -465,8 +492,8 @@ function makeTestObject(inheritedFixtures: FixtureMap): any {
     return await body();
   };
 
-  testFn.extend = (customFixtures: FixtureMap) => {
-    return makeTestObject({ ...inheritedFixtures, ...customFixtures });
+  testFn.extend = (customFixtures: FixtureInputMap) => {
+    return makeTestObject(normalizeFixtures(inheritedFixtures, customFixtures));
   };
 
   return testFn;

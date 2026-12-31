@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { dirname, relative, resolve } from "node:path";
 import type { Writable } from "node:stream";
@@ -58,9 +58,12 @@ export interface RunSummary {
   flaky: number;
   skipped: number;
   durationMs: number;
+  peakActiveLeases?: number;
   failureFramesPath: string | null;
   failureYamlPath: string | null;
 }
+
+const TEARDOWN_TIMEOUT_MS = 5_000;
 
 interface WorkUnit {
   projectIdx: number;
@@ -80,8 +83,24 @@ interface WorkerFixtureEntry {
 
 interface WorkerSlot {
   port: PortClient;
-  workerFixtures: Map<string, WorkerFixtureEntry>;
+  projectIdx: number | null;
+  workerFixtures: Map<number, WorkerFixtureEntry>;
   quarantined: boolean;
+}
+
+function withBoundedTeardown<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+        Math.max(50, timeoutMs),
+      );
+    }),
+  ]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
 }
 
 export function parseWorkerSetting(
@@ -535,7 +554,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       ? config.projects
       : [{ name: "chromium", use: {} }];
 
-  let selectedProjects = rawProjects;
+  let primaryCandidateNames: Set<string>;
   if (cli.projectsFilter && cli.projectsFilter.length > 0) {
     const requested = new Set(cli.projectsFilter);
     for (const reqName of requested) {
@@ -543,36 +562,126 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
         throw new Error(`Project '${reqName}' not found in configuration`);
       }
     }
-    // Include transitive dependencies of requested projects
-    const neededNames = new Set<string>(requested);
-    let expanded = true;
-    while (expanded) {
-      expanded = false;
-      for (const p of rawProjects) {
-        if (neededNames.has(p.name)) {
-          for (const dep of p.dependencies ?? []) {
-            if (!neededNames.has(dep)) {
-              neededNames.add(dep);
-              expanded = true;
-            }
-          }
-        }
-      }
-    }
-    selectedProjects = rawProjects.filter((p) => neededNames.has(p.name));
+    primaryCandidateNames = requested;
+  } else {
+    primaryCandidateNames = new Set(rawProjects.map((p) => p.name));
   }
 
   // Chrome-only runtime contract (`docs/01` §1.1 & `docs/04` §4)
-  const activeProjects = selectedProjects.filter((p) => {
+  const isChromiumProject = (p: PlaywrightProjectConfig): boolean => {
     const bt = p.use?.browserName ?? p.use?.defaultBrowserType ?? "chromium";
     return bt === "chromium";
-  });
+  };
 
-  if (cli.projectsFilter && cli.projectsFilter.length > 0 && activeProjects.length === 0) {
+  const primaryProjects = rawProjects.filter(
+    (p) => primaryCandidateNames.has(p.name) && isChromiumProject(p),
+  );
+
+  if (cli.projectsFilter && cli.projectsFilter.length > 0 && primaryProjects.length === 0) {
     throw new Error(
       `Requested project(s) (${cli.projectsFilter.join(", ")}) use unsupported non-Chromium browsers`,
     );
   }
+
+  // Step 1: Collect primary tests first under CLI file filters, `--grep`, and `--shard` (`R2-P1-11`).
+  const fullyParallel = Boolean(cli.fullyParallel ?? config.fullyParallel);
+  const collectForProject = async (
+    pIdx: number,
+    proj: PlaywrightProjectConfig,
+    exemptFromPrimaryFilters: boolean,
+  ): Promise<{
+    units: WorkUnit[];
+    listed: Array<{ project: string; file: string; titlePath: string[] }>;
+    hasOnly: boolean;
+  }> => {
+    const testDir = resolve(configDir, proj.testDir ?? config.testDir ?? ".");
+    const files = discoverSpecFiles(
+      testDir,
+      exemptFromPrimaryFilters ? [] : cli.fileFilters,
+      exemptFromPrimaryFilters ? undefined : cli.shard,
+      proj.testMatch ?? config.testMatch,
+      proj.testIgnore ?? config.testIgnore,
+    );
+    const mergedUse: UseOptions = { ...(config.use ?? {}), ...(proj.use ?? {}) };
+    const retries =
+      cli.retries ?? proj.retries ?? (config.retries === "smart" ? 2 : (config.retries ?? 0));
+    const pTimeout = proj.timeout ?? defaultTimeout;
+    const units: WorkUnit[] = [];
+    const listed: Array<{ project: string; file: string; titlePath: string[] }> = [];
+    let hasOnly = false;
+
+    for (const file of files) {
+      const collected = await collectTestsFromFile(file);
+      let tests = collected.tests;
+      if (!exemptFromPrimaryFilters && cli.grep) {
+        tests = tests.filter((t) => cli.grep!.test(t.titlePath.join(" ")));
+      }
+      if (tests.some((t) => t.only)) {
+        hasOnly = true;
+      }
+      for (const t of tests) {
+        listed.push({ project: proj.name, file, titlePath: t.titlePath });
+      }
+      units.push(
+        ...buildWorkUnitsForFile(pIdx, proj, mergedUse, retries, pTimeout, fullyParallel, tests),
+      );
+    }
+    return {
+      units: units.filter((u) => u.tests.length > 0),
+      listed,
+      hasOnly,
+    };
+  };
+
+  const primaryCollectedByName = new Map<string, Awaited<ReturnType<typeof collectForProject>>>();
+  for (const proj of primaryProjects) {
+    primaryCollectedByName.set(proj.name, await collectForProject(0, proj, false));
+  }
+
+  // Step 2: Expand transitive dependency projects ONLY for primary projects that actually matched >=1 test (`R2-P1-11`).
+  const matchedPrimaryNames = new Set<string>();
+  for (const [name, col] of primaryCollectedByName) {
+    if (col.units.length > 0) {
+      matchedPrimaryNames.add(name);
+    }
+  }
+
+  const requiredDependencyNames = new Set<string>();
+  const neededProjectNames = new Set<string>(matchedPrimaryNames);
+  let expandedDeps = true;
+  while (expandedDeps) {
+    expandedDeps = false;
+    for (const p of rawProjects) {
+      if (neededProjectNames.has(p.name)) {
+        for (const dep of p.dependencies ?? []) {
+          const depProj = rawProjects.find((cand) => cand.name === dep);
+          if (!depProj) {
+            throw new Error(
+              `Dependency project '${dep}' required by '${p.name}' not found in configuration`,
+            );
+          }
+          if (!isChromiumProject(depProj)) {
+            throw new Error(
+              `Dependency project '${dep}' required by '${p.name}' uses unsupported non-Chromium browser`,
+            );
+          }
+          if (!requiredDependencyNames.has(dep)) {
+            requiredDependencyNames.add(dep);
+            expandedDeps = true;
+          }
+          if (!neededProjectNames.has(dep)) {
+            neededProjectNames.add(dep);
+            expandedDeps = true;
+          }
+        }
+      }
+    }
+  }
+
+  const activeProjects =
+    neededProjectNames.size > 0
+      ? rawProjects.filter((p) => neededProjectNames.has(p.name) && isChromiumProject(p))
+      : primaryProjects;
 
   const projectWaves = buildProjectWaves(activeProjects);
   const cpuCount = Math.max(1, cpus().length);
@@ -589,9 +698,9 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       : [config.webServer]
     : [];
   let engine: NativeEngine | null = null;
-  if (!cli.listOnly) {
+  if (!cli.listOnly && matchedPrimaryNames.size > 0) {
     const totalMemMb = Math.round(totalmem() / (1024 * 1024));
-    const rendererLimit = Math.min(5, Math.max(1, globalCap));
+    const rendererLimit = Math.max(1, globalCap);
     engine = new NativeEngine({
       renderer_limit: rendererLimit,
       warm_target: 1,
@@ -606,17 +715,23 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
   }
 
   let stopWebServers: (() => Promise<void>) | null = null;
+  let peakActiveLeases = 0;
   const idleSlots: WorkerSlot[] = [];
-  const closeWorkerSlot = async (slot: WorkerSlot): Promise<unknown[]> => {
+  const teardownWorkerFixtures = async (slot: WorkerSlot): Promise<unknown[]> => {
     const errs: unknown[] = [];
     for (const entry of [...slot.workerFixtures.values()].reverse()) {
       try {
-        await entry.teardown();
+        await withBoundedTeardown(entry.teardown(), TEARDOWN_TIMEOUT_MS, "Worker fixture teardown");
       } catch (e) {
         errs.push(e);
       }
     }
     slot.workerFixtures.clear();
+    slot.projectIdx = null;
+    return errs;
+  };
+  const closeWorkerSlot = async (slot: WorkerSlot): Promise<unknown[]> => {
+    const errs = await teardownWorkerFixtures(slot);
     slot.port.close();
     return errs;
   };
@@ -632,48 +747,34 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     const unitsByProject = new Map<number, WorkUnit[]>();
     const allListedTests: Array<{ project: string; file: string; titlePath: string[] }> = [];
     let sawOnly = false;
-    const fullyParallel = Boolean(cli.fullyParallel ?? config.fullyParallel);
 
     for (let pIdx = 0; pIdx < activeProjects.length; pIdx++) {
       const proj = activeProjects[pIdx]!;
-      const testDir = resolve(configDir, proj.testDir ?? config.testDir ?? ".");
-      const files = discoverSpecFiles(
-        testDir,
-        cli.fileFilters,
-        cli.shard,
-        proj.testMatch ?? config.testMatch,
-        proj.testIgnore ?? config.testIgnore,
-      );
-      const mergedUse: UseOptions = { ...(config.use ?? {}), ...(proj.use ?? {}) };
-      const retries =
-        cli.retries ?? proj.retries ?? (config.retries === "smart" ? 2 : (config.retries ?? 0));
-      const pTimeout = proj.timeout ?? defaultTimeout;
-      const projUnits: WorkUnit[] = [];
-
-      for (const file of files) {
-        const collected = await collectTestsFromFile(file);
-        let tests = collected.tests;
-        if (cli.grep) {
-          tests = tests.filter((t) => cli.grep!.test(t.titlePath.join(" ")));
-        }
-        if (tests.some((t) => t.only)) {
-          sawOnly = true;
-        }
-        for (const t of tests) {
-          allListedTests.push({ project: proj.name, file, titlePath: t.titlePath });
-        }
-        projUnits.push(
-          ...buildWorkUnitsForFile(pIdx, proj, mergedUse, retries, pTimeout, fullyParallel, tests),
-        );
+      const isRequiredDep = requiredDependencyNames.has(proj.name);
+      const col = isRequiredDep
+        ? await collectForProject(pIdx, proj, true)
+        : await collectForProject(pIdx, proj, false);
+      if (col.hasOnly) {
+        sawOnly = true;
       }
-      unitsByProject.set(pIdx, projUnits);
+      allListedTests.push(...col.listed);
+      if (isRequiredDep && col.units.length === 0) {
+        throw new Error(`Dependency setup project '${proj.name}' produced zero runnable tests`);
+      }
+      unitsByProject.set(pIdx, col.units);
     }
 
     if (sawOnly) {
       if (cli.forbidOnly || config.forbidOnly || process.env.CI) {
         throw new Error("test.only is forbidden when forbidOnly or CI is enabled");
       }
-      for (const list of unitsByProject.values()) {
+      for (const [pIdx, list] of unitsByProject.entries()) {
+        const projName = activeProjects[pIdx]?.name ?? "";
+        const listHasOnly = list.some((u) => u.tests.some((t) => t.only));
+        // Do not strip required dependency setup units unless `.only` was placed inside that setup project itself!
+        if (requiredDependencyNames.has(projName) && !listHasOnly) {
+          continue;
+        }
         for (const u of list) {
           u.tests = u.tests.filter((t) => t.only);
         }
@@ -741,12 +842,31 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       appendFileSync(failureYamlPath, yaml, "utf8");
     };
 
-    const acquireSlot = (): WorkerSlot =>
-      idleSlots.pop() ?? {
-        port: engine!.openPort(),
-        workerFixtures: new Map(),
-        quarantined: false,
-      };
+    const createFreshSlot = (projectIdx: number): WorkerSlot => ({
+      port: engine!.openPort(),
+      projectIdx,
+      workerFixtures: new Map(),
+      quarantined: false,
+    });
+
+    const acquireSlotForProject = async (projectIdx: number): Promise<WorkerSlot> => {
+      const matchingIdx = idleSlots.findIndex((s) => s.projectIdx === projectIdx);
+      if (matchingIdx !== -1) {
+        return idleSlots.splice(matchingIdx, 1)[0]!;
+      }
+      const reused = idleSlots.pop();
+      if (reused) {
+        if (reused.projectIdx !== null && reused.projectIdx !== projectIdx) {
+          const errs = await teardownWorkerFixtures(reused);
+          if (errs.length > 0) {
+            throw errs[0];
+          }
+        }
+        reused.projectIdx = projectIdx;
+        return reused;
+      }
+      return createFreshSlot(projectIdx);
+    };
 
     const failedProjectNames = new Set<string>();
     let completedDeltaSinceTick = 0;
@@ -773,18 +893,64 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       const heldLocks = new Set<string>();
 
       await new Promise<void>((resolveWave, rejectWave) => {
+        let waveSettled = false;
+        let currentAimdCap = globalCap;
+        let expectedTickAt = performance.now() + 200;
+
+        const finishWave = (err?: unknown) => {
+          if (waveSettled) return;
+          waveSettled = true;
+          clearInterval(schedTimer);
+          if (err !== undefined) {
+            rejectWave(err instanceof Error ? err : new Error(String(err)));
+          } else {
+            resolveWave();
+          }
+        };
+
+        const refreshSchedulerCap = (bunLagUs: number): boolean => {
+          try {
+            currentAimdCap = engine!.recommendTargetConcurrency(
+              activeTotal,
+              completedDeltaSinceTick,
+              bunLagUs,
+            );
+            completedDeltaSinceTick = 0;
+            return true;
+          } catch (schedErr) {
+            pendingUnits.length = 0;
+            finishWave(schedErr);
+            return false;
+          }
+        };
+
+        // Independent 200 ms monotonic AIMD control clock (`docs/05` §4 & `R2-P1-04`)!
+        const schedTimer = setInterval(() => {
+          const now = performance.now();
+          const lagUs = Math.max(0, Math.round((now - expectedTickAt) * 1000));
+          expectedTickAt = now + 200;
+          if (refreshSchedulerCap(lagUs)) {
+            pump();
+          }
+        }, 200);
+        schedTimer.unref?.();
+
+        if (!refreshSchedulerCap(0)) {
+          return;
+        }
+
         const pump = () => {
+          if (waveSettled) return;
           if (cli.maxFailures && failed >= cli.maxFailures) {
             pendingUnits.length = 0;
           }
           if (pendingUnits.length === 0 && activeTotal === 0) {
-            resolveWave();
+            finishWave();
             return;
           }
 
-          const aimdCap = engine!.recommendTargetConcurrency(activeTotal, completedDeltaSinceTick);
-          completedDeltaSinceTick = 0;
-          const effectiveGlobalCap = Math.max(1, Math.min(globalCap, aimdCap));
+          // Preserve `currentAimdCap === 0` (`DRAIN` / FD zero block) without `Math.max(1, ...)` (`R2-P1-04`)!
+          const effectiveGlobalCap = Math.max(0, Math.min(globalCap, currentAimdCap));
 
           let dispatched = true;
           while (dispatched && activeTotal < effectiveGlobalCap && pendingUnits.length > 0) {
@@ -802,18 +968,25 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
               if (cand.lockKey) heldLocks.add(cand.lockKey);
               dispatched = true;
 
-              const slot = acquireSlot();
-              void executeWorkUnit(
-                cand,
-                slot,
-                cwd,
-                runId,
-                shardStr,
-                expectTimeout,
-                Boolean(config.failOnFlakyTests),
-                writeDiagnosticFailure,
-              )
-                .then(async (stats) => {
+              void (async () => {
+                let slot = await acquireSlotForProject(cand.projectIdx);
+                const replaceQuarantinedSlot = async (): Promise<WorkerSlot> => {
+                  await closeWorkerSlot(slot).catch(() => {});
+                  slot = createFreshSlot(cand.projectIdx);
+                  return slot;
+                };
+                try {
+                  const stats = await executeWorkUnit(
+                    cand,
+                    () => slot,
+                    replaceQuarantinedSlot,
+                    cwd,
+                    runId,
+                    shardStr,
+                    expectTimeout,
+                    Boolean(config.failOnFlakyTests),
+                    writeDiagnosticFailure,
+                  );
                   passed += stats.passed;
                   failed += stats.failed;
                   flaky += stats.flaky;
@@ -831,12 +1004,10 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
                   } else {
                     idleSlots.push(slot);
                   }
-                })
-                .catch(async (err) => {
+                } catch (err) {
                   await closeWorkerSlot(slot).catch(() => {});
-                  rejectWave(err);
-                })
-                .finally(() => {
+                  finishWave(err);
+                } finally {
                   activeTotal -= 1;
                   activeByProjectIdx.set(
                     cand.projectIdx,
@@ -844,7 +1015,8 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
                   );
                   if (cand.lockKey) heldLocks.delete(cand.lockKey);
                   pump();
-                });
+                }
+              })();
               break;
             }
           }
@@ -864,7 +1036,13 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
         }
       }
     }
+    if (engine) {
+      peakActiveLeases = engine.peakActiveLeases();
+    }
   } finally {
+    if (engine) {
+      peakActiveLeases = Math.max(peakActiveLeases, engine.peakActiveLeases());
+    }
     for (const slot of idleSlots.splice(0)) {
       await closeWorkerSlot(slot).catch(() => {});
     }
@@ -875,6 +1053,25 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
   }
 
   const durationMs = performance.now() - startedAt;
+  const summary: RunSummary = {
+    runId,
+    passed,
+    failed,
+    flaky,
+    skipped,
+    durationMs,
+    peakActiveLeases,
+    failureFramesPath,
+    failureYamlPath,
+  };
+  try {
+    const metaDir = resolve(cwd, ".playweft");
+    mkdirSync(metaDir, { recursive: true });
+    writeFileSync(resolve(metaDir, "last-run.json"), JSON.stringify(summary), "utf8");
+  } catch {
+    // Read-only working directories may skip optional run summary persistence.
+  }
+
   console.log(
     `\n  ${passed} passed` +
       (flaky > 0 ? `, ${flaky} flaky` : "") +
@@ -883,16 +1080,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       ` (${(durationMs / 1000).toFixed(2)}s)`,
   );
 
-  return {
-    runId,
-    passed,
-    failed,
-    flaky,
-    skipped,
-    durationMs,
-    failureFramesPath,
-    failureYamlPath,
-  };
+  return summary;
 }
 
 function emitFlakyRejectedDiagnostic(
@@ -939,7 +1127,8 @@ function emitFlakyRejectedDiagnostic(
 
 async function executeWorkUnit(
   unit: WorkUnit,
-  slot: WorkerSlot,
+  getSlot: () => WorkerSlot,
+  replaceQuarantinedSlot: () => Promise<WorkerSlot>,
   cwd: string,
   runId: string,
   shardStr: string,
@@ -963,10 +1152,11 @@ async function executeWorkUnit(
           continue;
         }
         lastExecutedTest = t;
+        const curSlot = getSlot();
         const outcome = await executeSingleCase(
           t,
           unit,
-          slot,
+          curSlot,
           cwd,
           runId,
           shardStr,
@@ -984,8 +1174,8 @@ async function executeWorkUnit(
         } else {
           groupFailed = true;
         }
-        if (slot.quarantined) {
-          break;
+        if (curSlot.quarantined && !isFinalAttempt) {
+          await replaceQuarantinedSlot();
         }
       }
 
@@ -1017,8 +1207,11 @@ async function executeWorkUnit(
         return { passed: attemptPassed, failed: 0, flaky: 0, skipped: attemptSkipped };
       }
 
-      if (isFinalAttempt || slot.quarantined) {
+      if (isFinalAttempt) {
         return { passed: attemptPassed, failed: 1, flaky: 0, skipped: attemptSkipped };
+      }
+      if (getSlot().quarantined) {
+        await replaceQuarantinedSlot();
       }
     }
   }
@@ -1030,7 +1223,8 @@ async function executeWorkUnit(
   const beforeAllDone = new Set<SuiteNode>();
   const afterAllPending: SuiteNode[] = [];
 
-  for (const t of unit.tests) {
+  for (let tIdx = 0; tIdx < unit.tests.length; tIdx++) {
+    const t = unit.tests[tIdx]!;
     if (t.skip) {
       skipped += 1;
       continue;
@@ -1041,10 +1235,14 @@ async function executeWorkUnit(
 
     for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
       const isFinal = attempt === maxRetries + 1;
+      if (getSlot().quarantined) {
+        await replaceQuarantinedSlot();
+      }
+      const curSlot = getSlot();
       const outcome = await executeSingleCase(
         t,
         unit,
-        slot,
+        curSlot,
         cwd,
         runId,
         shardStr,
@@ -1055,6 +1253,9 @@ async function executeWorkUnit(
         afterAllPending,
         writeDiagnostic,
       );
+      if (curSlot.quarantined && (!isFinal || tIdx + 1 < unit.tests.length)) {
+        await replaceQuarantinedSlot();
+      }
       if (outcome === "skipped") {
         skipped += 1;
         break;
@@ -1073,13 +1274,10 @@ async function executeWorkUnit(
         }
         break;
       }
-      if (isFinal || slot.quarantined) {
+      if (isFinal) {
         failed += 1;
         break;
       }
-    }
-    if (slot.quarantined) {
-      break;
     }
   }
 
@@ -1118,7 +1316,11 @@ async function runSuiteAfterAllHooks(
   for (const s of [...suites].reverse()) {
     for (const hook of s.afterAll) {
       try {
-        await hook({}, dummyInfo);
+        await withBoundedTeardown(
+          Promise.resolve(hook({}, dummyInfo)),
+          TEARDOWN_TIMEOUT_MS,
+          "afterAll hook",
+        );
       } catch (err) {
         if (firstErr === null) firstErr = err;
       }
@@ -1291,7 +1493,7 @@ async function executeSingleCase(
     });
 
     teardowns.push(async () => {
-      const routeErr = page._takeUnhandledRouteError();
+      const routeErr = await page._drainActiveRoutes(2_000);
       await ctx.close();
       if (routeErr) {
         throw routeErr;
@@ -1300,18 +1502,29 @@ async function executeSingleCase(
     return { context: ctx, page };
   };
 
+  const getFixtureScope = (name: string): "test" | "worker" | null => {
+    if (name in t.fixtures) {
+      return t.fixtures[name]!.scope;
+    }
+    if (name === "page" || name === "context" || name === "request") {
+      return "test";
+    }
+    return null;
+  };
+
   const resolveFixture = async (
     name: string,
     stack = new Set<string>(),
     requiringScope: "test" | "worker" = "test",
   ): Promise<any> => {
+    // Validate dependency scope BEFORE checking previously cached values (`R2-P1-08`)!
+    const targetScope = getFixtureScope(name);
+    if (requiringScope === "worker" && targetScope === "test") {
+      throw new Error(`Worker-scoped fixture cannot depend on test-scoped fixture '${name}'`);
+    }
+
     if (name in resolvedFixtures) {
       return resolvedFixtures[name];
-    }
-    if (slot.workerFixtures.has(name)) {
-      const val = slot.workerFixtures.get(name)!.value;
-      resolvedFixtures[name] = val;
-      return val;
     }
     if (stack.has(name)) {
       throw new Error(`Circular fixture dependency involving '${name}'`);
@@ -1319,14 +1532,12 @@ async function executeSingleCase(
     stack.add(name);
 
     if (name in t.fixtures) {
-      const rawDef = t.fixtures[name]!;
-      const defFn: FixtureDefFn = Array.isArray(rawDef) ? rawDef[0] : rawDef;
-      const scope: "test" | "worker" = Array.isArray(rawDef)
-        ? (rawDef[1]?.scope ?? "test")
-        : "test";
-
-      if (requiringScope === "worker" && scope !== "worker") {
-        throw new Error(`Worker-scoped fixture cannot depend on test-scoped fixture '${name}'`);
+      const regDef = t.fixtures[name]!;
+      const { defId, fn: defFn, scope } = regDef;
+      if (scope === "worker" && slot.workerFixtures.has(defId)) {
+        const val = slot.workerFixtures.get(defId)!.value;
+        resolvedFixtures[name] = val;
+        return val;
       }
 
       const deps = extractFixtureNames(defFn);
@@ -1338,7 +1549,7 @@ async function executeSingleCase(
       const created = await instantiateCustomFixture(name, defFn, depBag, testInfo);
       resolvedFixtures[name] = created.value;
       if (scope === "worker") {
-        slot.workerFixtures.set(name, created);
+        slot.workerFixtures.set(defId, created);
       } else {
         teardowns.push(created.teardown);
       }
@@ -1437,16 +1648,26 @@ async function executeSingleCase(
   };
 
   await runWithRuntimeTestInfo(testInfo, async () => {
+    const newlyEnteredBeforeAll: SuiteNode[] = [];
+    let beforeAllFailed = false;
     const collected = await withSoftErrorCollector(async () => {
       try {
         const mainFlow = (async () => {
           for (const s of t.suiteChain) {
             if (!beforeAllDone.has(s)) {
-              beforeAllDone.add(s);
-              afterAllPending.push(s);
-              for (const hook of s.beforeAll) {
-                await prepareFixturesForFn(hook);
-                await hook(resolvedFixtures, testInfo);
+              newlyEnteredBeforeAll.push(s);
+              try {
+                for (const hook of s.beforeAll) {
+                  await prepareFixturesForFn(hook);
+                  await hook(resolvedFixtures, testInfo);
+                }
+                // Mark `beforeAllDone` ONLY AFTER all `s.beforeAll` hooks succeed (`R2-P1-07`)!
+                beforeAllDone.add(s);
+                afterAllPending.push(s);
+                newlyEnteredBeforeAll.pop();
+              } catch (baErr) {
+                beforeAllFailed = true;
+                throw baErr;
               }
             }
           }
@@ -1479,6 +1700,14 @@ async function executeSingleCase(
     primaryError = collected.error;
     softErrors = collected.softErrors;
 
+    if (beforeAllFailed) {
+      // Invalidate worker slot fixture graph and unwind partial suite setup so retries start clean (`R2-P1-07`)!
+      slot.quarantined = true;
+      if (newlyEnteredBeforeAll.length > 0) {
+        await runSuiteAfterAllHooks(newlyEnteredBeforeAll, unit.projectName, unit.projectTimeout);
+      }
+    }
+
     const preTeardownErr =
       (primaryError instanceof TestSkippedSignal ? undefined : primaryError) ?? softErrors[0];
     if (preTeardownErr && isFinalAttempt) {
@@ -1486,26 +1715,38 @@ async function executeSingleCase(
       await snapshotAriaBeforeClose(m);
     }
 
-    // ALWAYS run `afterEach` hooks even when test body or `beforeEach` failed or timed out (`P1-12`)!
+    // ALWAYS run `afterEach` hooks with a bounded deadline (`P1-12` & `R2-P1-06`)!
     if (enteredTestLifecycle) {
       for (const s of [...t.suiteChain].reverse()) {
         for (const hook of s.afterEach) {
           try {
-            await prepareFixturesForFn(hook);
-            await hook(resolvedFixtures, testInfo);
+            await withBoundedTeardown(
+              (async () => {
+                await prepareFixturesForFn(hook);
+                await hook(resolvedFixtures, testInfo);
+              })(),
+              TEARDOWN_TIMEOUT_MS,
+              "afterEach hook",
+            );
           } catch (aeErr) {
             cleanupErrors.push(aeErr);
+            if (aeErr instanceof Error && aeErr.message.includes("timed out after")) {
+              slot.quarantined = true;
+            }
           }
         }
       }
     }
 
-    // ALWAYS run fixture teardowns and aggregate teardown errors (NEVER `.catch(() => {})`!) (`P1-12`)!
+    // ALWAYS run fixture teardowns with a bounded deadline (`P1-12` & `R2-P1-06`)!
     for (const td of [...teardowns].reverse()) {
       try {
-        await td();
+        await withBoundedTeardown(td(), TEARDOWN_TIMEOUT_MS, "Fixture teardown");
       } catch (tdErr) {
         cleanupErrors.push(tdErr);
+        if (tdErr instanceof Error && tdErr.message.includes("timed out after")) {
+          slot.quarantined = true;
+        }
       }
     }
 

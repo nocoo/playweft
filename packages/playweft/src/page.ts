@@ -12,10 +12,13 @@ import {
 } from "./locator";
 import {
   APIRequestContext,
+  type CookiePartitionKey,
   cookieMatchesUrl,
   executeRouteChain,
+  isPublicSuffix,
   parseSetCookieHeader,
   type RegisteredRoute,
+  registrableSiteOrigin,
   Request,
   Response,
   Route,
@@ -124,13 +127,34 @@ export class Mouse {
   }
 }
 
+interface CdpFrameTreeNode {
+  frame?: { id?: string; parentId?: string; url?: string };
+  childFrames?: CdpFrameTreeNode[];
+}
+
 export class Frame implements LocatorOwner {
   readonly pageObj: Page;
   readonly frameId: string | null;
+  private parentFrameObj: Frame | null = null;
+  private childFramesList: Frame[] = [];
 
   constructor(page: Page, frameId: string | null) {
     this.pageObj = page;
     this.frameId = frameId;
+  }
+
+  /** @internal */
+  _setHierarchy(parent: Frame | null, children: Frame[]): void {
+    this.parentFrameObj = parent;
+    this.childFramesList = children;
+  }
+
+  parentFrame(): Frame | null {
+    return this.parentFrameObj;
+  }
+
+  childFrames(): Frame[] {
+    return [...this.childFramesList];
   }
 
   get port(): PortClient {
@@ -271,6 +295,8 @@ export class BrowserContext {
               secure?: boolean;
               expires?: number;
               session?: boolean;
+              partitionKey?: string | { topLevelSite?: string; hasCrossSiteAncestor?: boolean };
+              partitionKeyOpaque?: boolean;
             }>;
           }>({
             opcode: Opcode.OpCtxCookies,
@@ -279,10 +305,42 @@ export class BrowserContext {
             slotGen,
           });
           const nowMs = Date.now();
+          const reqTopSite = registrableSiteOrigin(url);
           const matched = (value.cookies ?? []).filter((c) => {
+            if (c.partitionKeyOpaque) {
+              return false;
+            }
+            let partitionKey: CookiePartitionKey | undefined;
+            if (typeof c.partitionKey === "string" && c.partitionKey.length > 0) {
+              try {
+                partitionKey = {
+                  topLevelSite: registrableSiteOrigin(new URL(c.partitionKey)),
+                  hasCrossSiteAncestor: false,
+                };
+              } catch {
+                return false;
+              }
+            } else if (c.partitionKey && typeof c.partitionKey === "object") {
+              if (c.partitionKey.hasCrossSiteAncestor) {
+                return false;
+              }
+              const rawSite = c.partitionKey.topLevelSite ?? "";
+              if (!rawSite) return false;
+              try {
+                partitionKey = {
+                  topLevelSite: registrableSiteOrigin(new URL(rawSite)),
+                  hasCrossSiteAncestor: Boolean(c.partitionKey.hasCrossSiteAncestor),
+                };
+              } catch {
+                return false;
+              }
+            }
             const rawDomain = c.domain ?? "";
             const hostOnly = !rawDomain.startsWith(".");
             const domain = rawDomain.replace(/^\.+/, "").toLowerCase();
+            if (!hostOnly && isPublicSuffix(domain)) {
+              return false;
+            }
             const expiresAtMs =
               c.session || c.expires === undefined || c.expires <= 0 ? null : c.expires * 1000;
             return cookieMatchesUrl(
@@ -291,10 +349,13 @@ export class BrowserContext {
                 hostOnly,
                 path: c.path ?? "/",
                 secure: Boolean(c.secure),
+                partitionKey,
                 expiresAtMs,
               },
               url,
               nowMs,
+              reqTopSite,
+              false,
             );
           });
           matched.sort((a, b) => (b.path?.length ?? 1) - (a.path?.length ?? 1));
@@ -320,6 +381,12 @@ export class BrowserContext {
             }
             if (cookie.sameSite) {
               entry.sameSite = cookie.sameSite;
+            }
+            if (cookie.partitionKey) {
+              entry.partitionKey = {
+                topLevelSite: cookie.partitionKey.topLevelSite,
+                hasCrossSiteAncestor: cookie.partitionKey.hasCrossSiteAncestor,
+              };
             }
             if (deleteExisting) {
               entry.expires = 1;
@@ -468,6 +535,7 @@ export class Page implements LocatorOwner {
   private readonly ctx: BrowserContext;
   private readonly baseURL?: string;
   private readonly mainFrameObj: Frame;
+  private readonly childFramesById = new Map<string, Frame>();
   private viewport: ViewportSize | null;
   private currentUrlValue = "about:blank";
   private lastDrainedSeq = 0;
@@ -522,11 +590,75 @@ export class Page implements LocatorOwner {
     return this.mainFrameObj;
   }
 
+  async frames(): Promise<Frame[]> {
+    const { ordered } = await this._syncFrameTree();
+    return ordered;
+  }
+
+  /** @internal */
+  private async _syncFrameTree(): Promise<{ mainFrameId: string | null; ordered: Frame[] }> {
+    const { value: tree } = await this.port.requestJson<{
+      frameTree?: CdpFrameTreeNode;
+    }>({
+      opcode: Opcode.OpCdpPassthrough,
+      slotId: this.slotId,
+      slotGen: this.slotGen,
+      timeoutMs: this.defaultActionTimeoutMs,
+      body: {
+        method: "Page.getFrameTree",
+        params: {},
+      },
+    });
+    const root = tree.frameTree;
+    const mainFid = root?.frame?.id ?? null;
+    const ordered: Frame[] = [this.mainFrameObj];
+    const seenIds = new Set<string>();
+
+    const walkChildren = (parentFrame: Frame, nodes: CdpFrameTreeNode[] | undefined): Frame[] => {
+      const direct: Frame[] = [];
+      for (const node of nodes ?? []) {
+        const fid = node.frame?.id;
+        if (!fid) continue;
+        seenIds.add(fid);
+        let frameObj = this.childFramesById.get(fid);
+        if (!frameObj) {
+          frameObj = new Frame(this, fid);
+          this.childFramesById.set(fid, frameObj);
+        }
+        ordered.push(frameObj);
+        const kids = walkChildren(frameObj, node.childFrames);
+        frameObj._setHierarchy(parentFrame, kids);
+        direct.push(frameObj);
+      }
+      return direct;
+    };
+
+    const rootKids = walkChildren(this.mainFrameObj, root?.childFrames);
+    this.mainFrameObj._setHierarchy(null, rootKids);
+    for (const staleId of [...this.childFramesById.keys()]) {
+      if (!seenIds.has(staleId)) {
+        this.childFramesById.delete(staleId);
+      }
+    }
+    return { mainFrameId: mainFid, ordered };
+  }
+
   /** @internal */
   _takeUnhandledRouteError(): Error | undefined {
     const first = this.unhandledRouteErrors[0];
     this.unhandledRouteErrors.length = 0;
     return first;
+  }
+
+  /** @internal */
+  async _drainActiveRoutes(timeoutMs = 2_000): Promise<Error | undefined> {
+    if (this.activeRouteTasks.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.activeRouteTasks]),
+        Bun.sleep(Math.max(10, timeoutMs)),
+      ]);
+    }
+    return this._takeUnhandledRouteError();
   }
 
   private rejectAllWaiters(err: Error): void {
@@ -723,6 +855,20 @@ export class Page implements LocatorOwner {
         };
         this.consoleBuffer.push(msg);
         this.emit("console", msg);
+        break;
+      }
+      case "close":
+      case "crash": {
+        this.closed = true;
+        if (this.subId) {
+          this.port.unregisterSubscription(this.subId);
+        }
+        const termErr =
+          ev.kind === "crash"
+            ? new Error("TargetCrashedError: Page crashed")
+            : new Error("TargetClosedError: Target page, context or browser has been closed");
+        this.emit(ev.kind, ev.kind === "crash" ? termErr : undefined);
+        this.rejectAllWaiters(termErr);
         break;
       }
     }
@@ -1043,62 +1189,46 @@ export class Page implements LocatorOwner {
   }
 
   async resolveElementFrames(objectId: string): Promise<ResolvedElementFrames<Frame>> {
-    const [{ value: desc }, { value: tree }] = await Promise.all([
+    const [{ value: desc }, { mainFrameId }] = await Promise.all([
       this.port.requestJson<{
-        node?: {
-          nodeName?: string;
-          frameId?: string;
-          contentDocument?: { frameId?: string };
-        };
+        ownerFrameId?: string | null;
+        contentFrameId?: string | null;
       }>({
-        opcode: Opcode.OpCdpPassthrough,
+        opcode: Opcode.OpEval,
+        subcode: 5,
         slotId: this.slotId,
         slotGen: this.slotGen,
         timeoutMs: this.defaultActionTimeoutMs,
-        body: {
-          method: "DOM.describeNode",
-          params: { objectId, depth: 1 },
-        },
+        body: { objectId },
       }),
-      this.port.requestJson<{
-        frameTree?: { frame?: { id?: string } };
-      }>({
-        opcode: Opcode.OpCdpPassthrough,
-        slotId: this.slotId,
-        slotGen: this.slotGen,
-        timeoutMs: this.defaultActionTimeoutMs,
-        body: {
-          method: "Page.getFrameTree",
-          params: {},
-        },
-      }),
+      this._syncFrameTree(),
     ]);
 
-    const mainFid = tree.frameTree?.frame?.id ?? null;
-    const node = desc.node;
-    if (!node) {
-      throw new Error("ElementHandle node description unavailable");
-    }
-    const nodeName = (node.nodeName ?? "").toUpperCase();
-    const isFrameOwner = nodeName === "IFRAME" || nodeName === "FRAME";
-    if (!isFrameOwner) {
-      const ownerFid = node.frameId && node.frameId !== mainFid ? node.frameId : null;
-      return {
-        ownerFrame: ownerFid ? new Frame(this, ownerFid) : this.mainFrameObj,
-        contentFrame: null,
-      };
+    const ownerFid =
+      desc.ownerFrameId && desc.ownerFrameId !== mainFrameId ? desc.ownerFrameId : null;
+    let ownerFrame: Frame = this.mainFrameObj;
+    if (ownerFid) {
+      let cached = this.childFramesById.get(ownerFid);
+      if (!cached) {
+        cached = new Frame(this, ownerFid);
+        this.childFramesById.set(ownerFid, cached);
+      }
+      ownerFrame = cached;
     }
 
-    // For `<iframe>` / `<frame>`, CDP populates `node.frameId` or `node.contentDocument.frameId` with the child frame ID!
-    const childFid = node.contentDocument?.frameId ?? node.frameId ?? null;
-    if (!childFid) {
-      throw new Error(
-        "UnsupportedApiError: unable to resolve child frame ID for iframe ElementHandle",
-      );
+    const childFid = desc.contentFrameId ?? null;
+    let contentFrame: Frame | null = null;
+    if (childFid) {
+      let cached = this.childFramesById.get(childFid);
+      if (!cached) {
+        cached = new Frame(this, childFid);
+        this.childFramesById.set(childFid, cached);
+      }
+      contentFrame = cached;
     }
     return {
-      ownerFrame: this.mainFrameObj,
-      contentFrame: new Frame(this, childFid),
+      ownerFrame,
+      contentFrame,
     };
   }
 

@@ -132,10 +132,85 @@ fn redact_after_ci_prefix(
     out
 }
 
-/// Redacts credentials (`Authorization`, `Cookie`, `Set-Cookie`, `Bearer`, `token=`, `key=`, `password=`, `secret=`)
-/// case-insensitively with guaranteed forward progress (`docs/06` §1.2.1).
+/// Redacts credentials (`Authorization`, `Cookie`, `Set-Cookie`, `Bearer`, `token=`, `key=`, `password=`, `secret=`),
+/// including JSON/YAML/quoted key-value pairs, case-insensitively with guaranteed forward progress (`docs/06` §1.2.1, `R2-P2-07`).
+fn redact_quoted_kv(input: &str, key_lower: &str) -> String {
+    let mut out = input.to_string();
+    for quote in ['"', '\''] {
+        let needle = format!("{quote}{key_lower}{quote}");
+        let mut search_from = 0;
+        while search_from < out.len() {
+            let lower_tail = out[search_from..].to_ascii_lowercase();
+            let Some(rel) = lower_tail.find(&needle) else {
+                break;
+            };
+            let idx = search_from + rel;
+            let mut cur = idx + needle.len();
+            let bytes = out.as_bytes();
+            while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
+                cur += 1;
+            }
+            if cur >= bytes.len() || bytes[cur] != b':' {
+                search_from = cur;
+                continue;
+            }
+            cur += 1;
+            while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
+                cur += 1;
+            }
+            if cur >= bytes.len() || (bytes[cur] != b'"' && bytes[cur] != b'\'') {
+                search_from = cur;
+                continue;
+            }
+            let vquote = bytes[cur];
+            let val_start = cur + 1;
+            let mut scan = val_start;
+            let mut escaped = false;
+            let mut val_end = None;
+            while scan < bytes.len() {
+                let b = bytes[scan];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == vquote {
+                    val_end = Some(scan);
+                    break;
+                }
+                scan += 1;
+            }
+            if let Some(end_idx) = val_end {
+                if end_idx > val_start && &out[val_start..end_idx] != "[REDACTED]" {
+                    out.replace_range(val_start..end_idx, "[REDACTED]");
+                    search_from = val_start + "[REDACTED]".len() + 1;
+                } else {
+                    search_from = end_idx + 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub fn redact_sensitive(input: &str) -> String {
     let mut out = input.to_string();
+    for qkey in [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "access_token",
+        "api_key",
+        "apikey",
+        "token",
+        "password",
+        "secret",
+    ] {
+        out = redact_quoted_kv(&out, qkey);
+    }
     for hdr in [
         "authorization:",
         "proxy-authorization:",
@@ -475,6 +550,18 @@ mod tests {
         assert!(!multi.contains("dXNlcjpwYXNz"));
         assert!(!multi.contains("sid=abc"));
         assert!(!multi.contains("sess=xyz"));
+
+        let quoted_json = redact_sensitive(
+            r#"{"headers":{"Authorization":"Bearer qwerty","Cookie":"sid=secret_cookie; theme=1","X-Api-Key":"k_secret"},"secret":"my\\\"quoted\\\"pw"}"#,
+        );
+        assert!(!quoted_json.contains("qwerty"));
+        assert!(!quoted_json.contains("secret_cookie"));
+        assert!(!quoted_json.contains("k_secret"));
+        assert!(!quoted_json.contains("quoted"));
+        let reparsed: serde_json::Value =
+            serde_json::from_str(&quoted_json).expect("quoted redaction preserves valid JSON");
+        assert_eq!(reparsed["headers"]["Cookie"], "[REDACTED]");
+        assert_eq!(reparsed["secret"], "[REDACTED]");
 
         let mut f = sample_frame();
         f.untrusted_evidence.as_mut().unwrap().aria_snapshot = AriaSnapshotEvidence {

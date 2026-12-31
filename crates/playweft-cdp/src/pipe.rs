@@ -163,7 +163,7 @@ pub fn resolve_headless_shell_binary() -> Result<PathBuf, CdpError> {
     }
 
     let status = Command::new("bunx")
-        .args(["playwright@1.66.1", "install", "chromium-headless-shell"])
+        .args(["playwright@1.56.1", "install", "chromium-headless-shell"])
         .env("PLAYWRIGHT_BROWSERS_PATH", &cache_dir)
         .status();
     let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
@@ -459,8 +459,12 @@ impl CdpPipeTransport {
             "--disable-component-update".to_string(),
             "--disable-default-apps".to_string(),
             "--disable-extensions".to_string(),
-            "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,IsolateOrigins,site-per-process".to_string(),
+            "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,IsolateOrigins,site-per-process,SpareRendererForSitePerProcess,AudioServiceOutOfProcess".to_string(),
             "--disable-site-isolation-trials".to_string(),
+            "--disable-gpu".to_string(),
+            "--disable-software-rasterizer".to_string(),
+            "--disable-accelerated-2d-canvas".to_string(),
+            "--disable-gl-drawing-for-tests".to_string(),
             "--process-per-site".to_string(),
             "--disable-hang-monitor".to_string(),
             "--disable-ipc-flooding-protection".to_string(),
@@ -481,7 +485,7 @@ impl CdpPipeTransport {
             "--aggressive-cache-discard".to_string(),
             "--skia-font-cache-limit-mb=1".to_string(),
             "--skia-resource-cache-limit-mb=2".to_string(),
-            "--js-flags=--max-semi-space-size=1,--memory-saver-mode,--optimize-for-size,--expose-gc".to_string(),
+            "--js-flags=--lite-mode,--max-semi-space-size=1,--memory-saver-mode,--optimize-for-size,--expose-gc".to_string(),
             format!("--renderer-process-limit={}", renderer_limit.max(1)),
         ];
         if cfg!(target_os = "linux") {

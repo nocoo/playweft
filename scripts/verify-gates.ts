@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -7,9 +7,8 @@ const TRACKS = {
     id: "b1" as const,
     label: "Track B1 (default adaptive vs PW w=2)",
     defaultWorkers: 2,
-    candidateEnv: {
-      PLAYWEFT_MAX_RENDERERS: "1",
-    } as Record<string, string>,
+    minPeakLeases: 2,
+    candidateEnv: {} as Record<string, string>,
     pwTimeMs: 3359.0,
     pwRssMb: 1140.5,
     limitTimeMs: 839.0,
@@ -21,6 +20,7 @@ const TRACKS = {
     id: "b2" as const,
     label: "Track B2 (locked w=6)",
     defaultWorkers: 6,
+    minPeakLeases: 6,
     candidateEnv: {} as Record<string, string>,
     pwTimeMs: 1861.0,
     pwRssMb: 2753.5,
@@ -38,6 +38,7 @@ interface RoundSample {
   wallMs: number;
   peakRssMb: number;
   sampleCount: number;
+  peakActiveLeases: number;
   jointScore: number;
 }
 
@@ -249,6 +250,9 @@ async function runTrack(
   let limitRssMb = track.limitRssMb;
   let refPwTimeMs = track.pwTimeMs;
   let refPwRssMb = track.pwRssMb;
+  const gateModeLabel = pairedPwDir
+    ? "Relative Paired Hardware Gate (non-reference CI host)"
+    : "Authoritative Fixed M0 Reference Gate (docs/01 §3.3 & docs/07 §2.1)";
 
   if (pairedPwDir) {
     createBenchmarkSuite(pairedPwDir, "@playwright/test", baseUrl, workers);
@@ -258,7 +262,8 @@ async function runTrack(
     }
     const pwTimes: number[] = [];
     const pwRsses: number[] = [];
-    for (let i = 1; i <= 3; i++) {
+    const pwRounds = Math.min(rounds, 5);
+    for (let i = 1; i <= pwRounds; i++) {
       const s = await runSampledCommand(["bunx", "playwright", "test"], pairedPwDir);
       if (s.code !== 0 || s.sampleCount === 0) {
         throw new Error(`Paired Playwright baseline round ${i} failed:\n${s.out}\n${s.err}`);
@@ -273,6 +278,8 @@ async function runTrack(
   }
 
   const benchDir = mkdtempSync(join(tmpdir(), `playweft-${track.id}-`));
+  const summaryJsonPath = join(benchDir, ".playweft", "last-run.json");
+  const requiredPeakLeases = Math.min(workers, track.minPeakLeases);
   try {
     createBenchmarkSuite(benchDir, playweftEntry, baseUrl, workers);
     const warm = await runSampledCommand(
@@ -286,6 +293,7 @@ async function runTrack(
 
     const samples: RoundSample[] = [];
     for (let r = 1; r <= rounds; r++) {
+      rmSync(summaryJsonPath, { force: true });
       const res = await runSampledCommand(
         ["bun", "--smol", cliEntry, "test"],
         benchDir,
@@ -299,6 +307,18 @@ async function runTrack(
       if (res.sampleCount === 0 || res.peakRssMb <= 0) {
         throw new Error(`${track.label} round ${r} captured zero non-empty RSS samples`);
       }
+      if (!existsSync(summaryJsonPath)) {
+        throw new Error(`${track.label} round ${r} did not emit .playweft/last-run.json`);
+      }
+      const runSummary = JSON.parse(readFileSync(summaryJsonPath, "utf8")) as {
+        peakActiveLeases?: number;
+      };
+      const peakActiveLeases = runSummary.peakActiveLeases ?? 0;
+      if (peakActiveLeases < requiredPeakLeases) {
+        throw new Error(
+          `${track.label} round ${r} observed peakActiveLeases=${peakActiveLeases}, expected >= ${requiredPeakLeases} simultaneous BrowserContext leases`,
+        );
+      }
 
       const jointScore = Math.max(res.wallMs / limitTimeMs, res.peakRssMb / limitRssMb);
       samples.push({
@@ -306,28 +326,32 @@ async function runTrack(
         wallMs: res.wallMs,
         peakRssMb: res.peakRssMb,
         sampleCount: res.sampleCount,
+        peakActiveLeases,
         jointScore,
       });
       console.log(
         `[${track.id.toUpperCase()} ${r}/${rounds}] wall=${res.wallMs.toFixed(1)}ms (${(refPwTimeMs / res.wallMs).toFixed(2)}x vs PW) | ` +
           `peakRSS=${res.peakRssMb.toFixed(1)}MB (${((res.peakRssMb / refPwRssMb) * 100).toFixed(1)}% of PW, ${res.sampleCount} ticks) | ` +
-          `s_${r}=${jointScore.toFixed(3)}`,
+          `peakLeases=${peakActiveLeases} | s_${r}=${jointScore.toFixed(3)}`,
       );
     }
 
     const medWall = median(samples.map((s) => s.wallMs));
     const medRss = median(samples.map((s) => s.peakRssMb));
     const medScore = median(samples.map((s) => s.jointScore));
+    const minObservedLeases = Math.min(...samples.map((s) => s.peakActiveLeases));
+    const maxObservedLeases = Math.max(...samples.map((s) => s.peakActiveLeases));
     const passRate = samples.filter((s) => s.jointScore <= 1.0).length / samples.length;
 
     console.log(
-      `\n${track.label} Summary (45 isolated browser E2E cases, N=${rounds}, workers=${workers}):\n` +
+      `\n${track.label} Summary [${gateModeLabel}] (45 isolated browser E2E cases, N=${rounds}, workers=${workers}):\n` +
+        `  Peak Leases      : min=${minObservedLeases}, max=${maxObservedLeases} (required >= ${requiredPeakLeases})\n` +
         `  Median Wall Time : ${medWall.toFixed(1)} ms (limit <= ${limitTimeMs.toFixed(1)} ms, speedup ${(refPwTimeMs / medWall).toFixed(2)}x vs PW ${refPwTimeMs.toFixed(1)} ms)\n` +
         `  Median Peak RSS  : ${medRss.toFixed(1)} MB (limit <= ${limitRssMb.toFixed(1)} MB, ${((medRss / refPwRssMb) * 100).toFixed(1)}% of PW ${refPwRssMb.toFixed(1)} MB)\n` +
         `  Median Score s_i : ${medScore.toFixed(3)} (limit <= 1.000, pass rate ${(passRate * 100).toFixed(0)}%)`,
     );
 
-    return medScore <= 1.0 && passRate >= 0.8;
+    return medScore <= 1.0 && passRate >= 0.8 && minObservedLeases >= requiredPeakLeases;
   } finally {
     rmSync(benchDir, { recursive: true, force: true });
   }
@@ -343,7 +367,9 @@ async function main() {
     ? Math.max(1, Number.parseInt(workersArg.split("=")[1] ?? "2", 10))
     : null;
   const pairedPwDir =
-    process.argv.find((a) => a.startsWith("--paired-pw-dir="))?.split("=")[1] ?? null;
+    process.argv
+      .find((a) => a.startsWith("--relative-paired-pw-dir=") || a.startsWith("--paired-pw-dir="))
+      ?.split("=")[1] ?? null;
 
   const selectedTracks: TrackDef[] =
     trackArg === "b1" ? [TRACKS.b1] : trackArg === "b2" ? [TRACKS.b2] : [TRACKS.b1, TRACKS.b2];
@@ -381,7 +407,8 @@ async function main() {
         );
       }
       const c = Number.parseInt(u.searchParams.get("case") ?? "0", 10) || 0;
-      return Response.json({ total: c * 10 });
+      // Intentionally distinct from route mock (`(b + 1) * 10`) so `case b+1` fails if interception is bypassed (`R2-P1-05`)!
+      return Response.json({ total: c * 1000 + 7, source: "origin" });
     },
   });
 

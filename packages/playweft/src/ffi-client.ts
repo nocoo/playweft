@@ -10,18 +10,22 @@ import {
   encodeRequestFrame,
   FrameKind,
   HDR_FLAG_CHUNKED_LARGE_REQ,
+  HDR_FLAG_TRANSPORT_CONTROL,
   HEADER_LEN,
   MAX_CHUNKED_REQ_BYTES,
-  MAX_WIRE_FRAME_LEN,
   Opcode,
   type OpcodeValue,
   StorageMode,
+  TransportControl,
   WireStatus,
 } from "./protocol";
 
 const ERR_BACKPRESSURE = -2;
 const ERR_SHORT_BUF = -7;
+const ERR_INSUFFICIENT_RESOURCES = -10n;
 const ISIZE_MIN_64 = -9223372036854775808n;
+const LARGE_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
+const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
 
 export class PlayweftWireError extends Error {
   readonly status: number;
@@ -88,8 +92,12 @@ function loadSymbols() {
       returns: FFIType.i64,
     },
     pw_engine_target_concurrency: {
-      args: [FFIType.u64, FFIType.u32, FFIType.u32],
+      args: [FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32],
       returns: FFIType.i32,
+    },
+    pw_engine_peak_active_leases: {
+      args: [FFIType.u64],
+      returns: FFIType.u32,
     },
     pw_port_open: {
       args: [FFIType.u64],
@@ -176,26 +184,47 @@ export function encodeDiagnosticYamlNative(frame: Record<string, unknown>): stri
   return textDecoder.decode(dst.subarray(0, n));
 }
 
+function fallbackJsRedact(input: string): string {
+  return input
+    .replace(
+      /(["'](?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|access_token|api_key|apikey|token|password|secret)["']\s*:\s*["'])(?:\\.|[^"'\\])*(["'])/gi,
+      "$1[REDACTED]$2",
+    )
+    .replace(
+      /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\s*:\s*)[^\r\n"']+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/(bearer\s+)[^\s"';,]+/gi, "$1[REDACTED]")
+    .replace(
+      /((?:access_token|api_key|apikey|token|key|password|secret)=)[^\s&"';,]+/gi,
+      "$1[REDACTED]",
+    );
+}
+
 export function redactSensitiveNative(input: string): string {
   if (!input) return input;
-  const lib = getNative();
-  const src = textEncoder.encode(input);
-  let cap = Math.max(256, src.byteLength * 2 + 64);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const dst = new Uint8Array(cap);
-    const n = Number(
-      lib.symbols.pw_redact_sensitive(ptr(src), src.byteLength, ptr(dst), dst.byteLength),
-    );
-    if (n >= 0) {
-      return textDecoder.decode(dst.subarray(0, n));
+  try {
+    const lib = getNative();
+    const src = textEncoder.encode(input);
+    let cap = Math.max(256, src.byteLength * 2 + 64);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const dst = new Uint8Array(cap);
+      const n = Number(
+        lib.symbols.pw_redact_sensitive(ptr(src), src.byteLength, ptr(dst), dst.byteLength),
+      );
+      if (n >= 0) {
+        return textDecoder.decode(dst.subarray(0, n));
+      }
+      if (n === ERR_SHORT_BUF) {
+        cap *= 2;
+        continue;
+      }
+      break;
     }
-    if (n === ERR_SHORT_BUF) {
-      cap *= 2;
-      continue;
-    }
-    break;
+  } catch {
+    // Fall through to fail-closed JS redactor (`R2-P2-07`)
   }
-  return input;
+  return fallbackJsRedact(input);
 }
 
 export function openWorkerPort(engineId: bigint, defaultTimeoutMs = 30_000): PortClient {
@@ -236,24 +265,41 @@ export class NativeEngine {
     this.defaultTimeoutMs = opts.default_timeout_ms ?? 30_000;
     const cfgBytes = encodeJsonPayload(opts);
     const id = BigInt(lib.symbols.pw_engine_init(ptr(cfgBytes), cfgBytes.byteLength));
+    if (id === ERR_INSUFFICIENT_RESOURCES) {
+      throw new Error("InsufficientResourceError: startup CPU, memory, or FD hard cap is 0");
+    }
     if (id <= 0n) {
       throw new Error(`Failed to initialize Playweft Rust engine (rc=${id})`);
     }
     this.engineId = id;
   }
 
-  recommendTargetConcurrency(activeTotal: number, completedDelta: number): number {
+  recommendTargetConcurrency(activeTotal: number, completedDelta: number, bunLagUs = 0): number {
     if (this.closed) {
-      return 1;
+      return 0;
     }
     const rc = Number(
       getNative().symbols.pw_engine_target_concurrency(
         this.engineId,
         Math.max(0, activeTotal) >>> 0,
         Math.max(0, completedDelta) >>> 0,
+        Math.max(0, Math.round(bunLagUs)) >>> 0,
       ),
     );
-    return rc > 0 ? rc : 1;
+    if (rc === -2) {
+      throw new Error("ResourceExhaustedError: scheduler DRAIN exceeded 30s deadline");
+    }
+    if (rc < 0) {
+      return 0;
+    }
+    return rc;
+  }
+
+  peakActiveLeases(): number {
+    if (this.closed) {
+      return 0;
+    }
+    return Number(getNative().symbols.pw_engine_peak_active_leases(this.engineId));
   }
 
   openPort(): PortClient {
@@ -303,6 +349,7 @@ interface BackpressureEntry {
   reqId: number;
   spec: RawRequestSpec;
   deadlineAtMs: number | null;
+  uploadedChunkId?: number;
   onRejected: (err: Error) => void;
 }
 
@@ -313,10 +360,12 @@ export class PortClient {
   readonly portHandle: bigint;
   readonly defaultTimeoutMs: number;
   private nextReqId = 1;
+  private nextChunkId = 1;
   private closed = false;
   private drainBuf = new Uint8Array(16 * 1024);
   private readonly pending = new Map<number, PendingCall>();
   private readonly subs = new Map<number, SubscriptionListener>();
+  private readonly controlBackpressureQueue: BackpressureEntry[] = [];
   private readonly backpressureQueue: BackpressureEntry[] = [];
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private backpressureExpiryTimer: ReturnType<typeof setInterval> | null = null;
@@ -367,18 +416,22 @@ export class PortClient {
     }
   }
 
+  private hasBackpressure(): boolean {
+    return this.controlBackpressureQueue.length > 0 || this.backpressureQueue.length > 0;
+  }
+
   private hasActiveWork(): boolean {
-    return this.pending.size > 0 || this.subs.size > 0 || this.backpressureQueue.length > 0;
+    return this.pending.size > 0 || this.subs.size > 0 || this.hasBackpressure();
   }
 
   private ensurePolling(): void {
     if (this.closed) {
       return;
     }
-    if (this.backpressureQueue.length > 0 && !this.backpressureExpiryTimer) {
+    if (this.hasBackpressure() && !this.backpressureExpiryTimer) {
       this.backpressureExpiryTimer = setInterval(() => {
         this.evictExpiredBackpressure();
-        if (this.backpressureQueue.length === 0 && this.backpressureExpiryTimer) {
+        if (!this.hasBackpressure() && this.backpressureExpiryTimer) {
           clearInterval(this.backpressureExpiryTimer);
           this.backpressureExpiryTimer = null;
         }
@@ -414,36 +467,71 @@ export class PortClient {
     this.subs.delete(subId);
   }
 
+  private abortUploadedChunk(chunkId: number | undefined): void {
+    if (chunkId === undefined || this.closed) return;
+    const body = new Uint8Array(4);
+    new DataView(body.buffer).setUint32(0, chunkId >>> 0, true);
+    const frame = encodeRequestFrame({
+      hdrFlags: HDR_FLAG_TRANSPORT_CONTROL,
+      opcode: TransportControl.UploadChunk as unknown as OpcodeValue,
+      subcode: 1,
+      reqId: this.allocateReqId(),
+      timeoutMs: 1_000,
+      payload: body,
+    });
+    getNative().symbols.pw_submit(this.engineId, this.portHandle, ptr(frame), frame.byteLength);
+  }
+
   cancelRequest(targetReqId: number): void {
     if (this.closed || !this.pending.has(targetReqId)) {
       return;
     }
-    for (let i = 0; i < this.backpressureQueue.length; i++) {
-      const entry = this.backpressureQueue[i]!;
-      if (entry.reqId === targetReqId) {
-        this.backpressureQueue.splice(i, 1);
-        this.pending.delete(targetReqId);
-        entry.onRejected(new PlayweftWireError(WireStatus.Cancelled, "cancelled"));
-        return;
+    for (const q of [this.controlBackpressureQueue, this.backpressureQueue]) {
+      for (let i = 0; i < q.length; i++) {
+        const entry = q[i]!;
+        if (entry.reqId === targetReqId) {
+          q.splice(i, 1);
+          this.abortUploadedChunk(entry.uploadedChunkId);
+          this.pending.delete(targetReqId);
+          entry.onRejected(new PlayweftWireError(WireStatus.Cancelled, "cancelled"));
+          return;
+        }
       }
     }
     const ackReqId = this.allocateReqId();
+    const cancelBody = new Uint8Array(4);
+    new DataView(cancelBody.buffer).setUint32(0, targetReqId >>> 0, true);
     const frame = encodeRequestFrame({
       opcode: Opcode.OpCancel,
+      subcode: 1,
       reqId: ackReqId,
       timeoutMs: 1_000,
-      payload: encodeJsonPayload({ targetReqId }),
+      payload: cancelBody,
     });
     getNative().symbols.pw_submit(this.engineId, this.portHandle, ptr(frame), frame.byteLength);
     queueMicrotask(() => this.drainOnce());
   }
 
   private allocateReqId(): number {
-    const reqId = this.nextReqId++;
+    let cand = this.nextReqId++;
     if (this.nextReqId >= 0xffff_fffe) {
       this.nextReqId = 1;
     }
-    return reqId;
+    while (this.pending.has(cand)) {
+      cand = this.nextReqId++;
+      if (this.nextReqId >= 0xffff_fffe) {
+        this.nextReqId = 1;
+      }
+    }
+    return cand;
+  }
+
+  private allocateChunkId(): number {
+    const id = this.nextChunkId++;
+    if (this.nextChunkId >= 0xffff_fffe) {
+      this.nextChunkId = 1;
+    }
+    return id;
   }
 
   private computeDeadlineAtMs(timeoutMs: number | undefined): number | null {
@@ -478,12 +566,8 @@ export class PortClient {
       }
       effectiveTimeoutMs = Math.max(1, Math.ceil(rem));
     }
-    const hdrFlags =
-      payload.byteLength > MAX_WIRE_FRAME_LEN
-        ? (spec.hdrFlags ?? 0) | HDR_FLAG_CHUNKED_LARGE_REQ
-        : (spec.hdrFlags ?? 0);
     return encodeRequestFrame({
-      hdrFlags,
+      hdrFlags: spec.hdrFlags ?? 0,
       opcode: spec.opcode,
       subcode: spec.subcode,
       reqId,
@@ -492,6 +576,37 @@ export class PortClient {
       timeoutMs: effectiveTimeoutMs,
       payload,
     });
+  }
+
+  private async uploadLargePayloadChunks(payload: Uint8Array): Promise<number> {
+    if (payload.byteLength > MAX_CHUNKED_REQ_BYTES) {
+      throw new RangeError(`Payload length ${payload.byteLength} exceeds 256 MiB limit`);
+    }
+    const chunkId = this.allocateChunkId();
+    let offset = 0;
+    try {
+      while (offset < payload.byteLength) {
+        const take = Math.min(UPLOAD_CHUNK_BYTES, payload.byteLength - offset);
+        const chunkBody = new Uint8Array(4 + take);
+        new DataView(chunkBody.buffer).setUint32(0, chunkId >>> 0, true);
+        chunkBody.set(payload.subarray(offset, offset + take), 4);
+        await this.requestRawInternal(
+          {
+            hdrFlags: HDR_FLAG_TRANSPORT_CONTROL,
+            opcode: TransportControl.UploadChunk as unknown as OpcodeValue,
+            subcode: 0,
+            timeoutMs: 30_000,
+            payload: chunkBody,
+          },
+          undefined,
+        );
+        offset += take;
+      }
+      return chunkId;
+    } catch (err) {
+      this.abortUploadedChunk(chunkId);
+      throw err;
+    }
   }
 
   requestJson<T = Record<string, unknown>>(spec: {
@@ -516,16 +631,50 @@ export class PortClient {
     });
   }
 
-  requestRaw(
+  async requestRaw(
     spec: RawRequestSpec,
   ): Promise<{ targetSeq: number; data: Uint8Array; reqId: number }> {
     if (this.closed) {
+      throw new Error("PlayweftPortClosedError: port is closed");
+    }
+    const rawPayload = spec.payload ?? new Uint8Array(0);
+    if (rawPayload.byteLength > MAX_CHUNKED_REQ_BYTES) {
+      throw new RangeError(`Payload length ${rawPayload.byteLength} exceeds 256 MiB limit`);
+    }
+    if (
+      rawPayload.byteLength > LARGE_UPLOAD_THRESHOLD_BYTES &&
+      ((spec.hdrFlags ?? 0) & HDR_FLAG_TRANSPORT_CONTROL) === 0
+    ) {
+      // Genuine bounded `<= 4 MiB` chunked upload (`R2-P1-01`):
+      // keeps the `SubmissionQueue` descriptor to 4 bytes so `> 32 MiB` requests always make progress!
+      const chunkId = await this.uploadLargePayloadChunks(rawPayload);
+      const refPayload = new Uint8Array(4);
+      new DataView(refPayload.buffer).setUint32(0, chunkId >>> 0, true);
+      return this.requestRawInternal(
+        {
+          ...spec,
+          hdrFlags: (spec.hdrFlags ?? 0) | HDR_FLAG_CHUNKED_LARGE_REQ,
+          payload: refPayload,
+        },
+        chunkId,
+      );
+    }
+    return this.requestRawInternal(spec, undefined);
+  }
+
+  private requestRawInternal(
+    spec: RawRequestSpec,
+    uploadedChunkId: number | undefined,
+  ): Promise<{ targetSeq: number; data: Uint8Array; reqId: number }> {
+    if (this.closed) {
+      this.abortUploadedChunk(uploadedChunkId);
       return Promise.reject(new Error("PlayweftPortClosedError: port is closed"));
     }
     let deadlineAtMs: number | null;
     try {
       deadlineAtMs = this.computeDeadlineAtMs(spec.timeoutMs);
     } catch (err) {
+      this.abortUploadedChunk(uploadedChunkId);
       return Promise.reject(err);
     }
     const reqId = this.allocateReqId();
@@ -535,27 +684,34 @@ export class PortClient {
         resolve: ({ targetSeq, data }) => resolve({ targetSeq, data, reqId }),
         reject,
       });
-      this.trySubmitOrEnqueue(spec, reqId, deadlineAtMs, reject);
+      this.trySubmitOrEnqueue(spec, reqId, deadlineAtMs, uploadedChunkId, reject);
       this.ensurePolling();
       queueMicrotask(() => this.drainOnce());
     });
+  }
+
+  private isPriorityControlSpec(spec: RawRequestSpec): boolean {
+    return spec.opcode === Opcode.OpRouteDecision || spec.opcode === Opcode.OpCancel;
   }
 
   private trySubmitOrEnqueue(
     spec: RawRequestSpec,
     reqId: number,
     deadlineAtMs: number | null,
+    uploadedChunkId: number | undefined,
     reject: (err: Error) => void,
   ): void {
     let frame: Uint8Array | null;
     try {
       frame = this.buildFrameForAttempt(spec, reqId, deadlineAtMs);
     } catch (err) {
+      this.abortUploadedChunk(uploadedChunkId);
       this.pending.delete(reqId);
       reject(err instanceof Error ? err : new Error(String(err)));
       return;
     }
     if (frame === null) {
+      this.abortUploadedChunk(uploadedChunkId);
       this.pending.delete(reqId);
       reject(new PlayweftWireError(WireStatus.Timeout, "operation timed out before submission"));
       return;
@@ -568,52 +724,57 @@ export class PortClient {
       return;
     }
     if (rc === ERR_BACKPRESSURE) {
-      this.backpressureQueue.push({ reqId, spec, deadlineAtMs, onRejected: reject });
+      const targetQueue = this.isPriorityControlSpec(spec)
+        ? this.controlBackpressureQueue
+        : this.backpressureQueue;
+      targetQueue.push({ reqId, spec, deadlineAtMs, uploadedChunkId, onRejected: reject });
       return;
     }
+    this.abortUploadedChunk(uploadedChunkId);
     this.pending.delete(reqId);
     reject(new Error(`pw_submit failed with code ${rc}`));
   }
 
   private evictExpiredBackpressure(): void {
-    if (this.backpressureQueue.length === 0) {
-      return;
-    }
     const now = performance.now();
-    let i = 0;
-    while (i < this.backpressureQueue.length) {
-      const entry = this.backpressureQueue[i]!;
-      if (entry.deadlineAtMs !== null && now >= entry.deadlineAtMs) {
-        this.backpressureQueue.splice(i, 1);
-        this.pending.delete(entry.reqId);
-        entry.onRejected(
-          new PlayweftWireError(
-            WireStatus.Timeout,
-            "operation timed out while waiting for backpressure credit",
-          ),
-        );
-      } else {
-        i += 1;
+    for (const q of [this.controlBackpressureQueue, this.backpressureQueue]) {
+      let i = 0;
+      while (i < q.length) {
+        const entry = q[i]!;
+        if (entry.deadlineAtMs !== null && now >= entry.deadlineAtMs) {
+          q.splice(i, 1);
+          this.abortUploadedChunk(entry.uploadedChunkId);
+          this.pending.delete(entry.reqId);
+          entry.onRejected(
+            new PlayweftWireError(
+              WireStatus.Timeout,
+              "operation timed out while waiting for backpressure credit",
+            ),
+          );
+        } else {
+          i += 1;
+        }
       }
     }
   }
 
-  private flushBackpressureQueue(): void {
+  private flushSingleQueue(q: BackpressureEntry[]): void {
     const lib = getNative();
-    this.evictExpiredBackpressure();
-    while (this.backpressureQueue.length > 0 && !this.closed) {
-      const head = this.backpressureQueue[0]!;
+    while (q.length > 0 && !this.closed) {
+      const head = q[0]!;
       let frame: Uint8Array | null;
       try {
         frame = this.buildFrameForAttempt(head.spec, head.reqId, head.deadlineAtMs);
       } catch (err) {
-        this.backpressureQueue.shift();
+        q.shift();
+        this.abortUploadedChunk(head.uploadedChunkId);
         this.pending.delete(head.reqId);
         head.onRejected(err instanceof Error ? err : new Error(String(err)));
         continue;
       }
       if (frame === null) {
-        this.backpressureQueue.shift();
+        q.shift();
+        this.abortUploadedChunk(head.uploadedChunkId);
         this.pending.delete(head.reqId);
         head.onRejected(
           new PlayweftWireError(
@@ -627,15 +788,23 @@ export class PortClient {
         lib.symbols.pw_submit(this.engineId, this.portHandle, ptr(frame), frame.byteLength),
       );
       if (rc === 0) {
-        this.backpressureQueue.shift();
+        q.shift();
       } else if (rc === ERR_BACKPRESSURE) {
         break;
       } else {
-        this.backpressureQueue.shift();
+        q.shift();
+        this.abortUploadedChunk(head.uploadedChunkId);
         this.pending.delete(head.reqId);
         head.onRejected(new Error(`pw_submit retry failed (${rc})`));
       }
     }
+  }
+
+  private flushBackpressureQueue(): void {
+    this.evictExpiredBackpressure();
+    // Always flush priority route-control decisions BEFORE ordinary data submissions (`R2-P1-02`)!
+    this.flushSingleQueue(this.controlBackpressureQueue);
+    this.flushSingleQueue(this.backpressureQueue);
   }
 
   drainOnce(): void {

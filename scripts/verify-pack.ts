@@ -79,8 +79,13 @@ export default defineConfig({ testDir: "." });\n`,
     writeFileSync(
       join(consumerDir, "smoke.spec.ts"),
       `import { test, expect } from "@playwright/test";
-test("packed consumer smoke", async () => {
-  expect(new Set(["a", "b"])).toEqual(new Set(["b", "a"]));
+test("packed consumer browser smoke", async ({ page }) => {
+  await page.setContent(
+    "<main><h1>Packed Ready</h1><button type='button' onclick=\\"document.querySelector('output').textContent='Clicked'\\">Action</button><output>Idle</output></main>"
+  );
+  await expect(page.getByRole("heading", { name: "Packed Ready" })).toBeVisible();
+  await page.getByRole("button", { name: "Action" }).click();
+  await expect(page.locator("output")).toHaveText("Clicked");
 });\n`,
     );
 

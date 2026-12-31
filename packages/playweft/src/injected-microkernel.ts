@@ -643,7 +643,11 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       return { ok: false, message: "target detached before pointer press" };
     }
     if (els.length > 1) {
-      return { ok: false, message: "StrictModeViolationError: locator resolved to " + els.length + " elements" };
+      return {
+        ok: false,
+        strictViolation: true,
+        message: "locator resolved to " + els.length + " elements",
+      };
     }
     const el = els[0];
     if (!isElementVisible(el)) {
@@ -807,45 +811,35 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     }
 
-    // Multi-frame geometric stability check (docs/03 section 4.1 & P1-16):
-    // Always awaits at least 1 real browser rAF tick (catching JS rAF/timer movement),
-    // awaits a 2nd rAF tick whenever any CSS/Web Animation is active, and passes rect
-    // for a 3rd post-Hover verification in verifyHitAtPoint right before mousePressed!
-    const r1 = el.getBoundingClientRect();
-    let hasRunningAnim =
-      typeof document.getAnimations === "function" &&
-      document.getAnimations().some((a) => a.playState === "running");
-    if (!hasRunningAnim) {
-      let curAnim = el;
-      while (curAnim && curAnim.nodeType === 1) {
-        const st = getComputedStyle(curAnim);
-        if (
-          (st.transitionDuration && st.transitionDuration !== "0s") ||
-          (st.animationName && st.animationName !== "none")
-        ) {
-          hasRunningAnim = true;
-          break;
-        }
-        curAnim = curAnim.parentElement;
+    // Documented two-frame geometric stability check (docs/03 section 4.1, R2-P2-08):
+    // Unconditionally samples bounding boxes across two consecutive requestAnimationFrame ticks
+    // (when !opts.force) so JS-driven movement and CSS animations are both caught!
+    const r0 = el.getBoundingClientRect();
+    if (!opts.force) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      if (!el.isConnected) {
+        return { status: "retry", message: "element detached during stability check" };
+      }
+      const r1 = el.getBoundingClientRect();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      if (!el.isConnected) {
+        return { status: "retry", message: "element detached during stability check" };
+      }
+      const r2 = el.getBoundingClientRect();
+      if (
+        Math.abs(r0.left - r1.left) > 0.5 ||
+        Math.abs(r0.top - r1.top) > 0.5 ||
+        Math.abs(r0.width - r1.width) > 0.5 ||
+        Math.abs(r0.height - r1.height) > 0.5 ||
+        Math.abs(r1.left - r2.left) > 0.5 ||
+        Math.abs(r1.top - r2.top) > 0.5 ||
+        Math.abs(r1.width - r2.width) > 0.5 ||
+        Math.abs(r1.height - r2.height) > 0.5
+      ) {
+        return { status: "retry", message: "element is still animating" };
       }
     }
-    if (hasRunningAnim) {
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    } else {
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-    }
-    if (!el.isConnected) {
-      return { status: "retry", message: "element detached during stability check" };
-    }
     const r2 = el.getBoundingClientRect();
-    if (
-      Math.abs(r1.left - r2.left) > 0.5 ||
-      Math.abs(r1.top - r2.top) > 0.5 ||
-      Math.abs(r1.width - r2.width) > 0.5 ||
-      Math.abs(r1.height - r2.height) > 0.5
-    ) {
-      return { status: "retry", message: "element is still animating" };
-    }
     if (r2.width <= 0 || r2.height <= 0) {
       return { status: "retry", message: "element has empty bounding box" };
     }
@@ -1079,17 +1073,19 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
         break;
       }
       case "toMatchAriaSnapshot": {
-        const snap = captureAriaNodes(el, 4).join("\\n");
         if (typeof spec.expected === "string") {
-          const wantedLines = spec.expected
-            .split(/\\r?\\n/)
-            .map((l) => l.trim().replace(/^-\\s+/, "").replace(/:\\s*$/, ""))
-            .filter(Boolean);
-          rawPass = wantedLines.length > 0 && wantedLines.every((wl) => snap.includes(wl));
+          const parsed = parseExpectedAriaTree(spec.expected);
+          if (parsed.error) {
+            throw new Error("AriaSnapshotParseError: " + parsed.error);
+          }
+          const actualForest = buildActualAriaTree(el);
+          rawPass = matchAriaRootOrContainer(actualForest, parsed.nodes);
+          detail = "aria=" + JSON.stringify(formatActualAriaTree(actualForest, 0).join("\\n"));
         } else {
+          const snap = formatActualAriaTree(buildActualAriaTree(el), 0).join("\\n");
           rawPass = matchContainsValue(snap, spec.expected);
+          detail = "aria=" + JSON.stringify(snap);
         }
-        detail = "aria=" + JSON.stringify(snap);
         break;
       }
     }
@@ -1098,6 +1094,306 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     return finalOk
       ? { status: "pass" }
       : { status: "retry", message: "Assertion " + (isNot ? "not." : "") + kind + " failed (" + detail + ")" };
+  }
+
+  function parseScalarOrRegex(raw) {
+    const t = raw.trim();
+    if (t.startsWith("/") && t.length > 2) {
+      const lastSlash = t.lastIndexOf("/");
+      if (lastSlash > 0) {
+        const pat = t.slice(1, lastSlash);
+        const fl = t.slice(lastSlash + 1);
+        if (/^[dgimsuvy]*$/.test(fl)) {
+          return { regex: new RegExp(pat, fl) };
+        }
+      }
+    }
+    if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+      try {
+        if (t.startsWith('"')) return { exact: JSON.parse(t) };
+      } catch {}
+      return { exact: t.slice(1, -1) };
+    }
+    return { exact: t };
+  }
+
+  function matchAriaScalar(actual, matcher, allowSubstring) {
+    if (!matcher) return true;
+    const s = String(actual ?? "");
+    if (matcher.regex) {
+      matcher.regex.lastIndex = 0;
+      return matcher.regex.test(s);
+    }
+    return allowSubstring ? s.includes(matcher.exact) : s === matcher.exact;
+  }
+
+  function parseExpectedAriaTree(yamlText) {
+    const rawLines = yamlText.split(/\\r?\\n/).filter((l) => l.trim().length > 0);
+    if (rawLines.length === 0) {
+      return { error: "empty ARIA snapshot expectation", nodes: [] };
+    }
+    let minIndent = Infinity;
+    for (const line of rawLines) {
+      if (line.includes("\\t")) {
+        return { error: "tabs are not supported in ARIA snapshot indentation", nodes: [] };
+      }
+      const m = line.match(/^( *)/);
+      const sp = m ? m[1].length : 0;
+      if (sp < minIndent) minIndent = sp;
+    }
+    const rootList = [];
+    const stack = [{ indent: -2, children: rootList }];
+
+    for (const rawLine of rawLines) {
+      const m = rawLine.match(/^( *)-\\s+(.+)$/);
+      if (!m) {
+        return { error: "invalid ARIA snapshot line: " + rawLine.trim(), nodes: [] };
+      }
+      const indent = m[1].length - minIndent;
+      if (indent % 2 !== 0) {
+        return { error: "ARIA snapshot indentation must use 2-space increments", nodes: [] };
+      }
+      while (stack.length > 1 && stack[stack.length - 1].indent >= indent) {
+        stack.pop();
+      }
+      const parent = stack[stack.length - 1];
+      if (indent > parent.indent + 2) {
+        return { error: "invalid ARIA snapshot indentation jump on: " + rawLine.trim(), nodes: [] };
+      }
+
+      const body = m[2].trim();
+      if (body.startsWith("text:")) {
+        const rest = body.slice(5).trim();
+        const node = {
+          kind: "text",
+          matcher: parseScalarOrRegex(rest),
+          children: [],
+        };
+        parent.children.push(node);
+        continue;
+      }
+
+      const roleMatch = body.match(/^([a-z][a-z0-9_-]*)(.*)$/);
+      if (!roleMatch) {
+        return { error: "unsupported ARIA snapshot role syntax: " + body, nodes: [] };
+      }
+      const role = roleMatch[1];
+      let rem = roleMatch[2].trim();
+      let nameMatcher = null;
+
+      if (rem.startsWith('"')) {
+        let endQ = -1;
+        let esc = false;
+        for (let i = 1; i < rem.length; i++) {
+          const ch = rem[i];
+          if (esc) esc = false;
+          else if (ch === "\\\\") esc = true;
+          else if (ch === '"') {
+            endQ = i;
+            break;
+          }
+        }
+        if (endQ === -1) {
+          return { error: "unterminated quoted name in ARIA snapshot: " + body, nodes: [] };
+        }
+        nameMatcher = parseScalarOrRegex(rem.slice(0, endQ + 1));
+        rem = rem.slice(endQ + 1).trim();
+      } else if (rem.startsWith("/")) {
+        let endS = -1;
+        let esc = false;
+        for (let i = 1; i < rem.length; i++) {
+          const ch = rem[i];
+          if (esc) esc = false;
+          else if (ch === "\\\\") esc = true;
+          else if (ch === "/") {
+            endS = i;
+            break;
+          }
+        }
+        if (endS === -1) {
+          return { error: "unterminated regex name in ARIA snapshot: " + body, nodes: [] };
+        }
+        let flEnd = endS + 1;
+        while (flEnd < rem.length && /[dgimsuvy]/.test(rem[flEnd])) flEnd++;
+        nameMatcher = parseScalarOrRegex(rem.slice(0, flEnd));
+        rem = rem.slice(flEnd).trim();
+      }
+
+      const attrs = {};
+      while (rem.startsWith("[")) {
+        const closeIdx = rem.indexOf("]");
+        if (closeIdx === -1) {
+          return { error: "unterminated attribute bracket in ARIA snapshot: " + body, nodes: [] };
+        }
+        const rawAttr = rem.slice(1, closeIdx).trim();
+        const eqIdx = rawAttr.indexOf("=");
+        if (eqIdx === -1) {
+          attrs[rawAttr] = "true";
+        } else {
+          attrs[rawAttr.slice(0, eqIdx).trim()] = rawAttr.slice(eqIdx + 1).trim();
+        }
+        rem = rem.slice(closeIdx + 1).trim();
+      }
+
+      let inlineTextMatcher = null;
+      if (rem.startsWith(":")) {
+        const afterColon = rem.slice(1).trim();
+        if (afterColon.length > 0) {
+          inlineTextMatcher = parseScalarOrRegex(afterColon);
+        }
+        rem = "";
+      }
+      if (rem.length > 0) {
+        return { error: "unexpected trailing tokens in ARIA snapshot: " + rem, nodes: [] };
+      }
+
+      const node = {
+        kind: "role",
+        role,
+        nameMatcher,
+        attrs,
+        inlineTextMatcher,
+        children: [],
+      };
+      parent.children.push(node);
+      stack.push({ indent, children: node.children });
+    }
+    return { error: null, nodes: rootList };
+  }
+
+  function buildActualAriaTree(rootEl) {
+    function walkChildren(parent) {
+      const acc = [];
+      const childNodes = parent.shadowRoot ? parent.shadowRoot.childNodes : parent.childNodes;
+      for (let i = 0; i < childNodes.length; i++) {
+        const ch = childNodes[i];
+        if (ch.nodeType === 3) {
+          const t = normWs(ch.nodeValue || "");
+          if (t) acc.push({ kind: "text", text: t, children: [] });
+        } else if (ch.nodeType === 1) {
+          acc.push(...walkElement(ch));
+        }
+      }
+      return acc;
+    }
+
+    function walkElement(node) {
+      if (!node || node.nodeType !== 1 || isAriaHidden(node)) return [];
+      const role = computeRole(node);
+      const children = walkChildren(node);
+      if (!role || role === "presentation" || role === "none") {
+        return children;
+      }
+      const name = computeAccessibleName(node, role) || "";
+      const attrs = {};
+      if (role === "heading") {
+        const tag = node.tagName.toLowerCase();
+        const ariaLvl = node.getAttribute("aria-level");
+        if (ariaLvl) attrs.level = ariaLvl;
+        else if (/^h[1-6]$/.test(tag)) attrs.level = tag.slice(1);
+      }
+      if (node.getAttribute("aria-checked") === "mixed") {
+        attrs.checked = "mixed";
+      } else if (isChecked(node)) {
+        attrs.checked = "true";
+      }
+      if (isElementDisabled(node)) {
+        attrs.disabled = "true";
+      }
+      for (const a of ["expanded", "pressed", "selected"]) {
+        const v = node.getAttribute("aria-" + a);
+        if (v !== null) attrs[a] = v;
+      }
+      return [
+        {
+          kind: "role",
+          role,
+          name,
+          text: normWs(rawVisibleText(node)),
+          attrs,
+          children,
+        },
+      ];
+    }
+
+    const start = rootEl || document.body;
+    if (!start) return [];
+    return walkElement(start);
+  }
+
+  function formatActualAriaTree(nodes, indent) {
+    const out = [];
+    const pad = " ".repeat(indent);
+    for (const n of nodes) {
+      if (n.kind === "text") {
+        out.push(pad + "- text: " + JSON.stringify(n.text));
+      } else {
+        let line = pad + "- " + n.role;
+        if (n.name) line += " " + JSON.stringify(n.name);
+        for (const k of Object.keys(n.attrs)) {
+          line += n.attrs[k] === "true" ? " [" + k + "]" : " [" + k + "=" + n.attrs[k] + "]";
+        }
+        out.push(line);
+        if (n.children && n.children.length > 0) {
+          out.push(...formatActualAriaTree(n.children, indent + 2));
+        }
+      }
+    }
+    return out;
+  }
+
+  function matchAriaNode(act, exp) {
+    if (exp.kind === "text") {
+      if (act.kind === "text") {
+        return matchAriaScalar(act.text, exp.matcher, true);
+      }
+      return matchAriaScalar(act.text || act.name, exp.matcher, true);
+    }
+    if (act.kind !== "role" || act.role !== exp.role) {
+      return false;
+    }
+    if (exp.nameMatcher && !matchAriaScalar(act.name, exp.nameMatcher, false)) {
+      return false;
+    }
+    for (const k of Object.keys(exp.attrs)) {
+      if (String(act.attrs[k] ?? "false") !== String(exp.attrs[k])) {
+        return false;
+      }
+    }
+    if (exp.inlineTextMatcher && !matchAriaScalar(act.text || act.name, exp.inlineTextMatcher, true)) {
+      return false;
+    }
+    if (exp.children.length > 0) {
+      return matchAriaSequence(act.children, exp.children, 0, 0);
+    }
+    return true;
+  }
+
+  function matchAriaSequence(actList, expList, aStart, eIdx) {
+    if (eIdx >= expList.length) return true;
+    const exp = expList[eIdx];
+    for (let aIdx = aStart; aIdx < actList.length; aIdx++) {
+      if (matchAriaNode(actList[aIdx], exp)) {
+        if (matchAriaSequence(actList, expList, aIdx + 1, eIdx + 1)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function matchAriaRootOrContainer(actualForest, expNodes) {
+    if (matchAriaSequence(actualForest, expNodes, 0, 0)) {
+      return true;
+    }
+    // If the locator points to a single container element (e.g. <section id="panel">) and the
+    // snapshot lists that container's direct children (- heading ... / - button ...), check its children!
+    if (actualForest.length === 1 && actualForest[0].kind === "role") {
+      if (matchAriaSequence(actualForest[0].children, expNodes, 0, 0)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function captureAriaNodes(rootEl, maxDepth = 3) {

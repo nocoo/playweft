@@ -6,7 +6,7 @@ set -e
 zero="0000000000000000000000000000000000000000"
 has_push=0
 head_oid=$(git rev-parse HEAD)
-dirty_status=$(git status --porcelain --untracked-files=no)
+dirty_status=$(git status --porcelain --untracked-files=all)
 
 while read -r local_ref local_oid remote_ref remote_oid; do
   [ -n "$local_oid" ] || continue
@@ -30,7 +30,7 @@ if [ "$has_push" -eq 0 ]; then
 fi
 
 if [ -n "$dirty_status" ]; then
-  echo "pre-push: working tree has uncommitted tracked modifications; stash or commit before pushing so verification matches HEAD ($head_oid)" >&2
+  echo "pre-push: working tree has uncommitted or untracked files; clean, stash, or commit before pushing so verification matches exact HEAD ($head_oid)" >&2
   exit 1
 fi
 

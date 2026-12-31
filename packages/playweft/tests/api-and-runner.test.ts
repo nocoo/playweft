@@ -567,7 +567,7 @@ describe("Locator AST, fixture parser, dual worker caps, and full browser Runner
              await expect(out).toHaveCSS("display", /inline|block/);
              await expect(page.getByTitle("Status output")).toBeVisible();
              await expect(page.getByAltText("Logo")).toBeVisible();
-             await expect(page.locator("main")).toMatchAriaSnapshot("heading");
+             await expect(page.locator("main")).toMatchAriaSnapshot("- heading");
 
              await expect(page.locator("#list li")).toContainClass(["item first", "second"]);
              await expect(page.locator("#list li")).toHaveClass([/first/, /second/]);

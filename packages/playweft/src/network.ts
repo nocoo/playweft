@@ -8,6 +8,11 @@ export interface HeaderEntry {
   value: string;
 }
 
+export interface CookiePartitionKey {
+  topLevelSite: string;
+  hasCrossSiteAncestor: boolean;
+}
+
 export interface StoredCookie {
   name: string;
   value: string;
@@ -17,11 +22,163 @@ export interface StoredCookie {
   secure: boolean;
   httpOnly: boolean;
   sameSite?: "Strict" | "Lax" | "None";
+  partitionKey?: CookiePartitionKey;
   expiresAtMs: number | null;
 }
 
 function isIpLiteral(host: string): boolean {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":");
+}
+
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "gov.uk",
+  "ac.uk",
+  "me.uk",
+  "net.uk",
+  "ltd.uk",
+  "plc.uk",
+  "com.au",
+  "net.au",
+  "org.au",
+  "edu.au",
+  "gov.au",
+  "asn.au",
+  "id.au",
+  "co.jp",
+  "ne.jp",
+  "or.jp",
+  "ac.jp",
+  "go.jp",
+  "ed.jp",
+  "lg.jp",
+  "com.cn",
+  "net.cn",
+  "org.cn",
+  "gov.cn",
+  "edu.cn",
+  "ac.cn",
+  "com.hk",
+  "org.hk",
+  "edu.hk",
+  "gov.hk",
+  "net.hk",
+  "com.tw",
+  "org.tw",
+  "gov.tw",
+  "edu.tw",
+  "net.tw",
+  "com.sg",
+  "org.sg",
+  "gov.sg",
+  "edu.sg",
+  "net.sg",
+  "co.nz",
+  "org.nz",
+  "govt.nz",
+  "ac.nz",
+  "net.nz",
+  "co.kr",
+  "or.kr",
+  "go.kr",
+  "ac.kr",
+  "ne.kr",
+  "co.in",
+  "net.in",
+  "org.in",
+  "gov.in",
+  "ac.in",
+  "com.br",
+  "org.br",
+  "gov.br",
+  "net.br",
+  "edu.br",
+  "co.za",
+  "org.za",
+  "gov.za",
+  "net.za",
+  "ac.za",
+  "com.mx",
+  "org.mx",
+  "gob.mx",
+  "edu.mx",
+  "net.mx",
+  "com.tr",
+  "org.tr",
+  "gov.tr",
+  "edu.tr",
+  "co.il",
+  "org.il",
+  "gov.il",
+  "ac.il",
+  "eu.org",
+  // Private/shared hosting public suffixes (`R2-P0-03`)
+  "github.io",
+  "gitlab.io",
+  "pages.dev",
+  "workers.dev",
+  "vercel.app",
+  "netlify.app",
+  "herokuapp.com",
+  "fly.dev",
+  "onrender.com",
+  "web.app",
+  "firebaseapp.com",
+  "azurewebsites.net",
+  "cloudfront.net",
+  "amazonaws.com",
+  "s3.amazonaws.com",
+]);
+
+const WILDCARD_PUBLIC_SUFFIX_ROOTS = new Set(["ck", "fk", "jm", "kh", "mm", "np", "pg", "ye"]);
+
+/**
+ * Checks whether `domain` is an ICANN or shared-hosting public suffix (`R2-P0-03`).
+ */
+export function isPublicSuffix(domain: string): boolean {
+  const d = domain.replace(/^\.+|\.+$/g, "").toLowerCase();
+  if (!d) return true;
+  if (isIpLiteral(d)) return false;
+  const labels = d.split(".");
+  if (labels.length <= 1) {
+    // Every single-label TLD (`com`, `org`, `localhost`, `test`, `uk`, etc.) is a public suffix
+    return true;
+  }
+  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(d)) {
+    return true;
+  }
+  if (labels.length === 2 && WILDCARD_PUBLIC_SUFFIX_ROOTS.has(labels[1]!)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Computes the canonical CHIPS top-level partition site (`scheme://registrable-domain` or `scheme://ip`) (`R2-P0-03`).
+ */
+export function registrableSiteOrigin(url: URL): string {
+  const proto = url.protocol.toLowerCase();
+  const host = url.hostname.replace(/\.+$/, "").toLowerCase();
+  if (!host || isIpLiteral(host)) {
+    return `${proto}//${host}`;
+  }
+  const labels = host.split(".");
+  if (labels.length <= 2) {
+    return `${proto}//${host}`;
+  }
+  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
+  const lastThree =
+    labels.length >= 3
+      ? `${labels[labels.length - 3]}.${labels[labels.length - 2]}.${labels[labels.length - 1]}`
+      : "";
+  if (lastThree && isPublicSuffix(lastThree) && labels.length >= 4) {
+    return `${proto}//${labels.slice(-4).join(".")}`;
+  }
+  if (isPublicSuffix(lastTwo)) {
+    return `${proto}//${labels.slice(-3).join(".")}`;
+  }
+  return `${proto}//${lastTwo}`;
 }
 
 export function defaultCookiePath(urlPathname: string): string {
@@ -44,6 +201,10 @@ export function domainMatchesCookie(
   const d = cookieDomain.toLowerCase();
   if (hostOnly) {
     return h === d;
+  }
+  // Never allow a domain cookie scoped to a public suffix to match across subdomains (`R2-P0-03`)!
+  if (isPublicSuffix(d)) {
+    return false;
   }
   if (h === d) {
     return true;
@@ -68,15 +229,28 @@ export function pathMatchesCookie(reqPath: string, cookiePath: string): boolean 
 }
 
 export function cookieMatchesUrl(
-  cookie: Pick<StoredCookie, "domain" | "hostOnly" | "path" | "secure" | "expiresAtMs">,
+  cookie: Pick<
+    StoredCookie,
+    "domain" | "hostOnly" | "path" | "secure" | "expiresAtMs" | "partitionKey"
+  >,
   url: URL,
   nowMs = Date.now(),
+  topLevelSite = registrableSiteOrigin(url),
+  hasCrossSiteAncestor = false,
 ): boolean {
   if (cookie.expiresAtMs !== null && nowMs >= cookie.expiresAtMs) {
     return false;
   }
   if (cookie.secure && url.protocol !== "https:") {
     return false;
+  }
+  if (cookie.partitionKey) {
+    if (
+      cookie.partitionKey.topLevelSite.toLowerCase() !== topLevelSite.toLowerCase() ||
+      Boolean(cookie.partitionKey.hasCrossSiteAncestor) !== hasCrossSiteAncestor
+    ) {
+      return false;
+    }
   }
   if (!domainMatchesCookie(url.hostname, cookie.domain, cookie.hostOnly)) {
     return false;
@@ -92,6 +266,7 @@ export function parseSetCookieHeader(
   rawHeader: string,
   requestUrl: URL,
   nowMs = Date.now(),
+  topLevelUrl: URL = requestUrl,
 ): { cookie: StoredCookie; deleteExisting: boolean } | null {
   const parts = rawHeader.split(";");
   const first = parts[0]?.trim() ?? "";
@@ -111,6 +286,7 @@ export function parseSetCookieHeader(
   let path = defaultCookiePath(requestUrl.pathname);
   let secure = false;
   let httpOnly = false;
+  let partitioned = false;
   let sameSite: "Strict" | "Lax" | "None" | undefined;
   let maxAgeSec: number | undefined;
   let expiresAtMs: number | null = null;
@@ -126,6 +302,16 @@ export function parseSetCookieHeader(
       case "domain": {
         const cleaned = attrVal.replace(/^\.+/, "").toLowerCase();
         if (!cleaned) break;
+        // RFC 6265 §5.3 step 5: public-suffix `Domain` is ignored only if identical to `reqHost` (staying hostOnly!),
+        // and rejected completely otherwise (`R2-P0-03`)!
+        if (isPublicSuffix(cleaned)) {
+          if (cleaned === reqHost) {
+            domain = reqHost;
+            hostOnly = true;
+            break;
+          }
+          return null;
+        }
         if (!domainMatchesCookie(reqHost, cleaned, false)) {
           // Reject cross-domain Set-Cookie attempts (`P0-03`)!
           return null;
@@ -145,6 +331,9 @@ export function parseSetCookieHeader(
         break;
       case "httponly":
         httpOnly = true;
+        break;
+      case "partitioned":
+        partitioned = true;
         break;
       case "samesite": {
         const lower = attrVal.toLowerCase();
@@ -169,10 +358,21 @@ export function parseSetCookieHeader(
     }
   }
 
-  // RFC 6265-bis: `Secure` cookies cannot be set by insecure `http:` origins
-  if (secure && requestUrl.protocol !== "https:") {
+  // RFC 6265-bis & CHIPS: `Secure` and `Partitioned` cookies require `https:`
+  if ((secure || partitioned) && requestUrl.protocol !== "https:") {
     return null;
   }
+  if (partitioned && !secure) {
+    return null;
+  }
+  const topSite = registrableSiteOrigin(topLevelUrl);
+  const reqSite = registrableSiteOrigin(requestUrl);
+  const partitionKey: CookiePartitionKey | undefined = partitioned
+    ? {
+        topLevelSite: topSite,
+        hasCrossSiteAncestor: topSite.toLowerCase() !== reqSite.toLowerCase(),
+      }
+    : undefined;
 
   let deleteExisting = false;
   if (maxAgeSec !== undefined) {
@@ -196,6 +396,7 @@ export function parseSetCookieHeader(
       secure,
       httpOnly,
       sameSite,
+      partitionKey,
       expiresAtMs,
     },
     deleteExisting,
@@ -205,13 +406,23 @@ export function parseSetCookieHeader(
 export class CookieJar {
   private readonly store = new Map<string, StoredCookie>();
 
-  private static keyOf(c: Pick<StoredCookie, "name" | "domain" | "hostOnly" | "path">): string {
-    return `${c.name}\u0000${c.domain}\u0000${c.hostOnly ? "1" : "0"}\u0000${c.path}`;
+  private static keyOf(
+    c: Pick<StoredCookie, "name" | "domain" | "hostOnly" | "path" | "partitionKey">,
+  ): string {
+    const pk = c.partitionKey
+      ? `${c.partitionKey.topLevelSite}|${c.partitionKey.hasCrossSiteAncestor ? "1" : "0"}`
+      : "";
+    return `${c.name}\u0000${c.domain}\u0000${c.hostOnly ? "1" : "0"}\u0000${c.path}\u0000${pk}`;
   }
 
-  applySetCookies(requestUrl: URL, setCookies: string[], nowMs = Date.now()): void {
+  applySetCookies(
+    requestUrl: URL,
+    setCookies: string[],
+    nowMs = Date.now(),
+    topLevelUrl: URL = requestUrl,
+  ): void {
     for (const raw of setCookies) {
-      const parsed = parseSetCookieHeader(raw, requestUrl, nowMs);
+      const parsed = parseSetCookieHeader(raw, requestUrl, nowMs, topLevelUrl);
       if (!parsed) continue;
       const key = CookieJar.keyOf(parsed.cookie);
       if (parsed.deleteExisting) {
@@ -232,15 +443,18 @@ export class CookieJar {
     }
   }
 
-  getCookieHeader(url: URL, nowMs = Date.now()): string {
+  getCookieHeader(url: URL, nowMs = Date.now(), topLevelUrl: URL = url): string {
     if (this.store.size === 0) return "";
+    const topSite = registrableSiteOrigin(topLevelUrl);
+    const reqSite = registrableSiteOrigin(url);
+    const hasCrossSiteAncestor = topSite.toLowerCase() !== reqSite.toLowerCase();
     const matched: StoredCookie[] = [];
     for (const [key, c] of this.store) {
       if (c.expiresAtMs !== null && nowMs >= c.expiresAtMs) {
         this.store.delete(key);
         continue;
       }
-      if (cookieMatchesUrl(c, url, nowMs)) {
+      if (cookieMatchesUrl(c, url, nowMs, topSite, hasCrossSiteAncestor)) {
         matched.push(c);
       }
     }
