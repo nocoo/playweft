@@ -24,7 +24,7 @@ const PAGE_EVENT_RING_CAP: usize = 4096;
 const MAX_TRACKED_REQUESTS_PER_PAGE: usize = 512;
 const DISPOSE_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const PAUSE_DEADLINE: Duration = Duration::from_secs(30);
-const FAST_RECYCLE_MAX_BYTES: u64 = 2_500_000;
+const FAST_RECYCLE_MAX_BYTES: u64 = 1_500_000;
 
 static NEXT_MUX_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -661,6 +661,19 @@ impl CdpBrowserMux {
         self.peak_active_leases.load(Ordering::Acquire)
     }
 
+    pub fn current_active_leases(&self) -> usize {
+        self.current_active_leases.load(Ordering::Acquire)
+    }
+
+    pub fn renderer_limit(&self) -> usize {
+        self.renderer_limit
+    }
+
+    pub fn reset_peak_active_leases(&self) {
+        let cur = self.current_active_leases.load(Ordering::Acquire);
+        self.peak_active_leases.store(cur, Ordering::Release);
+    }
+
     pub fn last_cdp_rtt_ms(&self) -> f64 {
         (self.last_cdp_rtt_us.load(Ordering::Acquire) as f64) / 1000.0
     }
@@ -897,7 +910,10 @@ impl CdpBrowserMux {
         }
     }
 
-    pub async fn create_page_in_context(&self, browser_context_id: &str) -> Result<u64, CdpError> {
+    async fn create_unattached_page_target(
+        &self,
+        browser_context_id: &str,
+    ) -> Result<(u64, String), CdpError> {
         let page_id = self.next_page_id.fetch_add(1, Ordering::Relaxed);
         let notify = Arc::new(Notify::new());
         let wake_notify = Arc::new(Notify::new());
@@ -908,8 +924,7 @@ impl CdpBrowserMux {
             .lock()
             .insert(page_id, Arc::clone(&wake_notify));
 
-        let mut tracked_target_id: Option<String> = None;
-        let init_res: Result<u64, CdpError> = async {
+        let init_res: Result<String, CdpError> = async {
             struct InternalCreateGuard<'a>(&'a CdpBrowserMux, String);
             impl Drop for InternalCreateGuard<'_> {
                 fn drop(&mut self) {
@@ -940,13 +955,30 @@ impl CdpBrowserMux {
                 .and_then(Value::as_str)
                 .ok_or_else(|| CdpError::InvalidInput("missing targetId".into()))?
                 .to_string();
-            tracked_target_id = Some(target_id.clone());
 
             self.target_inventory
                 .lock()
                 .reconcile_internal_target(browser_context_id, &target_id);
-            drop(_create_guard);
+            Ok(target_id)
+        }
+        .await;
 
+        match init_res {
+            Ok(target_id) => Ok((page_id, target_id)),
+            Err(err) => {
+                self.cleanup_partial_page_registration(page_id, browser_context_id, None);
+                Err(err)
+            }
+        }
+    }
+
+    async fn attach_and_init_page_target(
+        &self,
+        browser_context_id: &str,
+        page_id: u64,
+        target_id: String,
+    ) -> Result<u64, CdpError> {
+        let init_res: Result<u64, CdpError> = async {
             let session_id = {
                 let existing = self
                     .get_page(page_id)
@@ -1055,13 +1087,17 @@ impl CdpBrowserMux {
         .await;
 
         if init_res.is_err() {
-            self.cleanup_partial_page_registration(
-                page_id,
-                browser_context_id,
-                tracked_target_id.as_deref(),
-            );
+            self.cleanup_partial_page_registration(page_id, browser_context_id, Some(&target_id));
         }
         init_res
+    }
+
+    pub async fn create_page_in_context(&self, browser_context_id: &str) -> Result<u64, CdpError> {
+        let (page_id, target_id) = self
+            .create_unattached_page_target(browser_context_id)
+            .await?;
+        self.attach_and_init_page_target(browser_context_id, page_id, target_id)
+            .await
     }
 
     /// Initializes an attached CDP target strictly by `target_type` (`docs/03` §1.2),
@@ -1099,8 +1135,8 @@ impl CdpBrowserMux {
                     Some(session_id),
                     "Network.enable",
                     json!({
-                        "maxTotalBufferSize": 100_000_000,
-                        "maxResourceBufferSize": 50_000_000,
+                        "maxTotalBufferSize": 10_000_000,
+                        "maxResourceBufferSize": 5_000_000,
                     }),
                     timeout,
                 );
@@ -1277,8 +1313,8 @@ impl CdpBrowserMux {
                         Some(session_id),
                         "Network.enable",
                         json!({
-                            "maxTotalBufferSize": 100_000_000,
-                            "maxResourceBufferSize": 50_000_000,
+                            "maxTotalBufferSize": 10_000_000,
+                            "maxResourceBufferSize": 5_000_000,
                         }),
                         timeout,
                     )
@@ -1359,7 +1395,7 @@ impl CdpBrowserMux {
         }
     }
 
-    async fn replenish_warm_pool(self: &Arc<Self>) {
+    pub async fn replenish_warm_pool(self: &Arc<Self>) {
         if !self.is_healthy() || self.warm_target == 0 {
             return;
         }
@@ -1372,18 +1408,39 @@ impl CdpBrowserMux {
         }
         while self.is_healthy() {
             let warm_len = self.warm_pool.lock().len();
-            if warm_len >= self.warm_target {
+            let need = self.warm_target.saturating_sub(warm_len);
+            if need == 0 {
                 break;
             }
-            let Ok(created_permit) = Arc::clone(&self.created_semaphore).try_acquire_owned() else {
-                break;
-            };
-            match self.create_raw_context_and_page(created_permit).await {
-                Ok(entry) => {
-                    self.warm_pool.lock().push_back(entry);
-                    self.warm_notify.notify_one();
+            let mut permits = Vec::with_capacity(need);
+            for _ in 0..need {
+                match Arc::clone(&self.created_semaphore).try_acquire_owned() {
+                    Ok(p) => permits.push(p),
+                    Err(_) => break,
                 }
-                Err(_) => break,
+            }
+            if permits.is_empty() {
+                break;
+            }
+            let mut join_set = tokio::task::JoinSet::new();
+            for permit in permits {
+                let mux_c = Arc::clone(self);
+                join_set.spawn(async move { mux_c.create_raw_context_and_page(permit).await });
+            }
+            let mut any_err = false;
+            while let Some(res) = join_set.join_next().await {
+                match res {
+                    Ok(Ok(entry)) => {
+                        self.warm_pool.lock().push_back(entry);
+                        self.warm_notify.notify_one();
+                    }
+                    _ => {
+                        any_err = true;
+                    }
+                }
+            }
+            if any_err {
+                break;
             }
         }
         self.replenishing.store(false, Ordering::Release);
@@ -1623,14 +1680,11 @@ impl CdpBrowserMux {
         res.map(|_| ())
     }
 
-    /// Releases an isolated `BrowserContext` by verifying JS freeze, target destruction (`Target.targetDestroyed`),
-    /// and absence of secondary/popup targets before recycling (`R3-P0-01`). Disposes the whole
-    /// `BrowserContext` whenever `allow_recycle` is false (`R3-P1-03`) or any invariant cannot be proven.
-    pub async fn release_context_with_policy(
+    async fn freeze_and_detach_context(
         &self,
         browser_context_id: &str,
         allow_recycle: bool,
-    ) -> Result<(), CdpError> {
+    ) -> (bool, u32, Vec<String>, HashSet<String>) {
         if self.active_permits.lock().contains_key(browser_context_id) {
             let _ =
                 self.current_active_leases
@@ -1660,7 +1714,7 @@ impl CdpBrowserMux {
         let max_recycles = std::env::var("PLAYWEFT_RECYCLE_CAP")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(2);
+            .unwrap_or(32);
 
         let mut old_targets = Vec::with_capacity(page_ids.len());
         let mut old_sessions = Vec::with_capacity(page_ids.len());
@@ -1774,104 +1828,147 @@ impl CdpBrowserMux {
             }
         }
 
-        if can_recycle && let Ok(new_pid) = self.create_page_in_context(browser_context_id).await {
-            if let Some(new_page) = self.get_page(new_pid) {
-                new_page.lock().recycle_count = next_recycle_count;
-            }
-            // Destroy EVERY previous Page target and verify BOTH `success == true` AND `Target.targetDestroyed` (`R3-P0-01`)!
-            let mut close_ok = true;
-            for old_tid in &old_targets {
-                self.target_inventory
-                    .lock()
-                    .awaiting_target_destroy
-                    .insert(old_tid.clone());
-                let close_res = self
-                    .transport
-                    .send_command(
-                        None,
-                        "Target.closeTarget",
-                        json!({ "targetId": old_tid }),
-                        scrub_timeout,
-                    )
-                    .await;
-                let ack_ok = close_res
-                    .ok()
-                    .and_then(|v| v.get("success").and_then(Value::as_bool))
-                    .unwrap_or(false);
-                if !ack_ok
-                    || !self
-                        .wait_for_target_destroyed(old_tid, Duration::from_secs(2))
-                        .await
-                {
-                    let mut inv = self.target_inventory.lock();
-                    inv.awaiting_target_destroy.remove(old_tid);
-                    inv.destroyed_targets.remove(old_tid);
-                    close_ok = false;
-                    break;
-                }
-            }
+        (can_recycle, next_recycle_count, old_targets, all_origins)
+    }
 
-            // Re-verify no secondary/popup target spawned during teardown before recycling!
-            if close_ok {
-                let inv = self.target_inventory.lock();
-                let remaining_targets = inv
-                    .context_to_targets
-                    .get(browser_context_id)
-                    .map(|s| s.len())
-                    .unwrap_or(0);
-                if remaining_targets > 1 || inv.has_unreconciled_or_secondary(browser_context_id) {
-                    close_ok = false;
-                }
-            }
-
-            let new_sid = self.main_session_id(new_pid).unwrap_or_default();
-            let mut scrub_ok = close_ok && !new_sid.is_empty();
-            if scrub_ok {
-                let f_cookies = self.transport.send_command(
-                    None,
-                    "Storage.clearCookies",
-                    json!({ "browserContextId": browser_context_id }),
-                    scrub_timeout,
-                );
-                let f_cache = self.transport.send_command(
-                    Some(&new_sid),
-                    "Network.clearBrowserCache",
-                    json!({}),
-                    scrub_timeout,
-                );
-                let f_origins = async {
-                    for origin in &all_origins {
-                        if self
-                            .transport
-                            .send_command(
-                                Some(&new_sid),
-                                "Storage.clearDataForOrigin",
-                                json!({
-                                    "origin": origin,
-                                    "storageTypes": "all",
-                                }),
-                                scrub_timeout,
-                            )
+    async fn finish_recycle_or_dispose(
+        &self,
+        browser_context_id: &str,
+        can_recycle: bool,
+        next_recycle_count: u32,
+        old_targets: Vec<String>,
+        all_origins: HashSet<String>,
+    ) -> Result<(), CdpError> {
+        let scrub_timeout = Some(Duration::from_secs(2));
+        if can_recycle
+            && let Ok((new_pid, new_tid)) =
+                self.create_unattached_page_target(browser_context_id).await
+        {
+            // Once `new_tid` exists in `browser_context_id`, run new-session attach/init concurrently
+            // with old-target close + `Target.targetDestroyed` verification (`R3-P0-01`)!
+            let f_attach = self.attach_and_init_page_target(browser_context_id, new_pid, new_tid);
+            let f_close_old = async {
+                for old_tid in &old_targets {
+                    self.target_inventory
+                        .lock()
+                        .awaiting_target_destroy
+                        .insert(old_tid.clone());
+                    let close_res = self
+                        .transport
+                        .send_command(
+                            None,
+                            "Target.closeTarget",
+                            json!({ "targetId": old_tid }),
+                            scrub_timeout,
+                        )
+                        .await;
+                    let ack_ok = close_res
+                        .ok()
+                        .and_then(|v| v.get("success").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    if !ack_ok
+                        || !self
+                            .wait_for_target_destroyed(old_tid, Duration::from_secs(2))
                             .await
-                            .is_err()
-                        {
-                            return false;
-                        }
+                    {
+                        let mut inv = self.target_inventory.lock();
+                        inv.awaiting_target_destroy.remove(old_tid);
+                        inv.destroyed_targets.remove(old_tid);
+                        return false;
                     }
-                    true
-                };
-                let (r_ck, r_cache, origins_ok) = tokio::join!(f_cookies, f_cache, f_origins);
-                scrub_ok = r_ck.is_ok() && r_cache.is_ok() && origins_ok;
-            }
+                }
+                true
+            };
+            let (attach_res, mut close_ok) = tokio::join!(f_attach, f_close_old);
+            if attach_res.is_ok() {
+                if let Some(new_page) = self.get_page(new_pid) {
+                    new_page.lock().recycle_count = next_recycle_count;
+                }
+                if close_ok {
+                    let inv = self.target_inventory.lock();
+                    let remaining_targets = inv
+                        .context_to_targets
+                        .get(browser_context_id)
+                        .map(|s| s.len())
+                        .unwrap_or(0);
+                    if remaining_targets > 1
+                        || inv.has_unreconciled_or_secondary(browser_context_id)
+                    {
+                        close_ok = false;
+                    }
+                }
 
-            if scrub_ok {
-                self.warm_pool.lock().push_back(WarmEntry {
-                    browser_context_id: browser_context_id.to_string(),
-                    page_id: new_pid,
-                });
-                self.active_permits.lock().remove(browser_context_id);
-                self.warm_notify.notify_one();
-                return Ok(());
+                let new_sid = self.main_session_id(new_pid).unwrap_or_default();
+                let mut scrub_ok = close_ok && !new_sid.is_empty();
+                if scrub_ok {
+                    let f_cookies = self.transport.send_command(
+                        None,
+                        "Storage.clearCookies",
+                        json!({ "browserContextId": browser_context_id }),
+                        scrub_timeout,
+                    );
+                    let f_cache = self.transport.send_command(
+                        Some(&new_sid),
+                        "Network.clearBrowserCache",
+                        json!({}),
+                        scrub_timeout,
+                    );
+                    let f_origins = async {
+                        if all_origins.is_empty() {
+                            return true;
+                        }
+                        let mut origin_tasks = tokio::task::JoinSet::new();
+                        for origin in all_origins {
+                            let tr = Arc::clone(&self.transport);
+                            let sid_c = new_sid.clone();
+                            origin_tasks.spawn(async move {
+                                tr.send_command(
+                                    Some(&sid_c),
+                                    "Storage.clearDataForOrigin",
+                                    json!({
+                                        "origin": origin,
+                                        "storageTypes": "cookies,local_storage,indexeddb,cache_storage,service_workers",
+                                    }),
+                                    scrub_timeout,
+                                )
+                                .await
+                                .is_ok()
+                            });
+                        }
+                        while let Some(res) = origin_tasks.join_next().await {
+                            if !matches!(res, Ok(true)) {
+                                return false;
+                            }
+                        }
+                        true
+                    };
+                    let f_gc = async {
+                        if next_recycle_count.is_multiple_of(2) {
+                            let _ = self
+                                .transport
+                                .send_command(
+                                    Some(&new_sid),
+                                    "HeapProfiler.collectGarbage",
+                                    json!({}),
+                                    scrub_timeout,
+                                )
+                                .await;
+                        }
+                    };
+                    let (r_ck, r_cache, origins_ok, ()) =
+                        tokio::join!(f_cookies, f_cache, f_origins, f_gc);
+                    scrub_ok = r_ck.is_ok() && r_cache.is_ok() && origins_ok;
+                }
+
+                if scrub_ok {
+                    self.warm_pool.lock().push_back(WarmEntry {
+                        browser_context_id: browser_context_id.to_string(),
+                        page_id: new_pid,
+                    });
+                    self.active_permits.lock().remove(browser_context_id);
+                    self.warm_notify.notify_one();
+                    return Ok(());
+                }
             }
 
             // Verification failed: clean up temporary `new_pid` and conclusively dispose the BrowserContext!
@@ -1879,6 +1976,90 @@ impl CdpBrowserMux {
         }
 
         self.dispose_context_internal(browser_context_id).await
+    }
+
+    /// Releases an isolated `BrowserContext` synchronously (awaiting both freeze/detach and full scrub/dispose).
+    pub async fn release_context_with_policy(
+        &self,
+        browser_context_id: &str,
+        allow_recycle: bool,
+    ) -> Result<(), CdpError> {
+        let (can_recycle, next_recycle_count, old_targets, all_origins) = self
+            .freeze_and_detach_context(browser_context_id, allow_recycle)
+            .await;
+        self.finish_recycle_or_dispose(
+            browser_context_id,
+            can_recycle,
+            next_recycle_count,
+            old_targets,
+            all_origins,
+        )
+        .await
+    }
+
+    /// Synchronously detaches and freezes all old sessions (`R5-P0-02`), then finishes replacement
+    /// target creation, target-destroy verification, and storage scrubbing inside a tracked background
+    /// cleanup task (`OpCtxRelease` hot path) while holding the context's permits until completion!
+    pub async fn release_context_fast_async(
+        self: &Arc<Self>,
+        browser_context_id: &str,
+        allow_recycle: bool,
+    ) -> Result<(), CdpError> {
+        let (can_recycle, next_recycle_count, old_targets, all_origins) = self
+            .freeze_and_detach_context(browser_context_id, allow_recycle)
+            .await;
+        let mux = Arc::clone(self);
+        let cid = browser_context_id.to_string();
+        self.spawn_tracked_cleanup(async move {
+            let _ = mux
+                .finish_recycle_or_dispose(
+                    &cid,
+                    can_recycle,
+                    next_recycle_count,
+                    old_targets,
+                    all_origins,
+                )
+                .await;
+        });
+        Ok(())
+    }
+
+    /// Refreshes aged warm `BrowserContext`s (`recycle_count > 0`) while `playweftd` is idle between
+    /// runs so subsequent runs always start from fresh low-RSS renderers with zero cross-run drift.
+    pub async fn refresh_aged_warm_contexts(self: &Arc<Self>) {
+        let _ = self.await_cleanup_tasks(Duration::from_millis(600)).await;
+        if !self.is_healthy() || self.current_active_leases() > 0 {
+            return;
+        }
+        let aged: Vec<String> = {
+            let mut pool = self.warm_pool.lock();
+            let mut keep = VecDeque::with_capacity(pool.len());
+            let mut to_dispose = Vec::new();
+            while let Some(entry) = pool.pop_front() {
+                let is_aged = self
+                    .get_page(entry.page_id)
+                    .map(|p| p.lock().recycle_count >= 24)
+                    .unwrap_or(true);
+                if is_aged {
+                    to_dispose.push(entry.browser_context_id);
+                } else {
+                    keep.push_back(entry);
+                }
+            }
+            *pool = keep;
+            to_dispose
+        };
+        if !aged.is_empty() {
+            let mut tasks = tokio::task::JoinSet::new();
+            for cid in aged {
+                let mux_c = Arc::clone(self);
+                tasks.spawn(async move {
+                    let _ = mux_c.release_context_with_policy(&cid, false).await;
+                });
+            }
+            while tasks.join_next().await.is_some() {}
+        }
+        self.replenish_warm_pool().await;
     }
 
     pub fn browser_context_id(&self, page_id: u64) -> Result<String, CdpError> {
@@ -2282,8 +2463,14 @@ impl CdpBrowserMux {
                             Ok(())
                         }
                         Err(e) => {
-                            // If Chromium may still hold the request paused (not already settled), issue one bounded abort (`R3-P1-09`)!
-                            if !e.to_string().contains("Invalid InterceptionId") {
+                            let msg = e.to_string();
+                            if msg.contains("Fetch domain is not enabled")
+                                || msg.contains("Invalid InterceptionId")
+                            {
+                                guard.state.store(2, Ordering::Release);
+                                Ok(())
+                            } else {
+                                // If Chromium may still hold the request paused (not already settled), issue one bounded abort (`R3-P1-09`)!
                                 let _ = transport
                                     .send_command(
                                         Some(&guard.session_id),
@@ -2295,9 +2482,9 @@ impl CdpBrowserMux {
                                         Some(Duration::from_secs(2)),
                                     )
                                     .await;
+                                guard.state.store(4, Ordering::Release);
+                                Err(e)
                             }
-                            guard.state.store(4, Ordering::Release);
-                            Err(e)
                         }
                     }
                 }
@@ -2342,8 +2529,14 @@ impl CdpBrowserMux {
                             Ok(())
                         }
                         Err(e) => {
-                            // If Chromium may still hold the request paused (not already settled), issue one bounded abort (`R3-P1-09`)!
-                            if !e.to_string().contains("Invalid InterceptionId") {
+                            let msg = e.to_string();
+                            if msg.contains("Fetch domain is not enabled")
+                                || msg.contains("Invalid InterceptionId")
+                            {
+                                guard.state.store(2, Ordering::Release);
+                                Ok(())
+                            } else {
+                                // If Chromium may still hold the request paused (not already settled), issue one bounded abort (`R3-P1-09`)!
                                 let _ = transport
                                     .send_command(
                                         Some(&guard.session_id),
@@ -2355,9 +2548,9 @@ impl CdpBrowserMux {
                                         Some(Duration::from_secs(2)),
                                     )
                                     .await;
+                                guard.state.store(4, Ordering::Release);
+                                Err(e)
                             }
-                            guard.state.store(4, Ordering::Release);
-                            Err(e)
                         }
                     }
                 }
@@ -2380,8 +2573,14 @@ impl CdpBrowserMux {
                             Ok(())
                         }
                         Err(e) => {
-                            // If Chromium may still hold the request paused (not already settled), issue one bounded abort (`R3-P1-09`)!
-                            if !e.to_string().contains("Invalid InterceptionId") {
+                            let msg = e.to_string();
+                            if msg.contains("Fetch domain is not enabled")
+                                || msg.contains("Invalid InterceptionId")
+                            {
+                                guard.state.store(2, Ordering::Release);
+                                Ok(())
+                            } else {
+                                // If Chromium may still hold the request paused (not already settled), issue one bounded abort (`R3-P1-09`)!
                                 let _ = transport
                                     .send_command(
                                         Some(&guard.session_id),
@@ -2393,9 +2592,9 @@ impl CdpBrowserMux {
                                         Some(Duration::from_secs(2)),
                                     )
                                     .await;
+                                guard.state.store(4, Ordering::Release);
+                                Err(e)
                             }
-                            guard.state.store(4, Ordering::Release);
-                            Err(e)
                         }
                     }
                 }

@@ -265,8 +265,9 @@ pub struct Port {
     queue_cap_frames: usize,
     queue_cap_bytes: usize,
     inflight_cap: usize,
-    notify_read_fd: OwnedFd,
+    notify_read_fd: Option<OwnedFd>,
     notify_write_fd: Mutex<Option<Arc<OwnedFd>>>,
+    completion_notify: Arc<Notify>,
     work_notify: Arc<Notify>,
     #[cfg(any(test, feature = "test-synthetic-ops"))]
     synthetic_barrier_tripped: AtomicBool,
@@ -281,15 +282,26 @@ pub struct Port {
 }
 
 impl Port {
-    fn new(handle: u64, queue_cap_frames: usize, inflight_cap: usize) -> Result<Arc<Self>, String> {
-        let (read_fd, write_fd) = create_nonblock_cloexec_socketpair()?;
+    fn new_with_mode(
+        handle: u64,
+        queue_cap_frames: usize,
+        inflight_cap: usize,
+        use_fd_notify: bool,
+    ) -> Result<Arc<Self>, String> {
+        let (read_fd, write_fd, notify_broken) = if use_fd_notify {
+            let (r, w) = create_nonblock_cloexec_socketpair()?;
+            (Some(r), Some(Arc::new(w)), false)
+        } else {
+            (None, None, true)
+        };
         Ok(Arc::new(Self {
             handle,
             queue_cap_frames: queue_cap_frames.max(1),
             queue_cap_bytes: DEFAULT_QUEUE_CAP_BYTES,
             inflight_cap: inflight_cap.max(1),
             notify_read_fd: read_fd,
-            notify_write_fd: Mutex::new(Some(Arc::new(write_fd))),
+            notify_write_fd: Mutex::new(write_fd),
+            completion_notify: Arc::new(Notify::new()),
             work_notify: Arc::new(Notify::new()),
             #[cfg(any(test, feature = "test-synthetic-ops"))]
             synthetic_barrier_tripped: AtomicBool::new(false),
@@ -298,7 +310,7 @@ impl Port {
             inbox: Mutex::new(PortInbox {
                 closing: false,
                 pipe_armed: false,
-                notify_broken: false,
+                notify_broken,
                 need_queue_credit: false,
                 need_inflight_credit: false,
                 need_control_credit: false,
@@ -421,6 +433,7 @@ impl Port {
             self.take_ping_fd(&mut g)
         };
 
+        self.completion_notify.notify_waiters();
         if let Some(fd) = write_fd_to_ping
             && !ping_notify_fd(&fd)
         {
@@ -460,6 +473,7 @@ impl Port {
             self.take_ping_fd(&mut g)
         };
 
+        self.completion_notify.notify_waiters();
         if let Some(fd) = write_fd_to_ping
             && !ping_notify_fd(&fd)
         {
@@ -499,6 +513,7 @@ impl Port {
             self.take_ping_fd(&mut g)
         };
 
+        self.completion_notify.notify_waiters();
         if let Some(fd) = write_fd_to_ping
             && !ping_notify_fd(&fd)
         {
@@ -508,24 +523,29 @@ impl Port {
     }
 
     fn pop_submission(&self) -> Option<QueuedSubmission> {
-        let (popped, write_fd_to_ping) = {
+        let (popped, write_fd_to_ping, emitted_credit) = {
             let mut g = self.inbox.lock();
             let item = g.submission_deque.pop_front()?;
             g.queued_frames = g.queued_frames.saturating_sub(1);
             g.queued_bytes = g.queued_bytes.saturating_sub(item.queued_frame_bytes);
 
             let mut ping = None;
+            let mut emitted_credit = false;
             if g.need_queue_credit
                 && g.queued_frames < self.queue_cap_frames
                 && g.queued_bytes < self.queue_cap_bytes
             {
                 g.need_queue_credit = false;
                 g.completion_deque.push_back(encode_write_credit_entry());
+                emitted_credit = true;
                 ping = self.take_ping_fd(&mut g);
             }
-            (item, ping)
+            (item, ping, emitted_credit)
         };
 
+        if emitted_credit {
+            self.completion_notify.notify_waiters();
+        }
         if let Some(fd) = write_fd_to_ping
             && !ping_notify_fd(&fd)
         {
@@ -705,6 +725,8 @@ type SupervisedFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> +
 
 struct SchedulerRuntimeState {
     controller: AimdController,
+    tier: HardwareTier,
+    c_hard: usize,
     rlimit_nofile: usize,
     mem_budget_mb: f64,
     tick_seq: u64,
@@ -713,7 +735,8 @@ struct SchedulerRuntimeState {
 
 pub struct Engine {
     pub id: u64,
-    config: EngineConfig,
+    config: Mutex<EngineConfig>,
+    default_timeout_ms: AtomicU64,
     rt: Mutex<Option<tokio::runtime::Runtime>>,
     rt_handle: tokio::runtime::Handle,
     mux: tokio::sync::Mutex<Option<Arc<CdpBrowserMux>>>,
@@ -823,7 +846,72 @@ fn sample_process_tree_rss_kb(root_pid: u32) -> Option<u64> {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        const PROC_PPID_ONLY: u32 = 6;
+        unsafe extern "C" {
+            fn proc_listpids(
+                kind: u32,
+                typeinfo: u32,
+                buffer: *mut libc::c_void,
+                buffersize: libc::c_int,
+            ) -> libc::c_int;
+        }
+
+        fn pid_rss_kb(pid: u32) -> Option<u64> {
+            let mut ri: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+            // SAFETY: `ri` is a zero-initialized `rusage_info_v0` buffer matching `RUSAGE_INFO_V0` (0).
+            let rc = unsafe {
+                libc::proc_pid_rusage(
+                    pid as libc::c_int,
+                    libc::RUSAGE_INFO_V0,
+                    (&raw mut ri).cast(),
+                )
+            };
+            if rc == 0 {
+                Some(ri.ri_resident_size / 1024)
+            } else {
+                None
+            }
+        }
+
+        let mut total_kb = 0u64;
+        let mut any_ok = false;
+        let mut stack = vec![root_pid];
+        let mut visited = HashSet::new();
+        let mut child_buf = vec![0i32; 256];
+        while let Some(pid) = stack.pop() {
+            if !visited.insert(pid) {
+                continue;
+            }
+            if let Some(kb) = pid_rss_kb(pid) {
+                total_kb = total_kb.saturating_add(kb);
+                any_ok = true;
+            }
+            // SAFETY: `child_buf` is a contiguous `i32` buffer of `child_buf.len() * 4` bytes.
+            let nbytes = unsafe {
+                proc_listpids(
+                    PROC_PPID_ONLY,
+                    pid,
+                    child_buf.as_mut_ptr().cast(),
+                    (child_buf.len() * std::mem::size_of::<i32>()) as libc::c_int,
+                )
+            };
+            if nbytes > 0 {
+                let count = (nbytes as usize / std::mem::size_of::<i32>()).min(child_buf.len());
+                for &cpid in &child_buf[..count] {
+                    if cpid > 0 {
+                        stack.push(cpid as u32);
+                    }
+                }
+            }
+        }
+        if any_ok && total_kb > 0 {
+            return Some(total_kb);
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         if let Ok(output) = std::process::Command::new("ps")
             .args(["-axo", "pid=,ppid=,rss="])
@@ -994,9 +1082,12 @@ impl Engine {
 
         let rt_handle = rt.handle().clone();
         let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
+        let default_timeout_ms = config.default_timeout_ms;
+        let lazy_browser = config.lazy_browser;
         let engine = Arc::new(Self {
             id,
-            config: config.clone(),
+            config: Mutex::new(config),
+            default_timeout_ms: AtomicU64::new(default_timeout_ms),
             rt: Mutex::new(Some(rt)),
             rt_handle: rt_handle.clone(),
             mux: tokio::sync::Mutex::new(None),
@@ -1009,6 +1100,8 @@ impl Engine {
             supervisor_exited,
             scheduler: Mutex::new(SchedulerRuntimeState {
                 controller,
+                tier,
+                c_hard,
                 rlimit_nofile,
                 mem_budget_mb,
                 tick_seq: 0,
@@ -1069,7 +1162,7 @@ impl Engine {
             }
         });
 
-        if !config.lazy_browser {
+        if !lazy_browser {
             let eng_c = Arc::clone(&engine);
             rt_handle.spawn(async move {
                 let _ = eng_c.ensure_mux().await;
@@ -1192,6 +1285,93 @@ impl Engine {
         }
     }
 
+    pub fn rt_handle(&self) -> &tokio::runtime::Handle {
+        &self.rt_handle
+    }
+
+    pub fn has_microkernel_source(&self) -> bool {
+        !self.config.lock().microkernel_source.is_empty()
+    }
+
+    pub async fn refresh_idle_warm_pool(&self) {
+        let mux_opt = { self.mux.lock().await.clone() };
+        if let Some(m) = mux_opt {
+            m.refresh_aged_warm_contexts().await;
+        }
+    }
+
+    pub fn reset_peak_active_leases(&self) {
+        let mut cur = 0usize;
+        if let Ok(g) = self.mux.try_lock()
+            && let Some(ref m) = *g
+        {
+            m.reset_peak_active_leases();
+            cur = m.current_active_leases();
+        }
+        self.peak_active_leases.store(cur, Ordering::Release);
+    }
+
+    pub async fn warm_or_reconfigure_browser(
+        &self,
+        renderer_limit: usize,
+        warm_target: usize,
+        default_timeout_ms: u64,
+        microkernel_source: String,
+        global_workers_cap: Option<usize>,
+        allow_reconfigure: bool,
+    ) -> Result<Option<u32>, CdpError> {
+        self.default_timeout_ms
+            .store(default_timeout_ms, Ordering::Release);
+        {
+            let mut cfg = self.config.lock();
+            cfg.default_timeout_ms = default_timeout_ms;
+            if !microkernel_source.is_empty() && cfg.microkernel_source.is_empty() {
+                cfg.microkernel_source = microkernel_source.clone();
+            }
+            if allow_reconfigure {
+                cfg.renderer_limit = renderer_limit.max(1);
+                cfg.warm_target = warm_target;
+                if !microkernel_source.is_empty() {
+                    cfg.microkernel_source = microkernel_source;
+                }
+            }
+        }
+        if allow_reconfigure && let Some(u_cap) = global_workers_cap {
+            let mut st = self.scheduler.lock();
+            let tier = st.tier;
+            let c_hard = st.c_hard;
+            st.controller = AimdController::new(tier, c_hard, u_cap.max(1));
+        }
+
+        let mut guard = self.mux.lock().await;
+        if let Some(ref existing) = *guard
+            && existing.is_healthy()
+            && (!allow_reconfigure || existing.renderer_limit() == renderer_limit.max(1))
+        {
+            let m = Arc::clone(existing);
+            drop(guard);
+            m.replenish_warm_pool().await;
+            return Ok(m.child_pid());
+        }
+        if let Some(old) = guard.take() {
+            old.await_cleanup_tasks(Duration::from_secs(2)).await;
+            old.shutdown();
+        }
+        let (exe, r_lim, w_tgt, mk_src) = {
+            let cfg = self.config.lock();
+            (
+                cfg.headless_executable.as_ref().map(PathBuf::from),
+                cfg.renderer_limit.max(1),
+                cfg.warm_target,
+                cfg.microkernel_source.clone(),
+            )
+        };
+        let mux = CdpBrowserMux::launch(exe, r_lim, w_tgt, mk_src).await?;
+        let pid = mux.child_pid();
+        *guard = Some(mux);
+        Ok(pid)
+    }
+
     pub fn peak_active_leases(&self) -> usize {
         if let Ok(g) = self.mux.try_lock()
             && let Some(ref m) = *g
@@ -1213,30 +1393,44 @@ impl Engine {
             old.await_cleanup_tasks(Duration::from_secs(2)).await;
             old.shutdown();
         }
-        let exe = self.config.headless_executable.as_ref().map(PathBuf::from);
-        let mux = CdpBrowserMux::launch(
-            exe,
-            self.config.renderer_limit,
-            self.config.warm_target,
-            self.config.microkernel_source.clone(),
-        )
-        .await?;
+        let (exe, r_lim, w_tgt, mk_src) = {
+            let cfg = self.config.lock();
+            (
+                cfg.headless_executable.as_ref().map(PathBuf::from),
+                cfg.renderer_limit,
+                cfg.warm_target,
+                cfg.microkernel_source.clone(),
+            )
+        };
+        let mux = CdpBrowserMux::launch(exe, r_lim, w_tgt, mk_src).await?;
         *guard = Some(Arc::clone(&mux));
         Ok(mux)
     }
 
     pub fn open_port(self: &Arc<Self>) -> Result<u64, String> {
+        self.open_port_internal(true).map(|(h, _)| h)
+    }
+
+    pub fn open_port_uds(self: &Arc<Self>) -> Result<(u64, Arc<Notify>), String> {
+        self.open_port_internal(false)
+    }
+
+    fn open_port_internal(
+        self: &Arc<Self>,
+        use_fd_notify: bool,
+    ) -> Result<(u64, Arc<Notify>), String> {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err("engine is shutting down".into());
         }
         let port_id = self.next_port_id.fetch_add(1, Ordering::Relaxed);
         let port_gen = self.next_port_gen.fetch_add(1, Ordering::Relaxed).max(1);
         let handle = (u64::from(port_gen) << 32) | u64::from(port_id);
-        let port = Port::new(
-            handle,
-            self.config.queue_cap_frames,
-            self.config.inflight_cap,
-        )?;
+        let (q_cap, i_cap) = {
+            let cfg = self.config.lock();
+            (cfg.queue_cap_frames, cfg.inflight_cap)
+        };
+        let port = Port::new_with_mode(handle, q_cap, i_cap, use_fd_notify)?;
+        let comp_notify = Arc::clone(&port.completion_notify);
         self.ports.lock().insert(handle, Arc::clone(&port));
 
         let eng = Arc::clone(self);
@@ -1272,7 +1466,7 @@ impl Engine {
             }
         });
 
-        Ok(handle)
+        Ok((handle, comp_notify))
     }
 
     pub fn close_port(&self, port_handle: u64) -> isize {
@@ -1343,6 +1537,7 @@ impl Engine {
         };
 
         port.work_notify.notify_waiters();
+        port.completion_notify.notify_waiters();
 
         if !leased_slots.is_empty() {
             // Abrupt/forced port closure (including Worker quarantine termination) ALWAYS prohibits
@@ -1822,9 +2017,10 @@ impl Engine {
         }
 
         let queue_elapsed_ms = sub.submitted_at.elapsed().as_millis() as u64;
+        let default_timeout_ms = self.default_timeout_ms.load(Ordering::Acquire);
         let rem_budget = match hdr
             .timeout
-            .remaining_budget_ms(queue_elapsed_ms, Some(self.config.default_timeout_ms))
+            .remaining_budget_ms(queue_elapsed_ms, Some(default_timeout_ms))
         {
             Ok(opt) => opt,
             Err(status) => {
@@ -2240,11 +2436,16 @@ impl Engine {
                         }
                         // If operations failed to quiesce within the bound, prohibit recycling and force full dispose (`R3-P1-03`)!
                         let quiesced = sl.lifecycle.await_quiesced(Duration::from_secs(3)).await;
-                        let res = sl
-                            .mux
-                            .release_context_with_policy(&sl.browser_context_id, quiesced)
-                            .await
-                            .map_err(|e| map_cdp_err(&sl.mux, Some(sl.page_id), e));
+                        let res = if quiesced {
+                            sl.mux
+                                .release_context_fast_async(&sl.browser_context_id, true)
+                                .await
+                        } else {
+                            sl.mux
+                                .release_context_with_policy(&sl.browser_context_id, false)
+                                .await
+                        }
+                        .map_err(|e| map_cdp_err(&sl.mux, Some(sl.page_id), e));
                         let _ = done_tx.send(res);
                     });
                     done_rx
@@ -3720,7 +3921,10 @@ pub extern "C" fn pw_port_notify_fd(engine_id: u64, port_handle: u64) -> i32 {
         let Some(port) = eng.ports.lock().get(&port_handle).cloned() else {
             return -1;
         };
-        port.notify_read_fd.as_raw_fd()
+        let Some(ref read_fd) = port.notify_read_fd else {
+            return -1;
+        };
+        read_fd.as_raw_fd()
     }))
     .unwrap_or(-1)
 }
@@ -3734,9 +3938,11 @@ pub extern "C" fn pw_port_dup_notify_fd(engine_id: u64, port_handle: u64) -> i32
         let Some(port) = eng.ports.lock().get(&port_handle).cloned() else {
             return -1;
         };
+        let Some(ref read_fd) = port.notify_read_fd else {
+            return -1;
+        };
         // Atomic `F_DUPFD_CLOEXEC` avoids any descriptor-inheritance race (`P1-08`).
-        let dup_fd =
-            unsafe { libc::fcntl(port.notify_read_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        let dup_fd = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if dup_fd >= 0 {
             unsafe {
                 let fl_flags = libc::fcntl(dup_fd, libc::F_GETFL);

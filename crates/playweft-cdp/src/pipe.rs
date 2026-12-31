@@ -583,6 +583,7 @@ impl CdpPipeTransport {
             "--remote-debugging-pipe".to_string(),
             "--disable-gpu".to_string(),
             "--in-process-gpu".to_string(),
+            "--num-raster-threads=1".to_string(),
             "--enable-features=NetworkServiceInProcess2".to_string(),
             "--disable-dev-shm-usage".to_string(),
             "--disable-background-networking".to_string(),
@@ -618,7 +619,7 @@ impl CdpPipeTransport {
             "--aggressive-cache-discard".to_string(),
             "--skia-font-cache-limit-mb=1".to_string(),
             "--skia-resource-cache-limit-mb=2".to_string(),
-            "--js-flags=--lite-mode,--max-semi-space-size=1,--memory-saver-mode,--optimize-for-size,--expose-gc".to_string(),
+            "--js-flags=--max-semi-space-size=1,--memory-saver-mode,--optimize-for-size,--expose-gc".to_string(),
             format!("--renderer-process-limit={}", renderer_limit.max(1)),
         ];
         if cfg!(target_os = "linux") {
