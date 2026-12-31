@@ -133,20 +133,33 @@ fn redact_after_ci_prefix(
 }
 
 /// Redacts credentials (`Authorization`, `Cookie`, `Set-Cookie`, `Bearer`, `token=`, `key=`, `password=`, `secret=`),
-/// including JSON/YAML/quoted key-value pairs, case-insensitively with guaranteed forward progress (`docs/06` §1.2.1, `R2-P2-07`).
+/// including JSON/YAML quoted & unquoted key + quoted value pairs, case-insensitively with guaranteed
+/// forward progress (`docs/06` §1.2.1, `R2-P2-07`, `R3-P2-06`).
 fn redact_quoted_kv(input: &str, key_lower: &str) -> String {
     let mut out = input.to_string();
-    for quote in ['"', '\''] {
-        let needle = format!("{quote}{key_lower}{quote}");
+    let needles = [
+        format!("\"{key_lower}\""),
+        format!("'{key_lower}'"),
+        key_lower.to_string(),
+    ];
+    for needle in &needles {
+        let is_unquoted = !needle.starts_with('"') && !needle.starts_with('\'');
         let mut search_from = 0;
         while search_from < out.len() {
             let lower_tail = out[search_from..].to_ascii_lowercase();
-            let Some(rel) = lower_tail.find(&needle) else {
+            let Some(rel) = lower_tail.find(needle.as_str()) else {
                 break;
             };
             let idx = search_from + rel;
-            let mut cur = idx + needle.len();
             let bytes = out.as_bytes();
+            if is_unquoted && idx > 0 {
+                let prev = bytes[idx - 1];
+                if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' {
+                    search_from = idx + needle.len();
+                    continue;
+                }
+            }
+            let mut cur = idx + needle.len();
             while cur < bytes.len() && matches!(bytes[cur], b' ' | b'\t') {
                 cur += 1;
             }

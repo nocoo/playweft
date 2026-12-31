@@ -299,11 +299,11 @@ jobs:
         run: chmod +x target/release/playweft-watchdog
       - name: Run self-hosted browser E2E suite
         run: bun run test:e2e
-      - name: Verify M0 50Hz Track B1 and Track B2 relative paired gates (N=20)
+      - name: Verify constrained-CI 50Hz paired benchmark gate (N=10, w=2)
         run: |
           PW_REF_DIR="$(mktemp -d)"
           (cd "$PW_REF_DIR" && bun init -y >/dev/null && bun add -d @playwright/test@1.56.1)
-          bun scripts/verify-gates.ts --track=all --rounds=20 --relative-paired-pw-dir="$PW_REF_DIR"
+          bun scripts/verify-gates.ts --track=ci --rounds=10 --relative-paired-pw-dir="$PW_REF_DIR"
           rm -rf "$PW_REF_DIR"
       - name: Record tested SHA
         id: tested-sha

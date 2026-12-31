@@ -1,4 +1,4 @@
-export { PLAYWEFT_VERSION } from "./cli-main";
+export const PLAYWEFT_VERSION = "0.1.0";
 export {
   type CompatFinding,
   scanDirectoryCompat,
@@ -26,7 +26,13 @@ export {
   type RouteHandler,
 } from "./network";
 export { BrowserContext, Clock, Frame, Keyboard, Mouse, Page } from "./page";
-export { type RunnerCliOptions, type RunSummary, runPlayweftSuite } from "./runner";
+export type { RunnerCliOptions, RunSummary } from "./runner";
+export async function runPlayweftSuite(
+  options: import("./runner").RunnerCliOptions = {},
+): Promise<import("./runner").RunSummary> {
+  const { runPlayweftSuite: run } = await import("./runner");
+  return run(options);
+}
 export { defineConfig, devices, type TestInfo, test } from "./test-api";
 export type {
   DeviceDescriptor,

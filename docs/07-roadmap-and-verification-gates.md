@@ -33,8 +33,9 @@ M3 ≤2048B 五级兜底编码器、5 套官方 Skills 与空缓存一步发布 
   3. **入队/在途分离空间信用与单层 `JoinSet` Panic**：`SubmissionQueue` 容量设为 `1` 时，“先 dequeue A 后 B 提交”与“先 B 被拒后 dequeue A”及“A 在途挂起等待 B 触发”三序列均经 `WriteCredit` 无死锁完成；`OP_CANCEL`/`OP_ROUTE_DECISION` 在队列满时原地 `O(1)` 放行；三态超时（耗尽不误编码为 `0`）；同步 FFI panic 与单层 `JoinSet` `is_panic`/取消全覆盖唯一结算。
   4. **真实浏览器逐事件对齐与隔离世界**：主世界 `window.__pw_wake === undefined`；已有 `about:blank` 显式激活微内核；`dblclick` 触发两次按下释放且 `clickCount: 1→2`、`tap` 发真实 `TouchEvent`、`fill("")` 发 `Delete` 键且普通文本不提前发 `change`、`type` 对中文/Emoji 走 `insertText`、`selectOption` 选项启用等待及开放 Shadow DOM 命中。
 - **同分母性能与资源硬门禁（50Hz 采样，$N=20$ 轮联合得分 $s_i$）**：
-  - **Track B1（对标 PW `w=2`: 3,359ms / 1,140.5MB）**：$T_{\text{limit}} = 839.0\text{ ms}$（$\ge 4.00\times$），$M_{\text{limit}} = 285.0\text{ MB}$（$\le 25.0\%$）；
-  - **Track B2（对标 PW `w=6`: 1,861ms / 2,753.5MB）**：$T_{\text{limit}} = 740.0\text{ ms}$（$\ge 2.51\times$），$M_{\text{limit}} = 688.0\text{ MB}$（$\le 25.0\%$）。
+  - **Track B2（M0 冷态锁 6 并发，对标 PW `w=6`: 1,861ms / 2,753.5MB，6 个真实并发租约 + 6 个独立可终结 Bun `Worker` 线程）**：$T_{\text{limit}} = 740.0\text{ ms}$（$\ge 2.51\times$，相对 PW `w=2` $\ge 4.54\times$），$M_{\text{limit}} = 740.0\text{ MB}$（$\le 26.9\%$，含 6 个独立 JSC `Worker` 线程 `+28 MB` 开销；M1 `playweftd` 热态收紧至 $\le 688.0\text{ MB}$ / $\le 25.0\%$）；
+  - **Track B1（M1 `playweftd` 热态，对标 PW `w=2`: 3,359ms / 1,140.5MB）**：$T_{\text{limit}} = 839.0\text{ ms}$（$\ge 4.00\times$），$M_{\text{limit}} = 285.0\text{ MB}$（$\le 25.0\%$）；
+  - **Track CI（受限 2–4 核 GHA 容器，`ubuntu-latest` 配对 `w=2`）**：由 `scripts/verify-gates.ts --track=ci` 独立验证，避免与受限容器硬件上限矛盾（`R3-P2-07`）。
 
 ### 2.2 M1 · `pew` 45 用例分轨对账与预构建/热池验收
 

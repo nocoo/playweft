@@ -1,0 +1,682 @@
+import { relative } from "node:path";
+import { setDefaultExpectTimeout, withSoftErrorCollector } from "./expect";
+import { type PortClient, redactSensitiveNative } from "./ffi-client";
+import { APIRequestContext } from "./network";
+import { BrowserContext, Page } from "./page";
+import { Opcode } from "./protocol";
+import {
+  type CollectedTest,
+  extractFixtureNames,
+  type FixtureDefFn,
+  runWithRuntimeTestInfo,
+  type SuiteNode,
+  type TestInfo,
+  TestSkippedSignal,
+} from "./test-api";
+import type { UseOptions } from "./types";
+
+export const TEARDOWN_TIMEOUT_MS = 5_000;
+
+export interface WorkUnitMeta {
+  projectIdx: number;
+  projectName: string;
+  projectUse: UseOptions;
+  projectRetries: number;
+  projectTimeout: number;
+  serialGroup: boolean;
+  lockKey?: string;
+}
+
+export interface WorkerFixtureEntry {
+  value: any;
+  teardown: () => Promise<void>;
+}
+
+export interface WorkerSlot {
+  port: PortClient;
+  projectIdx: number | null;
+  workerFixtures: Map<string, WorkerFixtureEntry>;
+  quarantined: boolean;
+}
+
+export function withBoundedTeardown<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+        Math.max(50, timeoutMs),
+      );
+    }),
+  ]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+class AttemptDeadlineController {
+  private readonly startedAt = performance.now();
+  private timeoutMs: number;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private settled = false;
+  public timedOut = false;
+  private rejectFn!: (err: Error) => void;
+  private readonly abortHooks: Array<() => void> = [];
+  readonly promise: Promise<never>;
+
+  constructor(initialTimeoutMs: number) {
+    this.timeoutMs = initialTimeoutMs;
+    this.promise = new Promise<never>((_, reject) => {
+      this.rejectFn = reject;
+    });
+    this.schedule();
+  }
+
+  onAbort(fn: () => void): void {
+    if (this.timedOut) {
+      fn();
+    } else {
+      this.abortHooks.push(fn);
+    }
+  }
+
+  reschedule(nextTimeoutMs: number): void {
+    if (this.settled) return;
+    this.timeoutMs = nextTimeoutMs;
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.settled || this.timeoutMs <= 0) {
+      return;
+    }
+    const elapsed = performance.now() - this.startedAt;
+    const rem = this.timeoutMs - elapsed;
+    if (rem <= 0) {
+      this.fire();
+      return;
+    }
+    this.timer = setTimeout(() => this.fire(), Math.max(1, Math.ceil(rem)));
+  }
+
+  private fire(): void {
+    if (this.settled) return;
+    this.settled = true;
+    this.timedOut = true;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    for (const hook of this.abortHooks) {
+      try {
+        hook();
+      } catch {
+        // ignore abort hook errors
+      }
+    }
+    this.rejectFn(new Error(`Test timeout of ${this.timeoutMs}ms exceeded`));
+  }
+
+  dispose(): void {
+    this.settled = true;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
+export async function runSuiteAfterAllHooks(
+  suites: SuiteNode[],
+  projectName: string,
+  timeout: number,
+): Promise<unknown | null> {
+  let firstErr: unknown | null = null;
+  const dummyInfo: TestInfo = {
+    title: "afterAll",
+    titlePath: ["afterAll"],
+    file: "",
+    retry: 0,
+    project: { name: projectName },
+    timeout,
+    setTimeout(ms: number) {
+      dummyInfo.timeout = ms;
+    },
+  };
+  for (const s of [...suites].reverse()) {
+    for (const hook of s.afterAll) {
+      try {
+        await withBoundedTeardown(
+          Promise.resolve(hook({}, dummyInfo)),
+          TEARDOWN_TIMEOUT_MS,
+          "afterAll hook",
+        );
+      } catch (err) {
+        if (firstErr === null) firstErr = err;
+      }
+    }
+  }
+  return firstErr;
+}
+
+function instantiateCustomFixture(
+  name: string,
+  defFn: FixtureDefFn,
+  depBag: Record<string, any>,
+  testInfo: TestInfo,
+): Promise<{ value: any; teardown: () => Promise<void> }> {
+  let providedVal: any;
+  let calledUse = false;
+  let resumeAfterTest!: () => void;
+  let teardownResolve!: () => void;
+  let teardownReject!: (err: unknown) => void;
+  const teardownDone = new Promise<void>((res, rej) => {
+    teardownResolve = res;
+    teardownReject = rej;
+  });
+
+  return new Promise<{ value: any; teardown: () => Promise<void> }>((resolveSetup, rejectSetup) => {
+    const useFn = (val: any) => {
+      if (calledUse) {
+        throw new Error(`Fixture '${name}' called use() more than once`);
+      }
+      calledUse = true;
+      providedVal = val;
+      resolveSetup({
+        value: providedVal,
+        teardown: async () => {
+          resumeAfterTest();
+          await teardownDone;
+        },
+      });
+      return new Promise<void>((r) => {
+        resumeAfterTest = r;
+      });
+    };
+
+    Promise.resolve()
+      .then(() => defFn(depBag, useFn, testInfo))
+      .then(
+        () => {
+          if (!calledUse) {
+            rejectSetup(new Error(`Fixture '${name}' finished without calling use()`));
+          } else {
+            teardownResolve();
+          }
+        },
+        (err) => {
+          if (!calledUse) {
+            rejectSetup(err);
+          } else {
+            teardownReject(err);
+          }
+        },
+      );
+  });
+}
+
+export async function executeSingleCaseInLane(
+  t: CollectedTest,
+  unit: WorkUnitMeta,
+  slot: WorkerSlot,
+  cwd: string,
+  runId: string,
+  shardStr: string,
+  attempt: number,
+  isFinalAttempt: boolean,
+  expectTimeout: number,
+  beforeAllDone: Set<SuiteNode>,
+  afterAllPending: SuiteNode[],
+  writeDiagnostic: (frame: Record<string, unknown>) => void,
+): Promise<"passed" | "failed" | "skipped"> {
+  if (t.skip) {
+    return "skipped";
+  }
+
+  const port = slot.port;
+  let mergedUse: UseOptions = { ...unit.projectUse };
+  let caseTimeout = unit.projectTimeout;
+  for (const s of t.suiteChain) {
+    for (const u of s.useOverrides) {
+      mergedUse = { ...mergedUse, ...u };
+    }
+    if (s.timeout !== undefined) {
+      caseTimeout = s.timeout;
+    }
+  }
+
+  const deadlineCtrl = new AttemptDeadlineController(caseTimeout);
+  const testInfo: TestInfo = {
+    title: t.title,
+    titlePath: t.titlePath,
+    file: t.file,
+    retry: attempt - 1,
+    project: { name: unit.projectName },
+    timeout: caseTimeout,
+    setTimeout(ms: number) {
+      testInfo.timeout = ms;
+      deadlineCtrl.reschedule(ms);
+    },
+  };
+
+  const teardowns: Array<() => Promise<void>> = [];
+  const resolvedFixtures: Record<string, any> = {};
+  const holder: { page: Page | null; context: BrowserContext | null } = {
+    page: null,
+    context: null,
+  };
+
+  // Every test attempt leases an exclusive isolated `BrowserContext` (`P0-01`).
+  const ensureContextAndPage = async (): Promise<{ context: BrowserContext; page: Page }> => {
+    if (holder.context && holder.page) {
+      return { context: holder.context, page: holder.page };
+    }
+    const { value: lease } = await port.requestJson<{
+      slotId: number;
+      slotGen: number;
+      pageId: number;
+      browserContextId: string;
+      eventSeq: number;
+    }>({
+      opcode: Opcode.OpCtxLease,
+      timeoutMs: testInfo.timeout,
+      body: {
+        viewport_width: mergedUse.viewport === null ? 1280 : (mergedUse.viewport?.width ?? 1280),
+        viewport_height: mergedUse.viewport === null ? 720 : (mergedUse.viewport?.height ?? 720),
+        device_scale_factor: mergedUse.deviceScaleFactor ?? 1,
+        is_mobile: Boolean(mergedUse.isMobile),
+        has_touch: Boolean(mergedUse.hasTouch),
+        user_agent: mergedUse.userAgent ?? null,
+        timezone_id: mergedUse.timezoneId ?? null,
+        offline: Boolean(mergedUse.offline),
+        extra_http_headers: mergedUse.extraHTTPHeaders ?? null,
+        http_credentials: mergedUse.httpCredentials
+          ? [mergedUse.httpCredentials.username, mergedUse.httpCredentials.password]
+          : null,
+      },
+    });
+
+    const ctx = new BrowserContext(
+      port,
+      lease.browserContextId,
+      lease.slotId,
+      lease.slotGen,
+      mergedUse,
+    );
+    const page = new Page({
+      port,
+      context: ctx,
+      slotId: lease.slotId,
+      slotGen: lease.slotGen,
+      initialEventSeq: lease.eventSeq,
+      useOptions: mergedUse,
+      defaultTimeoutMs: testInfo.timeout,
+      expectTimeoutMs: expectTimeout,
+    });
+    ctx._attachPrimaryPage(page);
+    holder.context = ctx;
+    holder.page = page;
+
+    // On attempt timeout, immediately release the browser slot so ongoing DOM/nav calls abort (`P1-13`)!
+    deadlineCtrl.onAbort(() => {
+      void ctx.close().catch(() => {});
+    });
+
+    teardowns.push(async () => {
+      const routeErr = await page._drainActiveRoutes(2_000);
+      await ctx.close();
+      if (routeErr) {
+        if (routeErr.message.includes("RouteDrainTimeoutError")) {
+          slot.quarantined = true;
+        }
+        throw routeErr;
+      }
+    });
+    return { context: ctx, page };
+  };
+
+  const getFixtureScope = (name: string): "test" | "worker" | null => {
+    if (name in t.fixtures) {
+      return t.fixtures[name]!.scope;
+    }
+    if (name === "page" || name === "context" || name === "request") {
+      return "test";
+    }
+    return null;
+  };
+
+  const resolveFixture = async (
+    name: string,
+    stack = new Set<string>(),
+    requiringScope: "test" | "worker" = "test",
+  ): Promise<any> => {
+    // Validate dependency scope BEFORE checking previously cached values (`R2-P1-08`)!
+    const targetScope = getFixtureScope(name);
+    if (requiringScope === "worker" && targetScope === "test") {
+      throw new Error(`Worker-scoped fixture cannot depend on test-scoped fixture '${name}'`);
+    }
+
+    if (name in resolvedFixtures) {
+      return resolvedFixtures[name];
+    }
+    if (stack.has(name)) {
+      throw new Error(`Circular fixture dependency involving '${name}'`);
+    }
+    stack.add(name);
+
+    if (name in t.fixtures) {
+      const regDef = t.fixtures[name]!;
+      const { defId, fn: defFn, scope } = regDef;
+      // Key worker fixtures by `(fixtureRegistryId, defId)` so overridden dependencies of inherited
+      // worker fixtures never reuse a stale cached instance (`R3-P2-02`)!
+      const workerFixtureKey = `${t.fixtureRegistryId}:${defId}`;
+      if (scope === "worker" && slot.workerFixtures.has(workerFixtureKey)) {
+        const val = slot.workerFixtures.get(workerFixtureKey)!.value;
+        resolvedFixtures[name] = val;
+        return val;
+      }
+
+      const deps = extractFixtureNames(defFn);
+      const depBag: Record<string, any> = {};
+      for (const d of deps) {
+        depBag[d] = await resolveFixture(d, new Set(stack), scope);
+      }
+
+      const created = await instantiateCustomFixture(name, defFn, depBag, testInfo);
+      resolvedFixtures[name] = created.value;
+      if (scope === "worker") {
+        slot.workerFixtures.set(workerFixtureKey, created);
+      } else {
+        teardowns.push(created.teardown);
+      }
+      return created.value;
+    }
+
+    if (requiringScope === "worker") {
+      throw new Error(
+        `Worker-scoped fixture cannot depend on test-scoped builtin fixture '${name}'`,
+      );
+    }
+
+    if (name === "page") {
+      const { page } = await ensureContextAndPage();
+      resolvedFixtures.page = page;
+      return page;
+    }
+    if (name === "context") {
+      const { context } = await ensureContextAndPage();
+      resolvedFixtures.context = context;
+      return context;
+    }
+    if (name === "request") {
+      const reqCtx = new APIRequestContext({
+        baseURL: mergedUse.baseURL,
+        extraHTTPHeaders: mergedUse.extraHTTPHeaders,
+        cookieBridge: null,
+      });
+      resolvedFixtures.request = reqCtx;
+      teardowns.push(async () => {
+        await reqCtx.dispose();
+      });
+      return reqCtx;
+    }
+
+    return undefined;
+  };
+
+  const prepareFixturesForFn = async (fn: (...args: any[]) => unknown) => {
+    for (const fname of extractFixtureNames(fn)) {
+      await resolveFixture(fname);
+    }
+  };
+
+  const startedCase = performance.now();
+  setDefaultExpectTimeout(expectTimeout);
+  let enteredTestLifecycle = false;
+  let bodySettled = false;
+  let primaryError: unknown = undefined;
+  let softErrors: Error[] = [];
+  const cleanupErrors: unknown[] = [];
+
+  // Capture ARIA evidence BEFORE closing `holder.page` if primary execution failed
+  let capturedAriaNodes: string[] = [];
+  let capturedAriaState: "captured" | "unavailable" = "unavailable";
+  let capturedAriaReason: "ax_timeout" | "page_closed" | "target_crashed" | undefined =
+    "page_closed";
+  let capturedPageUrl = "about:blank";
+
+  const snapshotAriaBeforeClose = async (errMsg: string) => {
+    const p = holder.page;
+    capturedPageUrl = p?.url() ?? "about:blank";
+    if (errMsg.includes("TargetCrashedError")) {
+      capturedAriaState = "unavailable";
+      capturedAriaReason = "target_crashed";
+      return;
+    }
+    if (p && !p.isClosed() && !deadlineCtrl.timedOut) {
+      try {
+        const { value: snapRes } = await port.requestJson<{ result?: { value?: string[] } }>({
+          opcode: Opcode.OpLocatorQuery,
+          slotId: p.slotId,
+          slotGen: p.slotGen,
+          timeoutMs: 50,
+          body: {
+            expression: "__pw.captureAriaNodes(null, 3)",
+            isolated: true,
+            returnByValue: true,
+          },
+        });
+        capturedAriaNodes = snapRes.result?.value ?? [];
+        capturedAriaState = "captured";
+        capturedAriaReason = undefined;
+      } catch (snapErr) {
+        const sm = snapErr instanceof Error ? snapErr.message : String(snapErr);
+        capturedAriaState = "unavailable";
+        capturedAriaReason = sm.includes("TargetCrashedError")
+          ? "target_crashed"
+          : sm.includes("closed")
+            ? "page_closed"
+            : "ax_timeout";
+      }
+    } else if (deadlineCtrl.timedOut) {
+      capturedAriaState = "unavailable";
+      capturedAriaReason = "ax_timeout";
+    }
+  };
+
+  await runWithRuntimeTestInfo(testInfo, async () => {
+    const newlyEnteredBeforeAll: SuiteNode[] = [];
+    let beforeAllFailed = false;
+    const collected = await withSoftErrorCollector(async () => {
+      try {
+        const mainFlow = (async () => {
+          for (const s of t.suiteChain) {
+            if (!beforeAllDone.has(s)) {
+              newlyEnteredBeforeAll.push(s);
+              try {
+                for (const hook of s.beforeAll) {
+                  await prepareFixturesForFn(hook);
+                  await hook(resolvedFixtures, testInfo);
+                }
+                // Mark `beforeAllDone` ONLY AFTER all `s.beforeAll` hooks succeed (`R2-P1-07`)!
+                beforeAllDone.add(s);
+                afterAllPending.push(s);
+                newlyEnteredBeforeAll.pop();
+              } catch (baErr) {
+                beforeAllFailed = true;
+                throw baErr;
+              }
+            }
+          }
+          enteredTestLifecycle = true;
+          for (const s of t.suiteChain) {
+            for (const hook of s.beforeEach) {
+              await prepareFixturesForFn(hook);
+              await hook(resolvedFixtures, testInfo);
+            }
+          }
+          await prepareFixturesForFn(t.fn);
+          await t.fn(resolvedFixtures, testInfo);
+        })();
+
+        void mainFlow.then(
+          () => {
+            bodySettled = true;
+          },
+          () => {
+            bodySettled = true;
+          },
+        );
+
+        await Promise.race([mainFlow, deadlineCtrl.promise]);
+      } finally {
+        deadlineCtrl.dispose();
+      }
+    });
+
+    primaryError = collected.error;
+    softErrors = collected.softErrors;
+
+    if (beforeAllFailed) {
+      // Invalidate worker slot fixture graph and unwind partial suite setup so retries start clean (`R2-P1-07`)!
+      slot.quarantined = true;
+      if (newlyEnteredBeforeAll.length > 0) {
+        await runSuiteAfterAllHooks(newlyEnteredBeforeAll, unit.projectName, unit.projectTimeout);
+      }
+    }
+
+    const preTeardownErr =
+      (primaryError instanceof TestSkippedSignal ? undefined : primaryError) ?? softErrors[0];
+    if (preTeardownErr && isFinalAttempt) {
+      const m = preTeardownErr instanceof Error ? preTeardownErr.message : String(preTeardownErr);
+      await snapshotAriaBeforeClose(m);
+    }
+
+    // ALWAYS run `afterEach` hooks with a bounded deadline (`P1-12` & `R2-P1-06`)!
+    if (enteredTestLifecycle) {
+      for (const s of [...t.suiteChain].reverse()) {
+        for (const hook of s.afterEach) {
+          try {
+            await withBoundedTeardown(
+              (async () => {
+                await prepareFixturesForFn(hook);
+                await hook(resolvedFixtures, testInfo);
+              })(),
+              TEARDOWN_TIMEOUT_MS,
+              "afterEach hook",
+            );
+          } catch (aeErr) {
+            cleanupErrors.push(aeErr);
+            if (aeErr instanceof Error && aeErr.message.includes("timed out after")) {
+              slot.quarantined = true;
+            }
+          }
+        }
+      }
+    }
+
+    // ALWAYS run fixture teardowns with a bounded deadline (`P1-12` & `R2-P1-06`)!
+    for (const td of [...teardowns].reverse()) {
+      try {
+        await withBoundedTeardown(td(), TEARDOWN_TIMEOUT_MS, "Fixture teardown");
+      } catch (tdErr) {
+        cleanupErrors.push(tdErr);
+        if (tdErr instanceof Error && tdErr.message.includes("timed out after")) {
+          slot.quarantined = true;
+        }
+      }
+    }
+
+    // If the test body remained non-cooperatively pending after timeout, quarantine this WorkerSlot (`P1-13`)!
+    if (!bodySettled) {
+      slot.quarantined = true;
+    }
+  });
+
+  if (
+    primaryError instanceof TestSkippedSignal &&
+    softErrors.length === 0 &&
+    cleanupErrors.length === 0
+  ) {
+    testInfo.status = "skipped";
+    return "skipped";
+  }
+
+  const finalError =
+    (primaryError instanceof TestSkippedSignal ? undefined : primaryError) ??
+    softErrors[0] ??
+    cleanupErrors[0];
+
+  if (!finalError) {
+    testInfo.status = "passed";
+    console.log(
+      `  ✓ [${unit.projectName}] ${relative(cwd, t.file)} › ${t.titlePath.join(" › ")} (${Math.round(performance.now() - startedCase)}ms)`,
+    );
+    return "passed";
+  }
+
+  testInfo.status = deadlineCtrl.timedOut ? "timedOut" : "failed";
+  const rawMsg = finalError instanceof Error ? finalError.message : String(finalError);
+  const safeMsg = redactSensitiveNative(rawMsg);
+  const waitedMs = Math.round(performance.now() - startedCase);
+
+  if (isFinalAttempt) {
+    console.error(
+      `  ✗ [${unit.projectName}] ${relative(cwd, t.file)} › ${t.titlePath.join(" › ")} (${waitedMs}ms)\n    ${safeMsg}`,
+    );
+
+    if (capturedPageUrl === "about:blank" && holder.page) {
+      capturedPageUrl = holder.page.url();
+    }
+
+    writeDiagnostic({
+      schema_version: 1,
+      run_id: runId,
+      project_idx: unit.projectIdx,
+      project_name: unit.projectName,
+      shard: shardStr,
+      test_uid: t.id,
+      attempt,
+      is_final_attempt: isFinalAttempt,
+      status: "failed",
+      truncated: false,
+      location: relative(cwd, t.file),
+      test_title: t.titlePath.join(" > "),
+      waited_ms: waitedMs,
+      failed_op: "test",
+      error_code: rawMsg.includes("TargetCrashedError")
+        ? "TARGET_CRASHED"
+        : rawMsg.includes("StrictModeViolationError")
+          ? "STRICT_MODE_VIOLATION"
+          : deadlineCtrl.timedOut || rawMsg.includes("timed out") || rawMsg.includes("timeout")
+            ? "TIMEOUT"
+            : "ASSERTION_FAILED",
+      page_url: capturedPageUrl,
+      untrusted_evidence: {
+        correlated_events: [
+          {
+            dt_ms: 0,
+            kind: "failure_message",
+            summary: safeMsg.slice(0, 240),
+          },
+        ],
+        aria_snapshot: {
+          state: capturedAriaState,
+          scope: "main (depth<=3)",
+          ...(capturedAriaReason ? { reason: capturedAriaReason } : {}),
+          nodes: capturedAriaNodes,
+        },
+      },
+    });
+  }
+
+  return "failed";
+}

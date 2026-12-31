@@ -270,6 +270,7 @@ export class BrowserContext {
   private readonly pagesList: Page[] = [];
   private readonly contextRoutes: RegisteredRoute[] = [];
   private closed = false;
+  private leaseReleasePromise: Promise<void> | null = null;
 
   constructor(
     port: PortClient,
@@ -542,6 +543,7 @@ export class Page implements LocatorOwner {
   private subId = 0;
   private subscriptionPromise: Promise<void> | null = null;
   private closed = false;
+  private leaseReleasePromise: Promise<void> | null = null;
 
   // Bounded identity-preserving Request/Response cache (`P2-04`)
   private readonly requestsByNetId = new Map<string, Request>();
@@ -653,10 +655,23 @@ export class Page implements LocatorOwner {
   /** @internal */
   async _drainActiveRoutes(timeoutMs = 2_000): Promise<Error | undefined> {
     if (this.activeRouteTasks.size > 0) {
-      await Promise.race([
-        Promise.allSettled([...this.activeRouteTasks]),
-        Bun.sleep(Math.max(10, timeoutMs)),
-      ]);
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const settled = await Promise.race([
+        Promise.allSettled([...this.activeRouteTasks]).then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), Math.max(10, timeoutMs));
+        }),
+      ]).finally(() => {
+        if (timer !== null) clearTimeout(timer);
+      });
+      if (!settled && this.activeRouteTasks.size > 0) {
+        return (
+          this._takeUnhandledRouteError() ??
+          new Error(
+            `RouteDrainTimeoutError: ${this.activeRouteTasks.size} route handler(s) did not settle within ${timeoutMs}ms`,
+          )
+        );
+      }
     }
     return this._takeUnhandledRouteError();
   }
@@ -1238,13 +1253,14 @@ export class Page implements LocatorOwner {
     if (shouldEnable === this.routeEnabledOnBackend) {
       return;
     }
-    this.routeEnabledOnBackend = shouldEnable;
     await this._startEventSubscription();
     await this.port.requestJson({
       opcode: shouldEnable ? Opcode.OpRouteRegister : Opcode.OpRouteUnregister,
       slotId: this.slotId,
       slotGen: this.slotGen,
     });
+    // Commit JS route state ONLY AFTER backend CDP registration succeeds (`R3-P1-09`)!
+    this.routeEnabledOnBackend = shouldEnable;
   }
 
   async route(
@@ -1488,20 +1504,26 @@ export class Page implements LocatorOwner {
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    this.rejectAllWaiters(
-      new Error("TargetClosedError: Target page, context or browser has been closed"),
-    );
-    if (this.subId) {
-      this.port.unregisterSubscription(this.subId);
+    if (!this.closed) {
+      this.closed = true;
+      this.rejectAllWaiters(
+        new Error("TargetClosedError: Target page, context or browser has been closed"),
+      );
+      if (this.subId) {
+        this.port.unregisterSubscription(this.subId);
+      }
     }
-    await this.port
-      .requestJson({
-        opcode: Opcode.OpCtxRelease,
-        slotId: this.slotId,
-        slotGen: this.slotGen,
-      })
-      .catch(() => {});
+    // Always release the native lease idempotently even if browser-side close/crash already set `this.closed` (`R3-P1-02`)!
+    if (!this.leaseReleasePromise) {
+      this.leaseReleasePromise = this.port
+        .requestJson({
+          opcode: Opcode.OpCtxRelease,
+          slotId: this.slotId,
+          slotGen: this.slotGen,
+        })
+        .then(() => undefined)
+        .catch(() => undefined);
+    }
+    await this.leaseReleasePromise;
   }
 }

@@ -19,5 +19,8 @@
     "cli.js",
     "src",
     "native"
-  ]
+  ],
+  "dependencies": {
+    "tldts": "^7.6.10"
+  }
 }

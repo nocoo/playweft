@@ -43,6 +43,13 @@ done
 if [ -d "$repo/node_modules" ]; then
   ln -s "$repo/node_modules" "$snapshot/node_modules"
 fi
+for pkg_nm in "$repo"/packages/*/node_modules; do
+  if [ -d "$pkg_nm" ]; then
+    rel_nm="${pkg_nm#"$repo"/}"
+    mkdir -p "$(dirname "$snapshot/$rel_nm")"
+    ln -s "$pkg_nm" "$snapshot/$rel_nm"
+  fi
+done
 if [ -d "$repo/target" ]; then
   ln -s "$repo/target" "$snapshot/target"
 fi

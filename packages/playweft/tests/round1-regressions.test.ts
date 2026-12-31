@@ -363,13 +363,14 @@ describe("Round 1 Review Regressions (P0-01..P1-18)", () => {
            test("must be ignored", async () => { throw new Error("should not run"); });\n`,
         );
 
+        const orderFile = join(projDir, "wave-order.log");
         writeFileSync(
           join(projDir, "flow.e2e.ts"),
-          `import { test, expect } from ${JSON.stringify(playweftEntry)};
-           const order: string[] = (globalThis as any).__projWaveOrder ?? ((globalThis as any).__projWaveOrder = []);
+          `import { appendFileSync } from "node:fs";
+           import { test, expect } from ${JSON.stringify(playweftEntry)};
 
            test("wave check, Frame methods, and waiter close rejection", async ({ page }) => {
-             order.push(test.info().project.name);
+             appendFileSync(${JSON.stringify(orderFile)}, test.info().project.name + "\\n");
              await page.goto("http://127.0.0.1:${freePort}/");
              const mf = page.mainFrame();
              expect(await mf.url()).toContain("${freePort}");
@@ -405,7 +406,8 @@ describe("Round 1 Review Regressions (P0-01..P1-18)", () => {
         });
         bunExpect(depSummary.failed).toBe(0);
         bunExpect(depSummary.passed).toBe(2);
-        bunExpect((globalThis as any).__projWaveOrder).toEqual(["setup", "app"]);
+        const recordedOrder = readFileSync(orderFile, "utf8").trim().split("\n").filter(Boolean);
+        bunExpect(recordedOrder).toEqual(["setup", "app"]);
 
         writeFileSync(
           join(projDir, "route-err.e2e.ts"),
@@ -549,14 +551,11 @@ describe("Round 1 Review Regressions (P0-01..P1-18)", () => {
            });\n`,
           );
 
-          let afterEachRecorded = false;
-          (globalThis as any).__r1AfterEachOnFailure = () => {
-            afterEachRecorded = true;
-          };
-
+          const afterEachFlag = join(failDir, "after-each.flag");
           writeFileSync(
             join(failDir, "teardown-and-timeout.spec.ts"),
-            `import { test as base, expect } from ${JSON.stringify(playweftEntry)};
+            `import { writeFileSync } from "node:fs";
+           import { test as base, expect } from ${JSON.stringify(playweftEntry)};
 
            const test = base.extend<{ badTeardown: string; missingUse: string }>({
              badTeardown: async ({}, use) => {
@@ -569,7 +568,7 @@ describe("Round 1 Review Regressions (P0-01..P1-18)", () => {
            });
 
            test.afterEach(() => {
-             (globalThis as any).__r1AfterEachOnFailure?.();
+             writeFileSync(${JSON.stringify(afterEachFlag)}, "ran");
            });
 
            test("throwing fixture teardown fails test", { retries: 0 } as any, async ({ badTeardown }) => {
@@ -585,10 +584,8 @@ describe("Round 1 Review Regressions (P0-01..P1-18)", () => {
              await new Promise((r) => setTimeout(r, 400));
            });
 
-           let flakyCount = 0;
-           test("flaky test under failOnFlakyTests fails and emits flaky_failed diagnostic", async () => {
-             flakyCount += 1;
-             if (flakyCount === 1) {
+           test("flaky test under failOnFlakyTests fails and emits flaky_failed diagnostic", async ({}, info) => {
+             if (info.retry === 0) {
                throw new Error("first attempt transient error");
              }
            });
@@ -596,7 +593,7 @@ describe("Round 1 Review Regressions (P0-01..P1-18)", () => {
           );
 
           const failSummary = await runPlayweftSuite({ cwd: failDir, retries: 1 });
-          bunExpect(afterEachRecorded).toBe(true);
+          bunExpect(existsSync(afterEachFlag)).toBe(true);
           bunExpect(failSummary.failed).toBe(4);
           bunExpect(failSummary.flaky).toBe(1);
           bunExpect(failSummary.failureFramesPath).not.toBeNull();
@@ -619,7 +616,6 @@ describe("Round 1 Review Regressions (P0-01..P1-18)", () => {
           });
           bunExpect(allowedEmpty.failed).toBe(0);
         } finally {
-          delete (globalThis as any).__r1AfterEachOnFailure;
           rmSync(failDir, { recursive: true, force: true });
         }
       } finally {

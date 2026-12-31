@@ -156,6 +156,8 @@ impl Drop for PausedRequestGuard {
 
 #[derive(Debug, Clone)]
 struct RemoteHandleOrigin {
+    page_id: u64,
+    doc_generation: u64,
     session_id: String,
     frame_id: String,
 }
@@ -166,6 +168,7 @@ struct NetworkTrack {
     is_main_document: bool,
     loader_id: Option<String>,
     hop_index: u32,
+    provisional_fetch_hop: bool,
     request_emitted: bool,
     status: Option<u16>,
     headers: HashMap<String, String>,
@@ -373,8 +376,11 @@ pub struct CdpBrowserMux {
     session_to_page: Mutex<HashMap<String, u64>>,
     target_to_page: Mutex<HashMap<String, u64>>,
     context_to_pages: Mutex<HashMap<String, Vec<u64>>>,
+    context_to_targets: Mutex<HashMap<String, HashSet<String>>>,
+    destroyed_targets: Mutex<HashSet<String>>,
+    target_destroyed_notify: Notify,
     exec_contexts: Mutex<HashMap<ContextIdentityKey, ContextOrigin>>,
-    remote_objects: Mutex<HashMap<String, RemoteHandleOrigin>>,
+    remote_objects: Mutex<HashMap<(u64, String), RemoteHandleOrigin>>,
     warm_pool: Mutex<VecDeque<WarmEntry>>,
     warm_notify: Notify,
     slot_semaphore: Arc<Semaphore>,
@@ -422,6 +428,9 @@ impl CdpBrowserMux {
             session_to_page: Mutex::new(HashMap::new()),
             target_to_page: Mutex::new(HashMap::new()),
             context_to_pages: Mutex::new(HashMap::new()),
+            context_to_targets: Mutex::new(HashMap::new()),
+            destroyed_targets: Mutex::new(HashSet::new()),
+            target_destroyed_notify: Notify::new(),
             exec_contexts: Mutex::new(HashMap::new()),
             remote_objects: Mutex::new(HashMap::new()),
             warm_pool: Mutex::new(VecDeque::new()),
@@ -444,6 +453,18 @@ impl CdpBrowserMux {
         tokio::spawn(async move {
             mux_events.event_loop(ev_rx).await;
         });
+
+        // Discover all targets (including independently opened popups) so `release_context`
+        // tracks and verifies destruction of every target in a BrowserContext (`R3-P0-01`)!
+        let _ = mux
+            .transport
+            .send_command(
+                None,
+                "Target.setDiscoverTargets",
+                json!({ "discover": true }),
+                Some(Duration::from_secs(3)),
+            )
+            .await;
 
         mux.replenish_warm_pool().await;
         Ok(mux)
@@ -560,49 +581,128 @@ impl CdpBrowserMux {
     pub fn shutdown(&self) {
         self.pages.lock().clear();
         self.remote_objects.lock().clear();
+        self.context_to_targets.lock().clear();
+        self.destroyed_targets.lock().clear();
         self.warm_pool.lock().clear();
         self.active_permits.lock().clear();
         self.created_permits.lock().clear();
         self.warm_notify.notify_waiters();
+        self.target_destroyed_notify.notify_waiters();
         self.cleanup_done.notify_waiters();
         self.transport.shutdown();
     }
 
+    /// Executes `Target.createBrowserContext` + `create_page_in_context` inside an engine-tracked
+    /// transaction task independent of the caller's future (`R3-P1-04`). If the caller cancels
+    /// mid-wire before receiving the `oneshot`, the transaction disposes the unclaimed context
+    /// and rolls back all mux mappings + permits cleanly!
     async fn create_raw_context_and_page(
         self: &Arc<Self>,
         created_permit: OwnedSemaphorePermit,
     ) -> Result<WarmEntry, CdpError> {
-        let t0 = Instant::now();
-        let ctx_res = self
-            .transport
-            .send_command(
-                None,
-                "Target.createBrowserContext",
-                json!({ "disposeOnDetach": true }),
-                Some(Duration::from_secs(5)),
-            )
-            .await?;
-        self.last_cdp_rtt_us
-            .store(t0.elapsed().as_micros() as u64, Ordering::Release);
-        let browser_context_id = ctx_res
-            .get("browserContextId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CdpError::InvalidInput("missing browserContextId".into()))?
-            .to_string();
+        let mux = Arc::clone(self);
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<WarmEntry, CdpError>>();
+        self.cleanup_tasks.fetch_add(1, Ordering::AcqRel);
+        self.rt_handle.spawn(async move {
+            struct TaskDone<'a>(&'a CdpBrowserMux);
+            impl Drop for TaskDone<'_> {
+                fn drop(&mut self) {
+                    if self.0.cleanup_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        self.0.cleanup_done.notify_waiters();
+                    }
+                }
+            }
+            let _done = TaskDone(&mux);
 
-        let mut guard = RawContextCreationGuard {
-            mux: Arc::clone(self),
-            pending: Some((browser_context_id.clone(), created_permit)),
-        };
+            let res: Result<(WarmEntry, OwnedSemaphorePermit), CdpError> = async {
+                let t0 = Instant::now();
+                let ctx_res = mux
+                    .transport
+                    .send_command(
+                        None,
+                        "Target.createBrowserContext",
+                        json!({ "disposeOnDetach": true }),
+                        Some(Duration::from_secs(5)),
+                    )
+                    .await?;
+                mux.last_cdp_rtt_us
+                    .store(t0.elapsed().as_micros() as u64, Ordering::Release);
+                let browser_context_id = ctx_res
+                    .get("browserContextId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CdpError::InvalidInput("missing browserContextId".into()))?
+                    .to_string();
 
-        let page_id = self.create_page_in_context(&browser_context_id).await?;
-        if let Some((cid, permit)) = guard.disarm() {
-            self.created_permits.lock().insert(cid, permit);
+                let mut guard = RawContextCreationGuard {
+                    mux: Arc::clone(&mux),
+                    pending: Some((browser_context_id.clone(), created_permit)),
+                };
+
+                let page_id = mux.create_page_in_context(&browser_context_id).await?;
+                let (cid, permit) = guard.disarm().ok_or(CdpError::ConnectionClosed)?;
+                Ok((
+                    WarmEntry {
+                        browser_context_id: cid,
+                        page_id,
+                    },
+                    permit,
+                ))
+            }
+            .await;
+
+            match res {
+                Ok((entry, permit)) => {
+                    let cid = entry.browser_context_id.clone();
+                    let pid = entry.page_id;
+                    mux.created_permits.lock().insert(cid.clone(), permit);
+                    if tx.send(Ok(entry)).is_err() {
+                        // Caller cancelled before consuming the created context: dispose & clean all maps!
+                        mux.cleanup_partial_page_registration(pid, &cid);
+                        let _ = mux.dispose_context_internal(&cid).await;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                }
+            }
+        });
+        rx.await.map_err(|_| CdpError::ConnectionClosed)?
+    }
+
+    fn cleanup_partial_page_registration(&self, page_id: u64, browser_context_id: &str) {
+        if let Some(p) = { self.pages.lock().remove(&page_id) } {
+            let (tid, sessions) = {
+                let mut g = p.lock();
+                g.closed = true;
+                (
+                    g.main_target_id.clone(),
+                    g.sessions.iter().cloned().collect::<Vec<_>>(),
+                )
+            };
+            self.target_to_page.lock().remove(&tid);
+            if let Some(set) = self.context_to_targets.lock().get_mut(browser_context_id) {
+                set.remove(&tid);
+            }
+            let mut s2p = self.session_to_page.lock();
+            for s in &sessions {
+                s2p.remove(s);
+            }
+            self.exec_contexts
+                .lock()
+                .retain(|k, _| !sessions.contains(&k.session_id));
+            self.remote_objects
+                .lock()
+                .retain(|(pid, _), _| *pid != page_id);
         }
-        Ok(WarmEntry {
-            browser_context_id,
-            page_id,
-        })
+        if let Some(v) = self.context_to_pages.lock().get_mut(browser_context_id) {
+            v.retain(|&p| p != page_id);
+        }
+        if let Some(n) = { self.page_notifies.lock().remove(&page_id) } {
+            n.notify_waiters();
+        }
+        if let Some(n) = { self.wake_notifies.lock().remove(&page_id) } {
+            n.notify_waiters();
+        }
     }
 
     pub async fn create_page_in_context(&self, browser_context_id: &str) -> Result<u64, CdpError> {
@@ -616,120 +716,142 @@ impl CdpBrowserMux {
             .lock()
             .insert(page_id, Arc::clone(&wake_notify));
 
-        let create_res = self
-            .transport
-            .send_command(
-                None,
-                "Target.createTarget",
-                json!({
-                    "url": "about:blank",
-                    "browserContextId": browser_context_id,
-                }),
-                Some(Duration::from_secs(5)),
-            )
-            .await?;
-        let target_id = create_res
-            .get("targetId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CdpError::InvalidInput("missing targetId".into()))?
-            .to_string();
+        let init_res: Result<u64, CdpError> = async {
+            let create_res = self
+                .transport
+                .send_command(
+                    None,
+                    "Target.createTarget",
+                    json!({
+                        "url": "about:blank",
+                        "browserContextId": browser_context_id,
+                    }),
+                    Some(Duration::from_secs(5)),
+                )
+                .await?;
+            let target_id = create_res
+                .get("targetId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CdpError::InvalidInput("missing targetId".into()))?
+                .to_string();
 
-        let session_id = {
-            let existing = self
-                .get_page(page_id)
-                .map(|p| p.lock().main_session_id.clone());
-            if let Some(sid) = existing
-                && !sid.is_empty()
             {
-                sid
-            } else {
-                {
-                    self.target_to_page
-                        .lock()
-                        .insert(target_id.clone(), page_id);
-                }
-                let attach_res = self
-                    .transport
-                    .send_command(
-                        None,
-                        "Target.attachToTarget",
-                        json!({
-                            "targetId": target_id,
-                            "flatten": true,
-                        }),
-                        Some(Duration::from_secs(5)),
-                    )
-                    .await?;
-                attach_res
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| CdpError::InvalidInput("missing sessionId".into()))?
-                    .to_string()
+                self.context_to_targets
+                    .lock()
+                    .entry(browser_context_id.to_string())
+                    .or_default()
+                    .insert(target_id.clone());
             }
-        };
 
-        let page_state = Arc::new(Mutex::new(PageState {
-            browser_context_id: browser_context_id.to_string(),
-            main_target_id: target_id.clone(),
-            main_session_id: session_id.clone(),
-            main_frame_id: target_id.clone(),
-            sessions: HashSet::from([session_id.clone()]),
-            initialized_sessions: HashSet::new(),
-            isolated_contexts: HashMap::new(),
-            injected_iso_contexts: HashSet::new(),
-            manual_iso_creations_inflight: 0,
-            main_contexts: HashMap::new(),
-            current_url: "about:blank".to_string(),
-            viewport_size: (1280, 720),
-            last_user_agent: None,
-            last_timezone_id: None,
-            bytes_loaded: 0,
-            visited_origins: HashSet::new(),
-            has_touch: false,
-            extra_headers_dirty: false,
-            media_dirty: false,
-            offline_dirty: false,
-            route_enabled: false,
-            http_credentials: None,
-            auth_attempted: HashSet::new(),
-            init_scripts: Vec::new(),
-            current_loader_id: None,
-            current_doc_dcl: true,
-            current_doc_load: true,
-            doc_generation: 1,
-            dom_content_loaded_seq: 1,
-            load_seq: 1,
-            within_doc_nav_seq: 0,
-            dcl_loaders: HashSet::new(),
-            load_loaders: HashSet::new(),
-            active_hop_by_cdp_id: HashMap::new(),
-            inflight_requests: HashMap::new(),
-            last_network_activity: Instant::now(),
-            next_event_seq: 1,
-            events: VecDeque::with_capacity(64),
-            network_tracks: HashMap::new(),
-            completed_track_order: VecDeque::new(),
-            fulfilled_bodies: HashMap::new(),
-            paused_requests: HashMap::new(),
-            next_pause_id: 1,
-            recycle_count: 0,
-            crashed: false,
-            closed: false,
-        }));
+            let session_id = {
+                let existing = self
+                    .get_page(page_id)
+                    .map(|p| p.lock().main_session_id.clone());
+                if let Some(sid) = existing
+                    && !sid.is_empty()
+                {
+                    sid
+                } else {
+                    {
+                        self.target_to_page
+                            .lock()
+                            .insert(target_id.clone(), page_id);
+                    }
+                    let attach_res = self
+                        .transport
+                        .send_command(
+                            None,
+                            "Target.attachToTarget",
+                            json!({
+                                "targetId": target_id,
+                                "flatten": true,
+                            }),
+                            Some(Duration::from_secs(5)),
+                        )
+                        .await?;
+                    attach_res
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| CdpError::InvalidInput("missing sessionId".into()))?
+                        .to_string()
+                }
+            };
 
-        self.pages.lock().insert(page_id, Arc::clone(&page_state));
-        self.session_to_page
-            .lock()
-            .insert(session_id.clone(), page_id);
-        self.context_to_pages
-            .lock()
-            .entry(browser_context_id.to_string())
-            .or_default()
-            .push(page_id);
+            let page_state = Arc::new(Mutex::new(PageState {
+                browser_context_id: browser_context_id.to_string(),
+                main_target_id: target_id.clone(),
+                main_session_id: session_id.clone(),
+                main_frame_id: target_id.clone(),
+                sessions: HashSet::from([session_id.clone()]),
+                initialized_sessions: HashSet::new(),
+                isolated_contexts: HashMap::new(),
+                injected_iso_contexts: HashSet::new(),
+                manual_iso_creations_inflight: 0,
+                main_contexts: HashMap::new(),
+                current_url: "about:blank".to_string(),
+                viewport_size: (1280, 720),
+                last_user_agent: None,
+                last_timezone_id: None,
+                bytes_loaded: 0,
+                visited_origins: HashSet::new(),
+                has_touch: false,
+                extra_headers_dirty: false,
+                media_dirty: false,
+                offline_dirty: false,
+                route_enabled: false,
+                http_credentials: None,
+                auth_attempted: HashSet::new(),
+                init_scripts: Vec::new(),
+                current_loader_id: None,
+                current_doc_dcl: true,
+                current_doc_load: true,
+                doc_generation: 1,
+                dom_content_loaded_seq: 1,
+                load_seq: 1,
+                within_doc_nav_seq: 0,
+                dcl_loaders: HashSet::new(),
+                load_loaders: HashSet::new(),
+                active_hop_by_cdp_id: HashMap::new(),
+                inflight_requests: HashMap::new(),
+                last_network_activity: Instant::now(),
+                next_event_seq: 1,
+                events: VecDeque::with_capacity(64),
+                network_tracks: HashMap::new(),
+                completed_track_order: VecDeque::new(),
+                fulfilled_bodies: HashMap::new(),
+                paused_requests: HashMap::new(),
+                next_pause_id: 1,
+                recycle_count: 0,
+                crashed: false,
+                closed: false,
+            }));
 
-        self.initialize_target_session(&session_id, "page", Some(&target_id), Some(page_id), false)
+            self.pages.lock().insert(page_id, Arc::clone(&page_state));
+            self.session_to_page
+                .lock()
+                .insert(session_id.clone(), page_id);
+            self.context_to_pages
+                .lock()
+                .entry(browser_context_id.to_string())
+                .or_default()
+                .push(page_id);
+
+            self.initialize_target_session(
+                &session_id,
+                "page",
+                Some(&target_id),
+                Some(page_id),
+                false,
+            )
             .await;
-        Ok(page_id)
+            Ok(page_id)
+        }
+        .await;
+
+        if init_res.is_err() {
+            self.cleanup_partial_page_registration(page_id, browser_context_id);
+        }
+        init_res
     }
 
     /// Initializes an attached CDP target strictly by `target_type` (`docs/03` §1.2),
@@ -1222,11 +1344,63 @@ impl CdpBrowserMux {
         Ok((entry.browser_context_id, entry.page_id))
     }
 
-    /// Releases an isolated `BrowserContext` by conclusively destroying every previous `Page` target
-    /// (`Target.closeTarget`) BEFORE scrubbing all cookies, HTTP cache, and origin storage, creating a
-    /// brand-new virgin `about:blank` `Page` target when recycling within `PLAYWEFT_RECYCLE_CAP` (default `2`),
-    /// and falling back to `Target.disposeBrowserContext` whenever cleanup cannot be 100% verified (`R2-P0-01`).
     pub async fn release_context(&self, browser_context_id: &str) -> Result<(), CdpError> {
+        self.release_context_with_policy(browser_context_id, true)
+            .await
+    }
+
+    async fn wait_for_target_destroyed(&self, target_id: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.target_destroyed_notify.notified();
+            if self.destroyed_targets.lock().contains(target_id) {
+                return true;
+            }
+            if !self.is_healthy() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if tokio::time::timeout(deadline - now, notified)
+                .await
+                .is_err()
+            {
+                return self.destroyed_targets.lock().contains(target_id);
+            }
+        }
+    }
+
+    async fn dispose_context_internal(&self, browser_context_id: &str) -> Result<(), CdpError> {
+        self.context_to_targets.lock().remove(browser_context_id);
+        let res = self
+            .transport
+            .send_command(
+                None,
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": browser_context_id }),
+                Some(DISPOSE_ACK_TIMEOUT),
+            )
+            .await;
+
+        if matches!(res, Err(CdpError::CommandTimeout { .. })) {
+            self.draining_unhealthy.store(true, Ordering::Release);
+        }
+        self.created_permits.lock().remove(browser_context_id);
+        self.active_permits.lock().remove(browser_context_id);
+        self.warm_notify.notify_waiters();
+        res.map(|_| ())
+    }
+
+    /// Releases an isolated `BrowserContext` by verifying JS freeze, target destruction (`Target.targetDestroyed`),
+    /// and absence of secondary/popup targets before recycling (`R3-P0-01`). Disposes the whole
+    /// `BrowserContext` whenever `allow_recycle` is false (`R3-P1-03`) or any invariant cannot be proven.
+    pub async fn release_context_with_policy(
+        &self,
+        browser_context_id: &str,
+        allow_recycle: bool,
+    ) -> Result<(), CdpError> {
         if self.active_permits.lock().contains_key(browser_context_id) {
             let _ =
                 self.current_active_leases
@@ -1240,6 +1414,13 @@ impl CdpBrowserMux {
                 .remove(browser_context_id)
                 .unwrap_or_default()
         };
+        let tracked_ctx_targets: HashSet<String> = {
+            self.context_to_targets
+                .lock()
+                .get(browser_context_id)
+                .cloned()
+                .unwrap_or_default()
+        };
 
         let max_pool = self.renderer_limit.max(self.warm_target);
         let pool_len = { self.warm_pool.lock().len() };
@@ -1251,7 +1432,12 @@ impl CdpBrowserMux {
         let mut old_targets = Vec::with_capacity(page_ids.len());
         let mut old_sessions = Vec::with_capacity(page_ids.len());
         let mut all_origins = HashSet::new();
-        let mut can_recycle = self.is_healthy() && page_ids.len() == 1 && pool_len < max_pool;
+        // If any independently created popup/secondary target existed in this context, forbid recycling (`R3-P0-01`)!
+        let mut can_recycle = allow_recycle
+            && self.is_healthy()
+            && page_ids.len() == 1
+            && tracked_ctx_targets.len() <= 1
+            && pool_len < max_pool;
         let mut next_recycle_count = 1u32;
 
         for pid in page_ids {
@@ -1299,7 +1485,7 @@ impl CdpBrowserMux {
                 }
                 {
                     let mut ro = self.remote_objects.lock();
-                    ro.retain(|_, o| !sessions.contains(&o.session_id));
+                    ro.retain(|(p, _), o| *p != pid && !sessions.contains(&o.session_id));
                 }
             } else {
                 can_recycle = false;
@@ -1314,15 +1500,24 @@ impl CdpBrowserMux {
             }
         }
 
+        if can_recycle {
+            for t in &tracked_ctx_targets {
+                if !old_targets.contains(t) {
+                    can_recycle = false;
+                    break;
+                }
+            }
+        }
+
         if can_recycle && let Ok(new_pid) = self.create_page_in_context(browser_context_id).await {
             if let Some(new_page) = self.get_page(new_pid) {
                 new_page.lock().recycle_count = next_recycle_count;
             }
             let scrub_timeout = Some(Duration::from_secs(2));
-            // Synchronously freeze JS execution on every old renderer session BEFORE closing targets
-            // so no in-flight timer (`setInterval`) or `unload` handler can recreate storage during scrub (`R2-P0-01`)!
+            // Freeze JS execution synchronously on EVERY old session; any failure aborts recycle (`R3-P0-01`)!
+            let mut freeze_ok = true;
             for old_sid in &old_sessions {
-                let _ = self
+                if self
                     .transport
                     .send_command(
                         Some(old_sid),
@@ -1330,25 +1525,52 @@ impl CdpBrowserMux {
                         json!({ "value": true }),
                         scrub_timeout,
                     )
-                    .await;
-            }
-            // Conclusively destroy EVERY previous Page target BEFORE scrubbing cookies/cache/storage
-            // while the newly created virgin `about:blank` target keeps the warm RenderProcessHost alive (`R2-P0-01`)!
-            let mut close_ok = true;
-            for old_tid in &old_targets {
-                if self
-                    .transport
-                    .send_command(
-                        None,
-                        "Target.closeTarget",
-                        json!({ "targetId": old_tid }),
-                        scrub_timeout,
-                    )
                     .await
                     .is_err()
                 {
-                    close_ok = false;
+                    freeze_ok = false;
                     break;
+                }
+            }
+            // Destroy EVERY previous Page target and verify BOTH `success == true` AND `Target.targetDestroyed` (`R3-P0-01`)!
+            let mut close_ok = freeze_ok;
+            if close_ok {
+                for old_tid in &old_targets {
+                    let close_res = self
+                        .transport
+                        .send_command(
+                            None,
+                            "Target.closeTarget",
+                            json!({ "targetId": old_tid }),
+                            scrub_timeout,
+                        )
+                        .await;
+                    let ack_ok = close_res
+                        .ok()
+                        .and_then(|v| v.get("success").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    if !ack_ok
+                        || !self
+                            .wait_for_target_destroyed(old_tid, Duration::from_secs(2))
+                            .await
+                    {
+                        close_ok = false;
+                        break;
+                    }
+                    self.destroyed_targets.lock().remove(old_tid);
+                }
+            }
+
+            // Re-verify no secondary/popup target spawned during teardown before recycling!
+            if close_ok {
+                let remaining_targets = self
+                    .context_to_targets
+                    .lock()
+                    .get(browser_context_id)
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                if remaining_targets > 1 {
+                    close_ok = false;
                 }
             }
 
@@ -1402,46 +1624,11 @@ impl CdpBrowserMux {
                 return Ok(());
             }
 
-            // Scrub verification failed: detach temporary `new_pid` and dispose the whole BrowserContext!
-            {
-                self.context_to_pages.lock().remove(browser_context_id);
-            }
-            if let Some(np) = { self.pages.lock().remove(&new_pid) } {
-                let (ntid, nsessions) = {
-                    let mut g = np.lock();
-                    g.closed = true;
-                    (
-                        g.main_target_id.clone(),
-                        g.sessions.iter().cloned().collect::<Vec<_>>(),
-                    )
-                };
-                self.target_to_page.lock().remove(&ntid);
-                let mut s2p = self.session_to_page.lock();
-                for s in nsessions {
-                    s2p.remove(&s);
-                }
-            }
-            self.page_notifies.lock().remove(&new_pid);
-            self.wake_notifies.lock().remove(&new_pid);
+            // Verification failed: clean up temporary `new_pid` and conclusively dispose the BrowserContext!
+            self.cleanup_partial_page_registration(new_pid, browser_context_id);
         }
 
-        let res = self
-            .transport
-            .send_command(
-                None,
-                "Target.disposeBrowserContext",
-                json!({ "browserContextId": browser_context_id }),
-                Some(DISPOSE_ACK_TIMEOUT),
-            )
-            .await;
-
-        if matches!(res, Err(CdpError::CommandTimeout { .. })) {
-            self.draining_unhealthy.store(true, Ordering::Release);
-        }
-        self.created_permits.lock().remove(browser_context_id);
-        self.active_permits.lock().remove(browser_context_id);
-        self.warm_notify.notify_waiters();
-        res.map(|_| ())
+        self.dispose_context_internal(browser_context_id).await
     }
 
     pub fn browser_context_id(&self, page_id: u64) -> Result<String, CdpError> {
@@ -1833,6 +2020,20 @@ impl CdpBrowserMux {
                             Ok(())
                         }
                         Err(e) => {
+                            // If Chromium may still hold the request paused (not already settled), issue one bounded abort (`R3-P1-09`)!
+                            if !e.to_string().contains("Invalid InterceptionId") {
+                                let _ = transport
+                                    .send_command(
+                                        Some(&guard.session_id),
+                                        "Fetch.failRequest",
+                                        json!({
+                                            "requestId": guard.fetch_request_id,
+                                            "errorReason": "Aborted",
+                                        }),
+                                        Some(Duration::from_secs(2)),
+                                    )
+                                    .await;
+                            }
                             guard.state.store(4, Ordering::Release);
                             Err(e)
                         }
@@ -1879,6 +2080,20 @@ impl CdpBrowserMux {
                             Ok(())
                         }
                         Err(e) => {
+                            // If Chromium may still hold the request paused (not already settled), issue one bounded abort (`R3-P1-09`)!
+                            if !e.to_string().contains("Invalid InterceptionId") {
+                                let _ = transport
+                                    .send_command(
+                                        Some(&guard.session_id),
+                                        "Fetch.failRequest",
+                                        json!({
+                                            "requestId": guard.fetch_request_id,
+                                            "errorReason": "Aborted",
+                                        }),
+                                        Some(Duration::from_secs(2)),
+                                    )
+                                    .await;
+                            }
                             guard.state.store(4, Ordering::Release);
                             Err(e)
                         }
@@ -1903,6 +2118,20 @@ impl CdpBrowserMux {
                             Ok(())
                         }
                         Err(e) => {
+                            // If Chromium may still hold the request paused (not already settled), issue one bounded abort (`R3-P1-09`)!
+                            if !e.to_string().contains("Invalid InterceptionId") {
+                                let _ = transport
+                                    .send_command(
+                                        Some(&guard.session_id),
+                                        "Fetch.failRequest",
+                                        json!({
+                                            "requestId": guard.fetch_request_id,
+                                            "errorReason": "Aborted",
+                                        }),
+                                        Some(Duration::from_secs(2)),
+                                    )
+                                    .await;
+                            }
                             guard.state.store(4, Ordering::Release);
                             Err(e)
                         }
@@ -2238,21 +2467,16 @@ impl CdpBrowserMux {
         baseline_load: u64,
         baseline_gen: u64,
     ) -> Result<(), CdpError> {
-        // When `loader_id` is known, require exact loader matching so stale prior-document events cannot satisfy it (`R2-P2-03`)!
+        // When `loader_id` is known, require exact loader matching; when `None` (reload), require a brand-new
+        // document generation (`g.doc_generation > baseline_gen`) so stale prior-document counters never match (`R3-P2-03`)!
+        let _ = (baseline_dcl, baseline_load);
         let has_dcl = |g: &PageState| match loader_id {
             Some(lid) => g.dcl_loaders.contains(lid) || g.load_loaders.contains(lid),
-            None => {
-                (g.doc_generation > baseline_gen && (g.current_doc_dcl || g.current_doc_load))
-                    || g.dom_content_loaded_seq > baseline_dcl
-                    || g.load_seq > baseline_load
-            }
+            None => g.doc_generation > baseline_gen && (g.current_doc_dcl || g.current_doc_load),
         };
         let has_load = |g: &PageState| match loader_id {
             Some(lid) => g.load_loaders.contains(lid),
-            None => {
-                (g.doc_generation > baseline_gen && g.current_doc_load)
-                    || g.load_seq > baseline_load
-            }
+            None => g.doc_generation > baseline_gen && g.current_doc_load,
         };
         match wait_until {
             "commit" => Ok(()),
@@ -2707,9 +2931,15 @@ impl CdpBrowserMux {
         if !return_by_value
             && let Some(obj_id) = res.pointer("/result/objectId").and_then(Value::as_str)
         {
+            let doc_gen = self
+                .get_page(page_id)
+                .map(|p| p.lock().doc_generation)
+                .unwrap_or(0);
             self.remote_objects.lock().insert(
-                obj_id.to_string(),
+                (page_id, obj_id.to_string()),
                 RemoteHandleOrigin {
+                    page_id,
+                    doc_generation: doc_gen,
                     session_id: sid,
                     frame_id: target_frame_id,
                 },
@@ -2756,22 +2986,68 @@ impl CdpBrowserMux {
             .await
     }
 
+    /// Registers a main-session remote handle (e.g. returned from `Runtime.getProperties`)
+    /// bound to `(page_id, doc_generation)` (`R3-P1-10`).
+    pub fn register_main_handle(&self, page_id: u64, object_id: String) {
+        if let Some(page) = self.get_page(page_id) {
+            let (doc_gen, sid, fid) = {
+                let g = page.lock();
+                if g.closed || g.crashed {
+                    return;
+                }
+                (
+                    g.doc_generation,
+                    g.main_session_id.clone(),
+                    g.main_frame_id.clone(),
+                )
+            };
+            self.remote_objects.lock().insert(
+                (page_id, object_id),
+                RemoteHandleOrigin {
+                    page_id,
+                    doc_generation: doc_gen,
+                    session_id: sid,
+                    frame_id: fid,
+                },
+            );
+        }
+    }
+
+    /// Resolves a remote handle strictly validating `(page_id, object_id)` ownership and document generation (`R3-P1-10`).
     fn resolve_handle_origin(
         &self,
         page_id: u64,
         object_id: &str,
     ) -> Result<RemoteHandleOrigin, CdpError> {
-        if let Some(orig) = { self.remote_objects.lock().get(object_id).cloned() } {
-            return Ok(orig);
-        }
         let page = self
             .get_page(page_id)
             .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
-        let g = page.lock();
-        Ok(RemoteHandleOrigin {
-            session_id: g.main_session_id.clone(),
-            frame_id: g.main_frame_id.clone(),
-        })
+        let cur_doc_gen = {
+            let g = page.lock();
+            if g.closed || g.crashed {
+                return Err(CdpError::ConnectionClosed);
+            }
+            g.doc_generation
+        };
+        let Some(orig) = ({
+            self.remote_objects
+                .lock()
+                .get(&(page_id, object_id.to_string()))
+                .cloned()
+        }) else {
+            return Err(CdpError::InvalidInput(format!(
+                "stale or foreign remote object handle for page_id {page_id}"
+            )));
+        };
+        if orig.page_id != page_id || orig.doc_generation != cur_doc_gen {
+            self.remote_objects
+                .lock()
+                .remove(&(page_id, object_id.to_string()));
+            return Err(CdpError::InvalidInput(format!(
+                "stale remote object handle (doc generation mismatch) for page_id {page_id}"
+            )));
+        }
+        Ok(orig)
     }
 
     pub async fn call_function_on_handle(
@@ -2809,7 +3085,7 @@ impl CdpBrowserMux {
         {
             self.remote_objects
                 .lock()
-                .insert(new_obj_id.to_string(), origin);
+                .insert((page_id, new_obj_id.to_string()), origin);
         }
         Ok(res)
     }
@@ -2863,16 +3139,16 @@ impl CdpBrowserMux {
     }
 
     pub async fn release_handle(&self, page_id: u64, object_id: &str) -> Result<(), CdpError> {
-        let origin = {
+        let Some(origin) = ({
             self.remote_objects
                 .lock()
-                .remove(object_id)
-                .map(|o| Ok(o.session_id))
-                .unwrap_or_else(|| self.main_session_id(page_id))?
+                .remove(&(page_id, object_id.to_string()))
+        }) else {
+            return Ok(());
         };
         self.transport
             .send_command(
-                Some(&origin),
+                Some(&origin.session_id),
                 "Runtime.releaseObject",
                 json!({ "objectId": object_id }),
                 Some(Duration::from_secs(2)),
@@ -2881,8 +3157,30 @@ impl CdpBrowserMux {
             .map(|_| ())
     }
 
-    /// Dispatches physical CDP input strictly aligned with `docs/03` §4.1.
-    pub async fn dispatch_input(&self, page_id: u64, action: InputAction) -> Result<(), CdpError> {
+    fn remaining_input_timeout(
+        deadline: Option<Instant>,
+        op_name: &str,
+    ) -> Result<Option<Duration>, CdpError> {
+        let Some(dl) = deadline else {
+            return Ok(None);
+        };
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(CdpError::CommandTimeout {
+                method: op_name.to_string(),
+                timeout_ms: 0,
+            });
+        }
+        Ok(Some(rem))
+    }
+
+    /// Dispatches physical CDP input strictly aligned with `docs/03` §4.1 and clamped to `deadline` (`R3-P1-08`).
+    pub async fn dispatch_input(
+        &self,
+        page_id: u64,
+        action: InputAction,
+        deadline: Option<Instant>,
+    ) -> Result<(), CdpError> {
         let page = self
             .get_page(page_id)
             .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
@@ -2890,7 +3188,7 @@ impl CdpBrowserMux {
             let g = page.lock();
             (g.main_session_id.clone(), g.has_touch)
         };
-        let timeout = Some(Duration::from_secs(5));
+        let timeout = Self::remaining_input_timeout(deadline, "Input.dispatch")?;
 
         match action {
             InputAction::Click { x, y, button } => {
@@ -3028,34 +3326,26 @@ impl CdpBrowserMux {
             InputAction::FillText { text } => {
                 if text.is_empty() {
                     // Playwright sends `Delete` key for empty string fill (`docs/03` §4.1).
-                    self.send_key_descriptor(&sid, lookup_us_key("Delete").unwrap())
+                    self.send_key_descriptor(&sid, lookup_us_key("Delete").unwrap(), deadline)
                         .await?;
                 } else {
+                    let t = Self::remaining_input_timeout(deadline, "Input.insertText")?;
                     self.transport
-                        .send_command(
-                            Some(&sid),
-                            "Input.insertText",
-                            json!({ "text": text }),
-                            timeout,
-                        )
+                        .send_command(Some(&sid), "Input.insertText", json!({ "text": text }), t)
                         .await?;
                 }
             }
             InputAction::Press { key } => {
                 if let Some(desc) = lookup_us_key(&key) {
-                    self.send_key_descriptor(&sid, desc).await?;
+                    self.send_key_descriptor(&sid, desc, deadline).await?;
                 } else if key.chars().count() == 1 {
                     let ch = key.chars().next().unwrap();
                     if let Some(desc) = lookup_us_char(ch) {
-                        self.send_key_descriptor(&sid, desc).await?;
+                        self.send_key_descriptor(&sid, desc, deadline).await?;
                     } else {
+                        let t = Self::remaining_input_timeout(deadline, "Input.insertText")?;
                         self.transport
-                            .send_command(
-                                Some(&sid),
-                                "Input.insertText",
-                                json!({ "text": key }),
-                                timeout,
-                            )
+                            .send_command(Some(&sid), "Input.insertText", json!({ "text": key }), t)
                             .await?;
                     }
                 } else {
@@ -3064,19 +3354,15 @@ impl CdpBrowserMux {
             }
             InputAction::TypeText { text } => {
                 for ch in text.chars() {
+                    let t = Self::remaining_input_timeout(deadline, "Input.type")?;
                     if let Some(desc) = lookup_us_char(ch) {
-                        self.send_key_descriptor(&sid, desc).await?;
+                        self.send_key_descriptor(&sid, desc, deadline).await?;
                     } else {
                         // Non-US-layout characters (CJK, Emoji, accented) use `Input.insertText` (`docs/03` §4.1).
                         let mut buf = [0u8; 4];
                         let s = ch.encode_utf8(&mut buf);
                         self.transport
-                            .send_command(
-                                Some(&sid),
-                                "Input.insertText",
-                                json!({ "text": s }),
-                                timeout,
-                            )
+                            .send_command(Some(&sid), "Input.insertText", json!({ "text": s }), t)
                             .await?;
                     }
                 }
@@ -3085,13 +3371,18 @@ impl CdpBrowserMux {
         Ok(())
     }
 
-    async fn send_key_descriptor(&self, sid: &str, desc: KeyDescriptor) -> Result<(), CdpError> {
-        let timeout = Some(Duration::from_secs(5));
+    async fn send_key_descriptor(
+        &self,
+        sid: &str,
+        desc: KeyDescriptor,
+        deadline: Option<Instant>,
+    ) -> Result<(), CdpError> {
         let down_type = if desc.text.is_empty() {
             "rawKeyDown"
         } else {
             "keyDown"
         };
+        let t_down = Self::remaining_input_timeout(deadline, "Input.dispatchKeyEvent")?;
         self.transport
             .send_command(
                 Some(sid),
@@ -3105,9 +3396,10 @@ impl CdpBrowserMux {
                     "text": desc.text,
                     "unmodifiedText": desc.text,
                 }),
-                timeout,
+                t_down,
             )
             .await?;
+        let t_up = Self::remaining_input_timeout(deadline, "Input.dispatchKeyEvent")?;
         self.transport
             .send_command(
                 Some(sid),
@@ -3119,7 +3411,7 @@ impl CdpBrowserMux {
                     "windowsVirtualKeyCode": desc.vk,
                     "nativeVirtualKeyCode": desc.vk,
                 }),
-                timeout,
+                t_up,
             )
             .await?;
         Ok(())
@@ -3133,6 +3425,32 @@ impl CdpBrowserMux {
 
     async fn handle_cdp_event(self: &Arc<Self>, ev: CdpEvent) {
         match ev.method.as_str() {
+            "Target.targetCreated" => {
+                if let Some(ti) = ev.params.get("targetInfo") {
+                    let tid = ti.get("targetId").and_then(Value::as_str).unwrap_or("");
+                    let bcid = ti
+                        .get("browserContextId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let ttype = ti.get("type").and_then(Value::as_str).unwrap_or("");
+                    if !tid.is_empty() && !bcid.is_empty() && ttype == "page" {
+                        self.context_to_targets
+                            .lock()
+                            .entry(bcid.to_string())
+                            .or_default()
+                            .insert(tid.to_string());
+                    }
+                }
+            }
+            "Target.targetDestroyed" => {
+                if let Some(tid) = ev.params.get("targetId").and_then(Value::as_str) {
+                    self.destroyed_targets.lock().insert(tid.to_string());
+                    for set in self.context_to_targets.lock().values_mut() {
+                        set.remove(tid);
+                    }
+                    self.target_destroyed_notify.notify_waiters();
+                }
+            }
             "Target.attachedToTarget" => {
                 let Some(child_sid) = ev.params.get("sessionId").and_then(Value::as_str) else {
                     return;
@@ -3282,18 +3600,25 @@ impl CdpBrowserMux {
                     execution_context_id: ctx_id,
                 };
                 let removed_origin = { self.exec_contexts.lock().remove(&key) };
-                if let Some(origin) = removed_origin
-                    && let Some(page) = self.get_page(origin.page_id)
-                {
-                    let mut g = page.lock();
-                    let map_key = (sid.clone(), origin.frame_id);
-                    if origin.is_isolated {
-                        if g.isolated_contexts.get(&map_key) == Some(&ctx_id) {
-                            g.isolated_contexts.remove(&map_key);
+                if let Some(origin) = removed_origin {
+                    {
+                        self.remote_objects.lock().retain(|(pid, _), o| {
+                            !(*pid == origin.page_id
+                                && o.session_id == *sid
+                                && o.frame_id == origin.frame_id)
+                        });
+                    }
+                    if let Some(page) = self.get_page(origin.page_id) {
+                        let mut g = page.lock();
+                        let map_key = (sid.clone(), origin.frame_id);
+                        if origin.is_isolated {
+                            if g.isolated_contexts.get(&map_key) == Some(&ctx_id) {
+                                g.isolated_contexts.remove(&map_key);
+                            }
+                            g.injected_iso_contexts.remove(&(sid.clone(), ctx_id));
+                        } else if g.main_contexts.get(&map_key) == Some(&ctx_id) {
+                            g.main_contexts.remove(&map_key);
                         }
-                        g.injected_iso_contexts.remove(&(sid.clone(), ctx_id));
-                    } else if g.main_contexts.get(&map_key) == Some(&ctx_id) {
-                        g.main_contexts.remove(&map_key);
                     }
                 }
             }
@@ -3305,6 +3630,11 @@ impl CdpBrowserMux {
                     self.exec_contexts
                         .lock()
                         .retain(|k, _| k.session_id != *sid);
+                }
+                {
+                    self.remote_objects
+                        .lock()
+                        .retain(|_, o| o.session_id != *sid);
                 }
                 if let Some(pid) = self.lookup_session_page(sid)
                     && let Some(page) = self.get_page(pid)
@@ -3545,14 +3875,16 @@ impl CdpBrowserMux {
                     let mut redirected_from: Option<String> = None;
 
                     if let Some(redirect_resp) = ev.params.get("redirectResponse") {
-                        // If `Fetch.requestPaused` for the redirected hop already incremented `cur_hop` (`R2-P2-04`),
-                        // inspect whether `cur_hop` already emitted a request without a response, otherwise advance!
+                        // Use explicit `provisional_fetch_hop` flag instead of inferring from emission flags (`R3-P2-04`)!
                         let cur_wire = hop_wire_id(sid, &net_id, cur_hop);
-                        let fetch_already_advanced = cur_hop > 0
-                            && g.network_tracks
-                                .get(&cur_wire)
-                                .is_some_and(|t| t.request_emitted && !t.response_emitted);
-                        let prev_hop = if fetch_already_advanced {
+                        let fetch_already_advanced = g
+                            .network_tracks
+                            .get(&cur_wire)
+                            .is_some_and(|t| t.provisional_fetch_hop);
+                        if let Some(cur_track) = g.network_tracks.get_mut(&cur_wire) {
+                            cur_track.provisional_fetch_hop = false;
+                        }
+                        let prev_hop = if fetch_already_advanced && cur_hop > 0 {
                             cur_hop - 1
                         } else {
                             cur_hop
@@ -3628,6 +3960,7 @@ impl CdpBrowserMux {
                                 is_main_document: is_main_doc,
                                 loader_id,
                                 hop_index: cur_hop,
+                                provisional_fetch_hop: false,
                                 request_emitted: true,
                                 status: None,
                                 headers: HashMap::new(),
@@ -3698,6 +4031,7 @@ impl CdpBrowserMux {
                                 is_main_document: false,
                                 loader_id: loader_id.clone(),
                                 hop_index: cur_hop,
+                                provisional_fetch_hop: false,
                                 request_emitted: false,
                                 status: Some(status),
                                 headers: headers.clone(),
@@ -3766,6 +4100,7 @@ impl CdpBrowserMux {
                                 is_main_document: false,
                                 loader_id: None,
                                 hop_index: cur_hop,
+                                provisional_fetch_hop: false,
                                 request_emitted: false,
                                 status: None,
                                 headers: HashMap::new(),
@@ -3826,6 +4161,7 @@ impl CdpBrowserMux {
                                 is_main_document: false,
                                 loader_id: None,
                                 hop_index: cur_hop,
+                                provisional_fetch_hop: false,
                                 request_emitted: false,
                                 status: None,
                                 headers: HashMap::new(),
@@ -3926,10 +4262,12 @@ impl CdpBrowserMux {
                             let prior_completed = g.network_tracks.get(&cur_wid).is_some_and(|t| {
                                 t.response_emitted || (is_fetch_redirect && t.url != url)
                             });
+                            let mut created_provisional_hop = false;
                             if prior_completed {
                                 redir_from = Some(cur_wid);
                                 cur_hop = cur_hop.saturating_add(1);
                                 g.active_hop_by_cdp_id.insert(hop_key.clone(), cur_hop);
+                                created_provisional_hop = true;
                             }
                             let wid = hop_wire_id(sid, nid, cur_hop);
                             let is_main_doc = *sid == g.main_session_id
@@ -3945,6 +4283,7 @@ impl CdpBrowserMux {
                                         is_main_document: is_main_doc,
                                         loader_id: None,
                                         hop_index: cur_hop,
+                                        provisional_fetch_hop: created_provisional_hop,
                                         request_emitted: true,
                                         status: None,
                                         headers: HashMap::new(),
@@ -4639,11 +4978,11 @@ mod tests {
 
         // `tap` without `hasTouch: true` must fail deterministically; with `hasTouch: true` succeeds!
         assert!(
-            mux.dispatch_input(page_a, InputAction::Tap { x: 10.0, y: 10.0 })
+            mux.dispatch_input(page_a, InputAction::Tap { x: 10.0, y: 10.0 }, None)
                 .await
                 .is_err()
         );
-        mux.dispatch_input(page_b, InputAction::Tap { x: 10.0, y: 10.0 })
+        mux.dispatch_input(page_b, InputAction::Tap { x: 10.0, y: 10.0 }, None)
             .await
             .expect("tap on hasTouch context");
 
@@ -4683,6 +5022,7 @@ mod tests {
                 y: 20.0,
                 button: "left".into(),
             },
+            None,
         )
         .await
         .unwrap();
@@ -4701,6 +5041,7 @@ mod tests {
             InputAction::FillText {
                 text: String::new(),
             },
+            None,
         )
         .await
         .unwrap();
@@ -4709,6 +5050,7 @@ mod tests {
             InputAction::TypeText {
                 text: "a中".into()
             },
+            None,
         )
         .await
         .unwrap();
@@ -4760,6 +5102,9 @@ mod tests {
             session_to_page: Mutex::new(HashMap::new()),
             target_to_page: Mutex::new(HashMap::new()),
             context_to_pages: Mutex::new(HashMap::new()),
+            context_to_targets: Mutex::new(HashMap::new()),
+            destroyed_targets: Mutex::new(HashSet::new()),
+            target_destroyed_notify: Notify::new(),
             exec_contexts: Mutex::new(HashMap::new()),
             remote_objects: Mutex::new(HashMap::new()),
             warm_pool: Mutex::new(VecDeque::new()),

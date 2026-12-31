@@ -176,18 +176,18 @@ impl LeaseLifecycle {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    async fn await_quiesced(&self, timeout: Duration) {
+    async fn await_quiesced(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
             let notified = self.ops_zero_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.active_ops.load(Ordering::Acquire) == 0 {
-                break;
+                return true;
             }
             let now = Instant::now();
             if now >= deadline {
-                break;
+                return false;
             }
             let _ = tokio::time::timeout(deadline - now, notified).await;
         }
@@ -711,6 +711,9 @@ pub struct Engine {
     supervisor_done: Arc<Notify>,
     supervisor_exited: Arc<AtomicBool>,
     scheduler: Mutex<SchedulerRuntimeState>,
+    live_tree_rss_kb: AtomicU64,
+    live_control_rtt_us: AtomicU64,
+    live_heartbeat_failed: AtomicBool,
     shutdown_flag: AtomicBool,
 }
 
@@ -754,22 +757,97 @@ fn count_open_fds() -> usize {
     32
 }
 
-fn sample_current_rss_mb() -> f64 {
-    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
-        && let Some(pages_str) = statm.split_whitespace().nth(1)
-        && let Ok(pages) = pages_str.parse::<u64>()
+/// Samples current resident memory (KB) of `root_pid` and all descendant processes (`R3-P1-05`).
+fn sample_process_tree_rss_kb(root_pid: u32) -> u64 {
+    #[cfg(target_os = "linux")]
     {
-        let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-        return ((pages * page_sz) as f64) / (1024.0 * 1024.0);
-    }
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 && usage.ru_maxrss > 0 {
-        if cfg!(target_os = "macos") {
-            return (usage.ru_maxrss as f64) / (1024.0 * 1024.0);
+        let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64) / 1024;
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut rss_by_pid: HashMap<u32, u64> = HashMap::new();
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for ent in rd.flatten() {
+                let Ok(pid) = ent.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    && let Some(rparen) = stat.rfind(')')
+                {
+                    let rest = stat[rparen + 1..].trim();
+                    let mut parts = rest.split_whitespace();
+                    let _state = parts.next();
+                    if let Some(ppid_str) = parts.next()
+                        && let Ok(ppid) = ppid_str.parse::<u32>()
+                    {
+                        children.entry(ppid).or_default().push(pid);
+                    }
+                }
+                if let Ok(statm) = std::fs::read_to_string(format!("/proc/{pid}/statm"))
+                    && let Some(res_pages) = statm.split_whitespace().nth(1)
+                    && let Ok(pages) = res_pages.parse::<u64>()
+                {
+                    rss_by_pid.insert(pid, pages.saturating_mul(page_kb));
+                }
+            }
         }
-        return (usage.ru_maxrss as f64) / 1024.0;
+        let mut total_kb = 0u64;
+        let mut stack = vec![root_pid];
+        let mut visited = HashSet::new();
+        while let Some(pid) = stack.pop() {
+            if !visited.insert(pid) {
+                continue;
+            }
+            total_kb = total_kb.saturating_add(rss_by_pid.get(&pid).copied().unwrap_or(0));
+            if let Some(kids) = children.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        if total_kb > 0 {
+            return total_kb;
+        }
     }
-    64.0
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok(output) = std::process::Command::new("ps")
+            .args(["-axo", "pid=,ppid=,rss="])
+            .output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut rss_by_pid: HashMap<u32, u64> = HashMap::new();
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                let (Some(p), Some(pp), Some(r)) = (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                if let (Ok(pid), Ok(ppid), Ok(rss_kb)) =
+                    (p.parse::<u32>(), pp.parse::<u32>(), r.parse::<u64>())
+                {
+                    children.entry(ppid).or_default().push(pid);
+                    rss_by_pid.insert(pid, rss_kb);
+                }
+            }
+            let mut total_kb = 0u64;
+            let mut stack = vec![root_pid];
+            let mut visited = HashSet::new();
+            while let Some(pid) = stack.pop() {
+                if !visited.insert(pid) {
+                    continue;
+                }
+                total_kb = total_kb.saturating_add(rss_by_pid.get(&pid).copied().unwrap_or(0));
+                if let Some(kids) = children.get(&pid) {
+                    stack.extend(kids.iter().copied());
+                }
+            }
+            if total_kb > 0 {
+                return total_kb;
+            }
+        }
+    }
+
+    64 * 1024
 }
 
 fn detect_container_or_env_caps(host_cpu: f64, host_mem_mb: f64) -> (f64, f64) {
@@ -919,7 +997,44 @@ impl Engine {
                 tick_seq: 0,
                 started_at: Instant::now(),
             }),
+            live_tree_rss_kb: AtomicU64::new(64 * 1024),
+            live_control_rtt_us: AtomicU64::new(1000),
+            live_heartbeat_failed: AtomicBool::new(false),
             shutdown_flag: AtomicBool::new(false),
+        });
+
+        // Background 500ms real process-tree RSS & control-plane heartbeat telemetry loop (`R3-P1-05`).
+        let eng_tel = Arc::downgrade(&engine);
+        let self_pid = std::process::id();
+        rt_handle.spawn(async move {
+            let period = Duration::from_millis(500);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let Some(eng) = eng_tel.upgrade() else {
+                    break;
+                };
+                if eng.shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(kb) =
+                    tokio::task::spawn_blocking(move || sample_process_tree_rss_kb(self_pid)).await
+                {
+                    eng.live_tree_rss_kb.store(kb, Ordering::Release);
+                }
+                let mux_opt = { eng.mux.try_lock().ok().and_then(|g| g.clone()) };
+                if let Some(m) = mux_opt {
+                    let t0 = Instant::now();
+                    let ok = m.ping_heartbeat(Duration::from_millis(500)).await;
+                    eng.live_heartbeat_failed.store(!ok, Ordering::Release);
+                    if ok {
+                        eng.live_control_rtt_us
+                            .store(t0.elapsed().as_micros() as u64, Ordering::Release);
+                    }
+                }
+            }
         });
 
         if !config.lazy_browser {
@@ -941,7 +1056,7 @@ impl Engine {
         completed_delta: usize,
         bun_lag_us: u32,
     ) -> i32 {
-        let (browser_dead, rtt_cdp_ms, a_max_ms) = self
+        let (browser_dead, a_max_ms) = self
             .mux
             .try_lock()
             .ok()
@@ -949,19 +1064,16 @@ impl Engine {
                 g.as_ref().map(|m| {
                     let peak = m.peak_active_leases();
                     self.record_peak_leases(peak);
-                    (
-                        !m.is_healthy(),
-                        m.last_cdp_rtt_ms(),
-                        m.max_inflight_req_age_ms(),
-                    )
+                    (!m.is_healthy(), m.max_inflight_req_age_ms())
                 })
             })
-            .unwrap_or((false, 1.0, 0));
+            .unwrap_or((false, 0));
 
         let rlimit_now = query_rlimit_nofile();
         let fd_used = count_open_fds();
-        let host_rss_mb = sample_current_rss_mb();
-        let est_tree_rss_mb = host_rss_mb + (active_total as f64) * 75.0;
+        let live_tree_rss_mb = (self.live_tree_rss_kb.load(Ordering::Acquire) as f64) / 1024.0;
+        let rtt_cdp_ms = (self.live_control_rtt_us.load(Ordering::Acquire) as f64) / 1000.0;
+        let heartbeat_failed = self.live_heartbeat_failed.load(Ordering::Acquire);
         let l_bun_ms = (bun_lag_us as f64) / 1000.0;
 
         let mut st = self.scheduler.lock();
@@ -982,7 +1094,7 @@ impl Engine {
         {
             v
         } else {
-            (est_tree_rss_mb / st.mem_budget_mb).clamp(0.0, 2.0)
+            (live_tree_rss_mb / st.mem_budget_mb).clamp(0.0, 2.0)
         };
         let tick = st.tick_seq;
         let now_ms = if let Ok(step_str) = std::env::var("PLAYWEFT_SCHED_TICK_STEP_MS")
@@ -1010,7 +1122,7 @@ impl Engine {
             psi_pct: 0.0,
             mac_vm_critical: false,
             browser_disconnected: browser_dead,
-            heartbeat_failed: false,
+            heartbeat_failed,
         }) {
             Ok(c) => c as i32,
             Err(_) => -2,
@@ -1273,35 +1385,71 @@ impl Engine {
             }
         }
 
-        // Unambiguous `OpCancel` (`R2-P2-01`): `subcode == 1` => 4-byte LE `u32` (safe for `req_id == 123 == 0x7b`!),
-        // `subcode == 0` => JSON `{"targetReqId": N}` (or legacy 4-byte when `subcode == 0` and non-JSON).
+        // Validate chunk references BEFORE opcode-specific payload parsing (`R3-P1-01`)!
+        let is_chunk_ref = (hdr.hdr_flags & HDR_FLAG_CHUNKED_LARGE_REQ) != 0;
+        let chunk_ref_id = if is_chunk_ref {
+            if payload.len() != 4 {
+                return ERR_PROTOCOL;
+            }
+            Some(u32::from_le_bytes([
+                payload[0], payload[1], payload[2], payload[3],
+            ]))
+        } else {
+            None
+        };
+
+        // Unambiguous `OpCancel` (`R2-P2-01` & `R3-P1-01`): resolve chunk upload atomically if chunked!
         if hdr.opcode == OpcodeKind::Business(RequestOpcode::OpCancel) {
-            let target_req_id = if hdr.subcode == 1 {
-                if payload.len() != 4 {
-                    return ERR_PROTOCOL;
-                }
-                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-            } else {
-                match serde_json::from_slice::<Value>(&payload)
-                    .ok()
-                    .and_then(|v| v.get("targetReqId").and_then(Value::as_u64))
-                {
-                    Some(id) => id as u32,
-                    None if payload.len() == 4 => {
-                        u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-                    }
-                    None => return ERR_PROTOCOL,
-                }
-            };
-            {
-                let g = port.inbox.lock();
+            let assembled_cancel_payload = {
+                let mut g = port.inbox.lock();
                 if g.closing {
                     return ERR_PORT_CLOSED;
                 }
                 if g.in_flight.contains_key(&hdr.req_id) {
                     return ERR_DUPLICATE_REQ;
                 }
-            }
+                if let Some(cid) = chunk_ref_id {
+                    let Some(len) = g.chunk_uploads.get(&cid).map(Vec::len) else {
+                        return ERR_BLOB_GONE;
+                    };
+                    if len > MAX_CONTROL_PAYLOAD_BYTES {
+                        return ERR_PROTOCOL;
+                    }
+                    let buf = g.chunk_uploads.remove(&cid).unwrap();
+                    g.chunk_bytes_total = g.chunk_bytes_total.saturating_sub(buf.len());
+                    Bytes::from(buf)
+                } else {
+                    if payload.len() > MAX_CONTROL_PAYLOAD_BYTES {
+                        return ERR_PROTOCOL;
+                    }
+                    payload
+                }
+            };
+            let target_req_id = if hdr.subcode == 1 {
+                if assembled_cancel_payload.len() != 4 {
+                    return ERR_PROTOCOL;
+                }
+                u32::from_le_bytes([
+                    assembled_cancel_payload[0],
+                    assembled_cancel_payload[1],
+                    assembled_cancel_payload[2],
+                    assembled_cancel_payload[3],
+                ])
+            } else {
+                match serde_json::from_slice::<Value>(&assembled_cancel_payload)
+                    .ok()
+                    .and_then(|v| v.get("targetReqId").and_then(Value::as_u64))
+                {
+                    Some(id) => id as u32,
+                    None if assembled_cancel_payload.len() == 4 => u32::from_le_bytes([
+                        assembled_cancel_payload[0],
+                        assembled_cancel_payload[1],
+                        assembled_cancel_payload[2],
+                        assembled_cancel_payload[3],
+                    ]),
+                    None => return ERR_PROTOCOL,
+                }
+            };
             let target_info = {
                 let g = port.inbox.lock();
                 g.in_flight.get(&target_req_id).map(|e| {
@@ -1342,13 +1490,13 @@ impl Engine {
         }
 
         if hdr.opcode == OpcodeKind::Business(RequestOpcode::OpRouteDecision) {
-            if payload.len() > MAX_CONTROL_PAYLOAD_BYTES {
+            if !is_chunk_ref && payload.len() > MAX_CONTROL_PAYLOAD_BYTES {
                 return ERR_PROTOCOL;
             }
             let submitted_at = Instant::now();
             let cancel_flag = Arc::new(AtomicBool::new(false));
             let cancel_notify = Arc::new(Notify::new());
-            let settle_token = {
+            let (settle_token, final_payload) = {
                 let mut g = port.inbox.lock();
                 if g.closing {
                     return ERR_PORT_CLOSED;
@@ -1356,10 +1504,26 @@ impl Engine {
                 if g.in_flight.contains_key(&hdr.req_id) {
                     return ERR_DUPLICATE_REQ;
                 }
+                if let Some(cid) = chunk_ref_id {
+                    let Some(len) = g.chunk_uploads.get(&cid).map(Vec::len) else {
+                        return ERR_BLOB_GONE;
+                    };
+                    if len > MAX_CHUNKED_REQ_BYTES {
+                        return ERR_PROTOCOL;
+                    }
+                }
                 if g.control_inflight >= MAX_CONTROL_INFLIGHT {
                     g.need_control_credit = true;
                     return ERR_BACKPRESSURE;
                 }
+                // Consume chunk upload ONLY AFTER control admission succeeds (`R3-P1-01`)!
+                let resolved = if let Some(cid) = chunk_ref_id {
+                    let buf = g.chunk_uploads.remove(&cid).unwrap();
+                    g.chunk_bytes_total = g.chunk_bytes_total.saturating_sub(buf.len());
+                    Bytes::from(buf)
+                } else {
+                    payload
+                };
                 let tok = g.next_settle_token;
                 g.next_settle_token = g.next_settle_token.wrapping_add(1).max(1);
                 g.control_inflight += 1;
@@ -1375,7 +1539,7 @@ impl Engine {
                         cancel_notify: Arc::clone(&cancel_notify),
                     },
                 );
-                tok
+                (tok, resolved)
             };
             let port_c = Arc::clone(&port);
             let owner = TaskOwner {
@@ -1386,11 +1550,11 @@ impl Engine {
                 slot_gen: hdr.slot_gen,
                 submitted_at,
             };
-            let qlen = payload.len();
+            let qlen = final_payload.len();
             let sub = QueuedSubmission {
                 settle_token,
                 hdr,
-                payload,
+                payload: final_payload,
                 queued_frame_bytes: qlen,
                 submitted_at,
                 cancel_flag,
@@ -1408,21 +1572,10 @@ impl Engine {
             return 0;
         }
 
-        let is_chunk_ref = (hdr.hdr_flags & HDR_FLAG_CHUNKED_LARGE_REQ) != 0;
         if !is_chunk_ref && payload.len() > port.queue_cap_bytes {
             // Single unchunked frames larger than `queue_cap_bytes` can never fit: reject immediately (`R2-P1-01`)!
             return ERR_INVALID_ARG;
         }
-        let chunk_ref_id = if is_chunk_ref {
-            if payload.len() != 4 {
-                return ERR_PROTOCOL;
-            }
-            Some(u32::from_le_bytes([
-                payload[0], payload[1], payload[2], payload[3],
-            ]))
-        } else {
-            None
-        };
 
         let submitted_at = Instant::now();
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1992,19 +2145,32 @@ impl Engine {
                     }
                 };
                 if let Some(sl) = removed {
-                    sl.lifecycle.cancel();
-                    sl.sub_stop.store(true, Ordering::Release);
-                    if let Some(n) = sl.mux.page_notify(sl.page_id) {
-                        n.notify_waiters();
-                    }
-                    if let Some(w) = sl.mux.wake_notify(sl.page_id) {
-                        w.notify_waiters();
-                    }
-                    sl.lifecycle.await_quiesced(Duration::from_secs(3)).await;
-                    sl.mux
-                        .release_context(&sl.browser_context_id)
+                    // Transfer detached slot to a cancellation-independent tracked cleanup task (`R3-P1-03`)
+                    // so cancelling or timing out `OpCtxRelease` can NEVER leak a physical context permit!
+                    let (done_tx, done_rx) =
+                        tokio::sync::oneshot::channel::<Result<(), (WireStatus, String)>>();
+                    let mux_c = Arc::clone(&sl.mux);
+                    mux_c.spawn_tracked_cleanup(async move {
+                        sl.lifecycle.cancel();
+                        sl.sub_stop.store(true, Ordering::Release);
+                        if let Some(n) = sl.mux.page_notify(sl.page_id) {
+                            n.notify_waiters();
+                        }
+                        if let Some(w) = sl.mux.wake_notify(sl.page_id) {
+                            w.notify_waiters();
+                        }
+                        // If operations failed to quiesce within the bound, prohibit recycling and force full dispose (`R3-P1-03`)!
+                        let quiesced = sl.lifecycle.await_quiesced(Duration::from_secs(3)).await;
+                        let res = sl
+                            .mux
+                            .release_context_with_policy(&sl.browser_context_id, quiesced)
+                            .await
+                            .map_err(|e| map_cdp_err(&sl.mux, Some(sl.page_id), e));
+                        let _ = done_tx.send(res);
+                    });
+                    done_rx
                         .await
-                        .map_err(|e| map_cdp_err(&sl.mux, Some(sl.page_id), e))?;
+                        .map_err(|_| (WireStatus::TargetClosed, "release task closed".into()))??;
                 }
                 Ok((0, Bytes::from_static(b"{\"released\":true}")))
             }
@@ -2317,7 +2483,7 @@ impl Engine {
                             .and_then(Value::as_str)
                             .ok_or_else(|| (WireStatus::InputErr, "missing key".into()))?
                             .to_string();
-                        mux.dispatch_input(page_id, InputAction::Press { key })
+                        mux.dispatch_input(page_id, InputAction::Press { key }, deadline)
                             .await
                             .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                     }
@@ -2327,14 +2493,14 @@ impl Engine {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        mux.dispatch_input(page_id, InputAction::TypeText { text })
+                        mux.dispatch_input(page_id, InputAction::TypeText { text }, deadline)
                             .await
                             .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                     }
                     3 => {
                         let x = args.get("x").and_then(Value::as_f64).unwrap_or(0.0);
                         let y = args.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-                        mux.dispatch_input(page_id, InputAction::Hover { x, y })
+                        mux.dispatch_input(page_id, InputAction::Hover { x, y }, deadline)
                             .await
                             .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                     }
@@ -2346,7 +2512,7 @@ impl Engine {
                             .and_then(Value::as_str)
                             .unwrap_or("left")
                             .to_string();
-                        mux.dispatch_input(page_id, InputAction::Click { x, y, button })
+                        mux.dispatch_input(page_id, InputAction::Click { x, y, button }, deadline)
                             .await
                             .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                     }
@@ -2819,7 +2985,7 @@ impl Engine {
                         "click" | "check" | "uncheck" | "dblclick" => {
                             if !force && (verify_hit_steps.is_some() || verify_hit_fn.is_some()) {
                                 // Two-phase hover + pre-press hit verification (`docs/03` §4.1, `P1-16`, `R2-P1-09`, `R2-P2-08`)!
-                                mux.dispatch_input(page_id, InputAction::Hover { x, y })
+                                mux.dispatch_input(page_id, InputAction::Hover { x, y }, deadline)
                                     .await
                                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                                 let hit_budget =
@@ -2900,7 +3066,7 @@ impl Engine {
                                 } else {
                                     InputAction::MousePressRelease { x, y, button }
                                 };
-                                mux.dispatch_input(page_id, press_act)
+                                mux.dispatch_input(page_id, press_act, deadline)
                                     .await
                                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                             } else {
@@ -2909,18 +3075,18 @@ impl Engine {
                                 } else {
                                     InputAction::Click { x, y, button }
                                 };
-                                mux.dispatch_input(page_id, act)
+                                mux.dispatch_input(page_id, act, deadline)
                                     .await
                                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                             }
                         }
                         "tap" => {
-                            mux.dispatch_input(page_id, InputAction::Tap { x, y })
+                            mux.dispatch_input(page_id, InputAction::Tap { x, y }, deadline)
                                 .await
                                 .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                         }
                         "hover" => {
-                            mux.dispatch_input(page_id, InputAction::Hover { x, y })
+                            mux.dispatch_input(page_id, InputAction::Hover { x, y }, deadline)
                                 .await
                                 .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                         }
@@ -2933,7 +3099,7 @@ impl Engine {
                                     .unwrap_or("")
                                     .to_string()
                             };
-                            mux.dispatch_input(page_id, InputAction::FillText { text })
+                            mux.dispatch_input(page_id, InputAction::FillText { text }, deadline)
                                 .await
                                 .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                         }
@@ -2943,7 +3109,7 @@ impl Engine {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
-                            mux.dispatch_input(page_id, InputAction::Press { key })
+                            mux.dispatch_input(page_id, InputAction::Press { key }, deadline)
                                 .await
                                 .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                         }
@@ -2953,7 +3119,7 @@ impl Engine {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
-                            mux.dispatch_input(page_id, InputAction::TypeText { text })
+                            mux.dispatch_input(page_id, InputAction::TypeText { text }, deadline)
                                 .await
                                 .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                         }
@@ -3196,6 +3362,15 @@ impl Engine {
                     )
                     .await
                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
+                if method == "Runtime.getProperties"
+                    && let Some(arr) = res.get("result").and_then(Value::as_array)
+                {
+                    for prop in arr {
+                        if let Some(oid) = prop.pointer("/value/objectId").and_then(Value::as_str) {
+                            mux.register_main_handle(page_id, oid.to_string());
+                        }
+                    }
+                }
                 Ok((mux.current_event_seq(page_id) as u32, json_bytes(&res)))
             }
             other => Err((

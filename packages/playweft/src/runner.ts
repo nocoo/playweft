@@ -3,36 +3,35 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { dirname, relative, resolve } from "node:path";
 import type { Writable } from "node:stream";
-import { setDefaultExpectTimeout, withSoftErrorCollector } from "./expect";
+import { setDefaultExpectTimeout } from "./expect";
 import {
+  closeRawPortHandle,
   encodeDiagnosticJsonlNative,
   encodeDiagnosticYamlNative,
   NativeEngine,
-  type PortClient,
   redactSensitiveNative,
   resolveWatchdogBinPath,
 } from "./ffi-client";
 import { globToRegExp } from "./glob";
-import { MICROKERNEL_SOURCE } from "./injected-microkernel";
-import { APIRequestContext } from "./network";
-import { BrowserContext, Page } from "./page";
-import { Opcode } from "./protocol";
-import {
-  type CollectedTest,
-  collectTestsFromFile,
-  extractFixtureNames,
-  type FixtureDefFn,
-  runWithRuntimeTestInfo,
-  type SuiteNode,
-  type TestInfo,
-  TestSkippedSignal,
-} from "./test-api";
+import { TEARDOWN_TIMEOUT_MS, type WorkUnitMeta } from "./lane-exec";
+import { type CollectedTest, collectTestsFromFile, type SuiteNode } from "./test-api";
 import type {
   PlaywrightProjectConfig,
   PlaywrightTestConfig,
   UseOptions,
   WebServerConfig,
 } from "./types";
+import type { LaneRequest, LaneResponse } from "./worker-lane";
+
+export {
+  executeSingleCaseInLane,
+  runSuiteAfterAllHooks,
+  TEARDOWN_TIMEOUT_MS,
+  withBoundedTeardown,
+  type WorkerFixtureEntry,
+  type WorkerSlot,
+  type WorkUnitMeta,
+} from "./lane-exec";
 
 export interface RunnerCliOptions {
   configPath?: string;
@@ -63,44 +62,258 @@ export interface RunSummary {
   failureYamlPath: string | null;
 }
 
-const TEARDOWN_TIMEOUT_MS = 5_000;
-
-interface WorkUnit {
-  projectIdx: number;
-  projectName: string;
-  projectUse: UseOptions;
-  projectRetries: number;
-  projectTimeout: number;
-  serialGroup: boolean;
-  lockKey?: string;
+interface WorkUnit extends WorkUnitMeta {
   tests: CollectedTest[];
 }
 
-interface WorkerFixtureEntry {
-  value: any;
-  teardown: () => Promise<void>;
-}
-
-interface WorkerSlot {
-  port: PortClient;
+/**
+ * Independently terminable Bun `Worker` execution lane (`docs/04` & `R3-P1-07`).
+ * On non-cooperative timeout or teardown quarantine, `terminateHard()` kills the JS isolate
+ * and closes its native FFI port handle immediately so abandoned promises/timers cannot resume.
+ */
+class TerminableWorkerLane {
+  readonly engineId: bigint;
   projectIdx: number | null;
-  workerFixtures: Map<number, WorkerFixtureEntry>;
-  quarantined: boolean;
-}
+  quarantined = false;
+  private readonly worker: Worker;
+  private portHandle = 0n;
+  private nextReqId = 1;
+  private terminated = false;
+  private readonly pending = new Map<
+    number,
+    { resolve: (res: LaneResponse) => void; reject: (err: Error) => void }
+  >();
+  private readonly readyPromise: Promise<void>;
 
-function withBoundedTeardown<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
-        Math.max(50, timeoutMs),
-      );
-    }),
-  ]).finally(() => {
-    if (timer !== null) clearTimeout(timer);
-  });
+  constructor(engineId: bigint, defaultTimeoutMs: number, projectIdx: number) {
+    this.engineId = engineId;
+    this.projectIdx = projectIdx;
+    this.worker = new Worker(new URL("./worker-lane.ts", import.meta.url).href, { smol: true });
+
+    let resolveReady!: () => void;
+    let rejectReady!: (err: Error) => void;
+    this.readyPromise = new Promise<void>((res, rej) => {
+      resolveReady = res;
+      rejectReady = rej;
+    });
+
+    this.worker.onmessage = (event: MessageEvent<LaneResponse>) => {
+      const msg = event.data;
+      if (msg.type === "ready") {
+        this.portHandle = BigInt(msg.portHandle);
+        resolveReady();
+        return;
+      }
+      if ("reqId" in msg && msg.reqId !== undefined) {
+        const entry = this.pending.get(msg.reqId);
+        if (entry) {
+          this.pending.delete(msg.reqId);
+          if (msg.type === "error") {
+            entry.reject(new Error(msg.message));
+          } else {
+            entry.resolve(msg);
+          }
+        }
+        return;
+      }
+      if (msg.type === "error") {
+        const err = new Error(msg.message);
+        rejectReady(err);
+        for (const entry of this.pending.values()) {
+          entry.reject(err);
+        }
+        this.pending.clear();
+      }
+    };
+
+    this.worker.onerror = (ev) => {
+      const err = new Error(ev.message || "Worker lane crashed");
+      rejectReady(err);
+      for (const entry of this.pending.values()) {
+        entry.reject(err);
+      }
+      this.pending.clear();
+      this.quarantined = true;
+    };
+
+    const initMsg: LaneRequest = {
+      type: "init",
+      engineId: engineId.toString(),
+      defaultTimeoutMs,
+      projectIdx,
+    };
+    this.worker.postMessage(initMsg);
+  }
+
+  async waitReady(): Promise<void> {
+    await this.readyPromise;
+  }
+
+  private async rpc(
+    msg: LaneRequest & { reqId: number },
+    watchdogMs?: number,
+  ): Promise<LaneResponse> {
+    await this.readyPromise;
+    if (this.terminated) {
+      throw new Error("Worker lane already terminated");
+    }
+    const p = new Promise<LaneResponse>((resolve, reject) => {
+      this.pending.set(msg.reqId, { resolve, reject });
+      this.worker.postMessage(msg);
+    });
+    if (!watchdogMs || watchdogMs <= 0) {
+      return p;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+      p,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          this.pending.delete(msg.reqId);
+          this.quarantined = true;
+          this.terminateHard();
+          reject(new Error(`Worker lane watchdog exceeded ${watchdogMs}ms`));
+        }, watchdogMs);
+      }),
+    ]).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    });
+  }
+
+  async runCase(params: {
+    unit: WorkUnitMeta;
+    file: string;
+    testId: string;
+    attempt: number;
+    isFinalAttempt: boolean;
+    expectTimeout: number;
+    cwd: string;
+    runId: string;
+    shardStr: string;
+    suiteScopeKey: string;
+    caseTimeoutMs: number;
+  }): Promise<{
+    outcome: "passed" | "failed" | "skipped";
+    quarantined: boolean;
+    diagnostics: Array<Record<string, unknown>>;
+  }> {
+    const reqId = this.nextReqId++;
+    const watchdogMs =
+      params.caseTimeoutMs > 0 ? params.caseTimeoutMs + TEARDOWN_TIMEOUT_MS + 4_000 : undefined;
+    const res = await this.rpc(
+      {
+        type: "run_case",
+        reqId,
+        unit: params.unit,
+        file: params.file,
+        testId: params.testId,
+        attempt: params.attempt,
+        isFinalAttempt: params.isFinalAttempt,
+        expectTimeout: params.expectTimeout,
+        cwd: params.cwd,
+        runId: params.runId,
+        shardStr: params.shardStr,
+        suiteScopeKey: params.suiteScopeKey,
+      },
+      watchdogMs,
+    );
+    if (res.type !== "case_done") {
+      throw new Error(`Unexpected lane response '${res.type}'`);
+    }
+    if (res.quarantined) {
+      this.quarantined = true;
+    }
+    return {
+      outcome: res.outcome,
+      quarantined: res.quarantined,
+      diagnostics: res.diagnostics,
+    };
+  }
+
+  async finishSuiteScope(
+    suiteScopeKey: string,
+    projectName: string,
+    projectTimeout: number,
+  ): Promise<string | null> {
+    if (this.terminated || this.quarantined) return null;
+    const reqId = this.nextReqId++;
+    const res = await this.rpc(
+      {
+        type: "finish_suite_scope",
+        reqId,
+        suiteScopeKey,
+        projectName,
+        projectTimeout,
+      },
+      TEARDOWN_TIMEOUT_MS + 2_000,
+    );
+    if (res.type !== "scope_done") {
+      throw new Error(`Unexpected lane response '${res.type}'`);
+    }
+    return res.error;
+  }
+
+  async teardownWorkerFixtures(nextProjectIdx: number | null): Promise<Error[]> {
+    if (this.terminated) return [];
+    const reqId = this.nextReqId++;
+    const res = await this.rpc(
+      {
+        type: "teardown_worker_fixtures",
+        reqId,
+        nextProjectIdx,
+      },
+      TEARDOWN_TIMEOUT_MS + 2_000,
+    );
+    this.projectIdx = nextProjectIdx;
+    if (res.type !== "teardown_done") {
+      return [];
+    }
+    return res.errors.map((m) => new Error(m));
+  }
+
+  async shutdownGraceful(): Promise<Error[]> {
+    if (this.terminated) return [];
+    if (this.quarantined) {
+      this.terminateHard();
+      return [];
+    }
+    try {
+      const reqId = this.nextReqId++;
+      const res = await this.rpc({ type: "shutdown", reqId }, TEARDOWN_TIMEOUT_MS + 2_000);
+      this.terminateHard();
+      if (res.type === "teardown_done") {
+        return res.errors.map((m) => new Error(m));
+      }
+      return [];
+    } catch (err) {
+      this.terminateHard();
+      return [err instanceof Error ? err : new Error(String(err))];
+    }
+  }
+
+  terminateHard(): void {
+    if (this.terminated) return;
+    this.terminated = true;
+    const err = new Error("Worker lane terminated");
+    for (const entry of this.pending.values()) {
+      entry.reject(err);
+    }
+    this.pending.clear();
+    try {
+      this.worker.terminate();
+    } catch {
+      // ignore
+    }
+    if (this.portHandle !== 0n) {
+      const ph = this.portHandle;
+      this.portHandle = 0n;
+      try {
+        closeRawPortHandle(this.engineId, ph);
+      } catch {
+        // ignore if already closed
+      }
+    }
+  }
 }
 
 export function parseWorkerSetting(
@@ -456,82 +669,6 @@ async function startManagedWebServers(
   return unwindAll;
 }
 
-class AttemptDeadlineController {
-  private readonly startedAt = performance.now();
-  private timeoutMs: number;
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private settled = false;
-  public timedOut = false;
-  private rejectFn!: (err: Error) => void;
-  private readonly abortHooks: Array<() => void> = [];
-  readonly promise: Promise<never>;
-
-  constructor(initialTimeoutMs: number) {
-    this.timeoutMs = initialTimeoutMs;
-    this.promise = new Promise<never>((_, reject) => {
-      this.rejectFn = reject;
-    });
-    this.schedule();
-  }
-
-  onAbort(fn: () => void): void {
-    if (this.timedOut) {
-      fn();
-    } else {
-      this.abortHooks.push(fn);
-    }
-  }
-
-  reschedule(nextTimeoutMs: number): void {
-    if (this.settled) return;
-    this.timeoutMs = nextTimeoutMs;
-    this.schedule();
-  }
-
-  private schedule(): void {
-    if (this.timer !== null) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    if (this.settled || this.timeoutMs <= 0) {
-      return;
-    }
-    const elapsed = performance.now() - this.startedAt;
-    const rem = this.timeoutMs - elapsed;
-    if (rem <= 0) {
-      this.fire();
-      return;
-    }
-    this.timer = setTimeout(() => this.fire(), Math.max(1, Math.ceil(rem)));
-  }
-
-  private fire(): void {
-    if (this.settled) return;
-    this.settled = true;
-    this.timedOut = true;
-    if (this.timer !== null) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    for (const hook of this.abortHooks) {
-      try {
-        hook();
-      } catch {
-        // ignore abort hook errors
-      }
-    }
-    this.rejectFn(new Error(`Test timeout of ${this.timeoutMs}ms exceeded`));
-  }
-
-  dispose(): void {
-    this.settled = true;
-    if (this.timer !== null) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-  }
-}
-
 export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunSummary> {
   const startedAt = performance.now();
   const cwd = resolve(cli.cwd ?? process.cwd());
@@ -699,6 +836,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     : [];
   let engine: NativeEngine | null = null;
   if (!cli.listOnly && matchedPrimaryNames.size > 0) {
+    const { MICROKERNEL_SOURCE } = await import("./injected-microkernel");
     const totalMemMb = Math.round(totalmem() / (1024 * 1024));
     const rendererLimit = Math.max(1, globalCap);
     engine = new NativeEngine({
@@ -716,25 +854,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
 
   let stopWebServers: (() => Promise<void>) | null = null;
   let peakActiveLeases = 0;
-  const idleSlots: WorkerSlot[] = [];
-  const teardownWorkerFixtures = async (slot: WorkerSlot): Promise<unknown[]> => {
-    const errs: unknown[] = [];
-    for (const entry of [...slot.workerFixtures.values()].reverse()) {
-      try {
-        await withBoundedTeardown(entry.teardown(), TEARDOWN_TIMEOUT_MS, "Worker fixture teardown");
-      } catch (e) {
-        errs.push(e);
-      }
-    }
-    slot.workerFixtures.clear();
-    slot.projectIdx = null;
-    return errs;
-  };
-  const closeWorkerSlot = async (slot: WorkerSlot): Promise<unknown[]> => {
-    const errs = await teardownWorkerFixtures(slot);
-    slot.port.close();
-    return errs;
-  };
+  const idleLanes: TerminableWorkerLane[] = [];
   let passed = 0;
   let failed = 0;
   let flaky = 0;
@@ -751,9 +871,14 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     for (let pIdx = 0; pIdx < activeProjects.length; pIdx++) {
       const proj = activeProjects[pIdx]!;
       const isRequiredDep = requiredDependencyNames.has(proj.name);
-      const col = isRequiredDep
-        ? await collectForProject(pIdx, proj, true)
-        : await collectForProject(pIdx, proj, false);
+      // Reuse primary collection instead of re-importing primary spec modules twice (`R3-P2-01`)!
+      const cachedPrimary = !isRequiredDep ? primaryCollectedByName.get(proj.name) : undefined;
+      const col = cachedPrimary
+        ? {
+            ...cachedPrimary,
+            units: cachedPrimary.units.map((u) => ({ ...u, projectIdx: pIdx })),
+          }
+        : await collectForProject(pIdx, proj, isRequiredDep);
       if (col.hasOnly) {
         sawOnly = true;
       }
@@ -842,30 +967,34 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       appendFileSync(failureYamlPath, yaml, "utf8");
     };
 
-    const createFreshSlot = (projectIdx: number): WorkerSlot => ({
-      port: engine!.openPort(),
-      projectIdx,
-      workerFixtures: new Map(),
-      quarantined: false,
-    });
+    const createFreshLane = async (projectIdx: number): Promise<TerminableWorkerLane> => {
+      const lane = new TerminableWorkerLane(engine!.engineId, defaultTimeout, projectIdx);
+      await lane.waitReady();
+      return lane;
+    };
 
-    const acquireSlotForProject = async (projectIdx: number): Promise<WorkerSlot> => {
-      const matchingIdx = idleSlots.findIndex((s) => s.projectIdx === projectIdx);
+    const acquireLaneForProject = async (projectIdx: number): Promise<TerminableWorkerLane> => {
+      const matchingIdx = idleLanes.findIndex((l) => !l.quarantined && l.projectIdx === projectIdx);
       if (matchingIdx !== -1) {
-        return idleSlots.splice(matchingIdx, 1)[0]!;
+        return idleLanes.splice(matchingIdx, 1)[0]!;
       }
-      const reused = idleSlots.pop();
+      const reused = idleLanes.pop();
       if (reused) {
+        if (reused.quarantined) {
+          reused.terminateHard();
+          return createFreshLane(projectIdx);
+        }
         if (reused.projectIdx !== null && reused.projectIdx !== projectIdx) {
-          const errs = await teardownWorkerFixtures(reused);
+          const errs = await reused.teardownWorkerFixtures(projectIdx);
           if (errs.length > 0) {
+            reused.terminateHard();
             throw errs[0];
           }
         }
         reused.projectIdx = projectIdx;
         return reused;
       }
-      return createFreshSlot(projectIdx);
+      return createFreshLane(projectIdx);
     };
 
     const failedProjectNames = new Set<string>();
@@ -969,17 +1098,20 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
               dispatched = true;
 
               void (async () => {
-                let slot = await acquireSlotForProject(cand.projectIdx);
-                const replaceQuarantinedSlot = async (): Promise<WorkerSlot> => {
-                  await closeWorkerSlot(slot).catch(() => {});
-                  slot = createFreshSlot(cand.projectIdx);
-                  return slot;
-                };
+                let lane: TerminableWorkerLane | null = null;
                 try {
-                  const stats = await executeWorkUnit(
+                  // Slot/lane acquisition is strictly INSIDE `try/finally` (`R3-P1-06`) so any
+                  // prior teardown error or port init failure settles wave accounting cleanly!
+                  lane = await acquireLaneForProject(cand.projectIdx);
+                  const replaceQuarantinedLane = async (): Promise<TerminableWorkerLane> => {
+                    lane?.terminateHard();
+                    lane = await createFreshLane(cand.projectIdx);
+                    return lane;
+                  };
+                  const stats = await executeWorkUnitInLanes(
                     cand,
-                    () => slot,
-                    replaceQuarantinedSlot,
+                    () => lane!,
+                    replaceQuarantinedLane,
                     cwd,
                     runId,
                     shardStr,
@@ -995,17 +1127,13 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
                   if (stats.failed > 0) {
                     failedProjectNames.add(cand.projectName);
                   }
-                  if (slot.quarantined) {
-                    const errs = await closeWorkerSlot(slot);
-                    if (errs.length > 0) {
-                      failed += 1;
-                      failedProjectNames.add(cand.projectName);
-                    }
+                  if (lane.quarantined) {
+                    lane.terminateHard();
                   } else {
-                    idleSlots.push(slot);
+                    idleLanes.push(lane);
                   }
                 } catch (err) {
-                  await closeWorkerSlot(slot).catch(() => {});
+                  lane?.terminateHard();
                   finishWave(err);
                 } finally {
                   activeTotal -= 1;
@@ -1026,8 +1154,8 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       });
     }
 
-    for (const slot of idleSlots.splice(0)) {
-      const errs = await closeWorkerSlot(slot);
+    for (const lane of idleLanes.splice(0)) {
+      const errs = await lane.shutdownGraceful();
       if (errs.length > 0) {
         failed += errs.length;
         for (const e of errs) {
@@ -1043,8 +1171,8 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     if (engine) {
       peakActiveLeases = Math.max(peakActiveLeases, engine.peakActiveLeases());
     }
-    for (const slot of idleSlots.splice(0)) {
-      await closeWorkerSlot(slot).catch(() => {});
+    for (const lane of idleLanes.splice(0)) {
+      lane.terminateHard();
     }
     engine?.shutdown();
     if (stopWebServers) {
@@ -1125,10 +1253,12 @@ function emitFlakyRejectedDiagnostic(
   });
 }
 
-async function executeWorkUnit(
+let nextSuiteScopeSeq = 1;
+
+async function executeWorkUnitInLanes(
   unit: WorkUnit,
-  getSlot: () => WorkerSlot,
-  replaceQuarantinedSlot: () => Promise<WorkerSlot>,
+  getLane: () => TerminableWorkerLane,
+  replaceQuarantinedLane: () => Promise<TerminableWorkerLane>,
   cwd: string,
   runId: string,
   shardStr: string,
@@ -1136,6 +1266,16 @@ async function executeWorkUnit(
   failOnFlaky: boolean,
   writeDiagnostic: (frame: Record<string, unknown>) => void,
 ): Promise<{ passed: number; failed: number; flaky: number; skipped: number }> {
+  const unitMeta: WorkUnitMeta = {
+    projectIdx: unit.projectIdx,
+    projectName: unit.projectName,
+    projectUse: unit.projectUse,
+    projectRetries: unit.projectRetries,
+    projectTimeout: unit.projectTimeout,
+    serialGroup: unit.serialGroup,
+    lockKey: unit.lockKey,
+  };
+
   if (unit.serialGroup) {
     for (let attempt = 1; attempt <= unit.projectRetries + 1; attempt++) {
       const isFinalAttempt = attempt === unit.projectRetries + 1;
@@ -1143,8 +1283,7 @@ async function executeWorkUnit(
       let attemptPassed = 0;
       let attemptSkipped = 0;
       let lastExecutedTest = unit.tests[0]!;
-      const beforeAllDone = new Set<SuiteNode>();
-      const afterAllPending: SuiteNode[] = [];
+      const scopeKey = `scope_${nextSuiteScopeSeq++}`;
 
       for (const t of unit.tests) {
         if (groupFailed) {
@@ -1152,21 +1291,30 @@ async function executeWorkUnit(
           continue;
         }
         lastExecutedTest = t;
-        const curSlot = getSlot();
-        const outcome = await executeSingleCase(
-          t,
-          unit,
-          curSlot,
-          cwd,
-          runId,
-          shardStr,
-          attempt,
-          isFinalAttempt,
-          expectTimeout,
-          beforeAllDone,
-          afterAllPending,
-          writeDiagnostic,
-        );
+        const curLane = getLane();
+        let outcome: "passed" | "failed" | "skipped";
+        try {
+          const res = await curLane.runCase({
+            unit: unitMeta,
+            file: t.file,
+            testId: t.id,
+            attempt,
+            isFinalAttempt,
+            expectTimeout,
+            cwd,
+            runId,
+            shardStr,
+            suiteScopeKey: scopeKey,
+            caseTimeoutMs: unit.projectTimeout,
+          });
+          for (const frame of res.diagnostics) {
+            writeDiagnostic(frame);
+          }
+          outcome = res.outcome;
+        } catch {
+          curLane.quarantined = true;
+          outcome = "failed";
+        }
         if (outcome === "passed") {
           attemptPassed += 1;
         } else if (outcome === "skipped") {
@@ -1174,13 +1322,13 @@ async function executeWorkUnit(
         } else {
           groupFailed = true;
         }
-        if (curSlot.quarantined && !isFinalAttempt) {
-          await replaceQuarantinedSlot();
+        if (curLane.quarantined && !isFinalAttempt) {
+          await replaceQuarantinedLane();
         }
       }
 
-      const afterAllErr = await runSuiteAfterAllHooks(
-        afterAllPending,
+      const afterAllErr = await getLane().finishSuiteScope(
+        scopeKey,
         unit.projectName,
         unit.projectTimeout,
       );
@@ -1210,8 +1358,8 @@ async function executeWorkUnit(
       if (isFinalAttempt) {
         return { passed: attemptPassed, failed: 1, flaky: 0, skipped: attemptSkipped };
       }
-      if (getSlot().quarantined) {
-        await replaceQuarantinedSlot();
+      if (getLane().quarantined) {
+        await replaceQuarantinedLane();
       }
     }
   }
@@ -1220,8 +1368,7 @@ async function executeWorkUnit(
   let failed = 0;
   let flaky = 0;
   let skipped = 0;
-  const beforeAllDone = new Set<SuiteNode>();
-  const afterAllPending: SuiteNode[] = [];
+  let scopeKey = `scope_${nextSuiteScopeSeq++}`;
 
   for (let tIdx = 0; tIdx < unit.tests.length; tIdx++) {
     const t = unit.tests[tIdx]!;
@@ -1235,26 +1382,37 @@ async function executeWorkUnit(
 
     for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
       const isFinal = attempt === maxRetries + 1;
-      if (getSlot().quarantined) {
-        await replaceQuarantinedSlot();
+      if (getLane().quarantined) {
+        await replaceQuarantinedLane();
+        scopeKey = `scope_${nextSuiteScopeSeq++}`;
       }
-      const curSlot = getSlot();
-      const outcome = await executeSingleCase(
-        t,
-        unit,
-        curSlot,
-        cwd,
-        runId,
-        shardStr,
-        attempt,
-        isFinal,
-        expectTimeout,
-        beforeAllDone,
-        afterAllPending,
-        writeDiagnostic,
-      );
-      if (curSlot.quarantined && (!isFinal || tIdx + 1 < unit.tests.length)) {
-        await replaceQuarantinedSlot();
+      const curLane = getLane();
+      let outcome: "passed" | "failed" | "skipped";
+      try {
+        const res = await curLane.runCase({
+          unit: unitMeta,
+          file: t.file,
+          testId: t.id,
+          attempt,
+          isFinalAttempt: isFinal,
+          expectTimeout,
+          cwd,
+          runId,
+          shardStr,
+          suiteScopeKey: scopeKey,
+          caseTimeoutMs: unit.projectTimeout,
+        });
+        for (const frame of res.diagnostics) {
+          writeDiagnostic(frame);
+        }
+        outcome = res.outcome;
+      } catch {
+        curLane.quarantined = true;
+        outcome = "failed";
+      }
+      if (curLane.quarantined && (!isFinal || tIdx + 1 < unit.tests.length)) {
+        await replaceQuarantinedLane();
+        scopeKey = `scope_${nextSuiteScopeSeq++}`;
       }
       if (outcome === "skipped") {
         skipped += 1;
@@ -1281,557 +1439,15 @@ async function executeWorkUnit(
     }
   }
 
-  const afterAllErr = await runSuiteAfterAllHooks(
-    afterAllPending,
+  const afterAllErr = await getLane().finishSuiteScope(
+    scopeKey,
     unit.projectName,
     unit.projectTimeout,
   );
   if (afterAllErr) {
     failed += 1;
-    const redacted = redactSensitiveNative(
-      afterAllErr instanceof Error ? afterAllErr.message : String(afterAllErr),
-    );
+    const redacted = redactSensitiveNative(afterAllErr);
     console.error(`  ✗ [${unit.projectName}] afterAll hook failed:\n    ${redacted}`);
   }
   return { passed, failed, flaky, skipped };
-}
-
-async function runSuiteAfterAllHooks(
-  suites: SuiteNode[],
-  projectName: string,
-  timeout: number,
-): Promise<unknown | null> {
-  let firstErr: unknown | null = null;
-  const dummyInfo: TestInfo = {
-    title: "afterAll",
-    titlePath: ["afterAll"],
-    file: "",
-    retry: 0,
-    project: { name: projectName },
-    timeout,
-    setTimeout(ms: number) {
-      dummyInfo.timeout = ms;
-    },
-  };
-  for (const s of [...suites].reverse()) {
-    for (const hook of s.afterAll) {
-      try {
-        await withBoundedTeardown(
-          Promise.resolve(hook({}, dummyInfo)),
-          TEARDOWN_TIMEOUT_MS,
-          "afterAll hook",
-        );
-      } catch (err) {
-        if (firstErr === null) firstErr = err;
-      }
-    }
-  }
-  return firstErr;
-}
-
-function instantiateCustomFixture(
-  name: string,
-  defFn: FixtureDefFn,
-  depBag: Record<string, any>,
-  testInfo: TestInfo,
-): Promise<{ value: any; teardown: () => Promise<void> }> {
-  let providedVal: any;
-  let calledUse = false;
-  let resumeAfterTest!: () => void;
-  let teardownResolve!: () => void;
-  let teardownReject!: (err: unknown) => void;
-  const teardownDone = new Promise<void>((res, rej) => {
-    teardownResolve = res;
-    teardownReject = rej;
-  });
-
-  return new Promise<{ value: any; teardown: () => Promise<void> }>((resolveSetup, rejectSetup) => {
-    const useFn = (val: any) => {
-      if (calledUse) {
-        throw new Error(`Fixture '${name}' called use() more than once`);
-      }
-      calledUse = true;
-      providedVal = val;
-      resolveSetup({
-        value: providedVal,
-        teardown: async () => {
-          resumeAfterTest();
-          await teardownDone;
-        },
-      });
-      return new Promise<void>((r) => {
-        resumeAfterTest = r;
-      });
-    };
-
-    Promise.resolve()
-      .then(() => defFn(depBag, useFn, testInfo))
-      .then(
-        () => {
-          if (!calledUse) {
-            rejectSetup(new Error(`Fixture '${name}' finished without calling use()`));
-          } else {
-            teardownResolve();
-          }
-        },
-        (err) => {
-          if (!calledUse) {
-            rejectSetup(err);
-          } else {
-            teardownReject(err);
-          }
-        },
-      );
-  });
-}
-
-async function executeSingleCase(
-  t: CollectedTest,
-  unit: WorkUnit,
-  slot: WorkerSlot,
-  cwd: string,
-  runId: string,
-  shardStr: string,
-  attempt: number,
-  isFinalAttempt: boolean,
-  expectTimeout: number,
-  beforeAllDone: Set<SuiteNode>,
-  afterAllPending: SuiteNode[],
-  writeDiagnostic: (frame: Record<string, unknown>) => void,
-): Promise<"passed" | "failed" | "skipped"> {
-  if (t.skip) {
-    return "skipped";
-  }
-
-  const port = slot.port;
-  let mergedUse: UseOptions = { ...unit.projectUse };
-  let caseTimeout = unit.projectTimeout;
-  for (const s of t.suiteChain) {
-    for (const u of s.useOverrides) {
-      mergedUse = { ...mergedUse, ...u };
-    }
-    if (s.timeout !== undefined) {
-      caseTimeout = s.timeout;
-    }
-  }
-
-  const deadlineCtrl = new AttemptDeadlineController(caseTimeout);
-  const testInfo: TestInfo = {
-    title: t.title,
-    titlePath: t.titlePath,
-    file: t.file,
-    retry: attempt - 1,
-    project: { name: unit.projectName },
-    timeout: caseTimeout,
-    setTimeout(ms: number) {
-      testInfo.timeout = ms;
-      deadlineCtrl.reschedule(ms);
-    },
-  };
-
-  const teardowns: Array<() => Promise<void>> = [];
-  const resolvedFixtures: Record<string, any> = {};
-  const holder: { page: Page | null; context: BrowserContext | null } = {
-    page: null,
-    context: null,
-  };
-
-  // Every test attempt leases an exclusive isolated `BrowserContext` (`P0-01`).
-  const ensureContextAndPage = async (): Promise<{ context: BrowserContext; page: Page }> => {
-    if (holder.context && holder.page) {
-      return { context: holder.context, page: holder.page };
-    }
-    const { value: lease } = await port.requestJson<{
-      slotId: number;
-      slotGen: number;
-      pageId: number;
-      browserContextId: string;
-      eventSeq: number;
-    }>({
-      opcode: Opcode.OpCtxLease,
-      timeoutMs: testInfo.timeout,
-      body: {
-        viewport_width: mergedUse.viewport === null ? 1280 : (mergedUse.viewport?.width ?? 1280),
-        viewport_height: mergedUse.viewport === null ? 720 : (mergedUse.viewport?.height ?? 720),
-        device_scale_factor: mergedUse.deviceScaleFactor ?? 1,
-        is_mobile: Boolean(mergedUse.isMobile),
-        has_touch: Boolean(mergedUse.hasTouch),
-        user_agent: mergedUse.userAgent ?? null,
-        timezone_id: mergedUse.timezoneId ?? null,
-        offline: Boolean(mergedUse.offline),
-        extra_http_headers: mergedUse.extraHTTPHeaders ?? null,
-        http_credentials: mergedUse.httpCredentials
-          ? [mergedUse.httpCredentials.username, mergedUse.httpCredentials.password]
-          : null,
-      },
-    });
-
-    const ctx = new BrowserContext(
-      port,
-      lease.browserContextId,
-      lease.slotId,
-      lease.slotGen,
-      mergedUse,
-    );
-    const page = new Page({
-      port,
-      context: ctx,
-      slotId: lease.slotId,
-      slotGen: lease.slotGen,
-      initialEventSeq: lease.eventSeq,
-      useOptions: mergedUse,
-      defaultTimeoutMs: testInfo.timeout,
-      expectTimeoutMs: expectTimeout,
-    });
-    ctx._attachPrimaryPage(page);
-    holder.context = ctx;
-    holder.page = page;
-
-    // On attempt timeout, immediately release the browser slot so ongoing DOM/nav calls abort (`P1-13`)!
-    deadlineCtrl.onAbort(() => {
-      void ctx.close().catch(() => {});
-    });
-
-    teardowns.push(async () => {
-      const routeErr = await page._drainActiveRoutes(2_000);
-      await ctx.close();
-      if (routeErr) {
-        throw routeErr;
-      }
-    });
-    return { context: ctx, page };
-  };
-
-  const getFixtureScope = (name: string): "test" | "worker" | null => {
-    if (name in t.fixtures) {
-      return t.fixtures[name]!.scope;
-    }
-    if (name === "page" || name === "context" || name === "request") {
-      return "test";
-    }
-    return null;
-  };
-
-  const resolveFixture = async (
-    name: string,
-    stack = new Set<string>(),
-    requiringScope: "test" | "worker" = "test",
-  ): Promise<any> => {
-    // Validate dependency scope BEFORE checking previously cached values (`R2-P1-08`)!
-    const targetScope = getFixtureScope(name);
-    if (requiringScope === "worker" && targetScope === "test") {
-      throw new Error(`Worker-scoped fixture cannot depend on test-scoped fixture '${name}'`);
-    }
-
-    if (name in resolvedFixtures) {
-      return resolvedFixtures[name];
-    }
-    if (stack.has(name)) {
-      throw new Error(`Circular fixture dependency involving '${name}'`);
-    }
-    stack.add(name);
-
-    if (name in t.fixtures) {
-      const regDef = t.fixtures[name]!;
-      const { defId, fn: defFn, scope } = regDef;
-      if (scope === "worker" && slot.workerFixtures.has(defId)) {
-        const val = slot.workerFixtures.get(defId)!.value;
-        resolvedFixtures[name] = val;
-        return val;
-      }
-
-      const deps = extractFixtureNames(defFn);
-      const depBag: Record<string, any> = {};
-      for (const d of deps) {
-        depBag[d] = await resolveFixture(d, new Set(stack), scope);
-      }
-
-      const created = await instantiateCustomFixture(name, defFn, depBag, testInfo);
-      resolvedFixtures[name] = created.value;
-      if (scope === "worker") {
-        slot.workerFixtures.set(defId, created);
-      } else {
-        teardowns.push(created.teardown);
-      }
-      return created.value;
-    }
-
-    if (requiringScope === "worker") {
-      throw new Error(
-        `Worker-scoped fixture cannot depend on test-scoped builtin fixture '${name}'`,
-      );
-    }
-
-    if (name === "page") {
-      const { page } = await ensureContextAndPage();
-      resolvedFixtures.page = page;
-      return page;
-    }
-    if (name === "context") {
-      const { context } = await ensureContextAndPage();
-      resolvedFixtures.context = context;
-      return context;
-    }
-    if (name === "request") {
-      const reqCtx = new APIRequestContext({
-        baseURL: mergedUse.baseURL,
-        extraHTTPHeaders: mergedUse.extraHTTPHeaders,
-        cookieBridge: null,
-      });
-      resolvedFixtures.request = reqCtx;
-      teardowns.push(async () => {
-        await reqCtx.dispose();
-      });
-      return reqCtx;
-    }
-
-    return undefined;
-  };
-
-  const prepareFixturesForFn = async (fn: (...args: any[]) => unknown) => {
-    for (const fname of extractFixtureNames(fn)) {
-      await resolveFixture(fname);
-    }
-  };
-
-  const startedCase = performance.now();
-  let enteredTestLifecycle = false;
-  let bodySettled = false;
-  let primaryError: unknown = undefined;
-  let softErrors: Error[] = [];
-  const cleanupErrors: unknown[] = [];
-
-  // Capture ARIA evidence BEFORE closing `holder.page` if primary execution failed
-  let capturedAriaNodes: string[] = [];
-  let capturedAriaState: "captured" | "unavailable" = "unavailable";
-  let capturedAriaReason: "ax_timeout" | "page_closed" | "target_crashed" | undefined =
-    "page_closed";
-  let capturedPageUrl = "about:blank";
-
-  const snapshotAriaBeforeClose = async (errMsg: string) => {
-    const p = holder.page;
-    capturedPageUrl = p?.url() ?? "about:blank";
-    if (errMsg.includes("TargetCrashedError")) {
-      capturedAriaState = "unavailable";
-      capturedAriaReason = "target_crashed";
-      return;
-    }
-    if (p && !p.isClosed() && !deadlineCtrl.timedOut) {
-      try {
-        const { value: snapRes } = await port.requestJson<{ result?: { value?: string[] } }>({
-          opcode: Opcode.OpLocatorQuery,
-          slotId: p.slotId,
-          slotGen: p.slotGen,
-          timeoutMs: 50,
-          body: {
-            expression: "__pw.captureAriaNodes(null, 3)",
-            isolated: true,
-            returnByValue: true,
-          },
-        });
-        capturedAriaNodes = snapRes.result?.value ?? [];
-        capturedAriaState = "captured";
-        capturedAriaReason = undefined;
-      } catch (snapErr) {
-        const sm = snapErr instanceof Error ? snapErr.message : String(snapErr);
-        capturedAriaState = "unavailable";
-        capturedAriaReason = sm.includes("TargetCrashedError")
-          ? "target_crashed"
-          : sm.includes("closed")
-            ? "page_closed"
-            : "ax_timeout";
-      }
-    } else if (deadlineCtrl.timedOut) {
-      capturedAriaState = "unavailable";
-      capturedAriaReason = "ax_timeout";
-    }
-  };
-
-  await runWithRuntimeTestInfo(testInfo, async () => {
-    const newlyEnteredBeforeAll: SuiteNode[] = [];
-    let beforeAllFailed = false;
-    const collected = await withSoftErrorCollector(async () => {
-      try {
-        const mainFlow = (async () => {
-          for (const s of t.suiteChain) {
-            if (!beforeAllDone.has(s)) {
-              newlyEnteredBeforeAll.push(s);
-              try {
-                for (const hook of s.beforeAll) {
-                  await prepareFixturesForFn(hook);
-                  await hook(resolvedFixtures, testInfo);
-                }
-                // Mark `beforeAllDone` ONLY AFTER all `s.beforeAll` hooks succeed (`R2-P1-07`)!
-                beforeAllDone.add(s);
-                afterAllPending.push(s);
-                newlyEnteredBeforeAll.pop();
-              } catch (baErr) {
-                beforeAllFailed = true;
-                throw baErr;
-              }
-            }
-          }
-          enteredTestLifecycle = true;
-          for (const s of t.suiteChain) {
-            for (const hook of s.beforeEach) {
-              await prepareFixturesForFn(hook);
-              await hook(resolvedFixtures, testInfo);
-            }
-          }
-          await prepareFixturesForFn(t.fn);
-          await t.fn(resolvedFixtures, testInfo);
-        })();
-
-        void mainFlow.then(
-          () => {
-            bodySettled = true;
-          },
-          () => {
-            bodySettled = true;
-          },
-        );
-
-        await Promise.race([mainFlow, deadlineCtrl.promise]);
-      } finally {
-        deadlineCtrl.dispose();
-      }
-    });
-
-    primaryError = collected.error;
-    softErrors = collected.softErrors;
-
-    if (beforeAllFailed) {
-      // Invalidate worker slot fixture graph and unwind partial suite setup so retries start clean (`R2-P1-07`)!
-      slot.quarantined = true;
-      if (newlyEnteredBeforeAll.length > 0) {
-        await runSuiteAfterAllHooks(newlyEnteredBeforeAll, unit.projectName, unit.projectTimeout);
-      }
-    }
-
-    const preTeardownErr =
-      (primaryError instanceof TestSkippedSignal ? undefined : primaryError) ?? softErrors[0];
-    if (preTeardownErr && isFinalAttempt) {
-      const m = preTeardownErr instanceof Error ? preTeardownErr.message : String(preTeardownErr);
-      await snapshotAriaBeforeClose(m);
-    }
-
-    // ALWAYS run `afterEach` hooks with a bounded deadline (`P1-12` & `R2-P1-06`)!
-    if (enteredTestLifecycle) {
-      for (const s of [...t.suiteChain].reverse()) {
-        for (const hook of s.afterEach) {
-          try {
-            await withBoundedTeardown(
-              (async () => {
-                await prepareFixturesForFn(hook);
-                await hook(resolvedFixtures, testInfo);
-              })(),
-              TEARDOWN_TIMEOUT_MS,
-              "afterEach hook",
-            );
-          } catch (aeErr) {
-            cleanupErrors.push(aeErr);
-            if (aeErr instanceof Error && aeErr.message.includes("timed out after")) {
-              slot.quarantined = true;
-            }
-          }
-        }
-      }
-    }
-
-    // ALWAYS run fixture teardowns with a bounded deadline (`P1-12` & `R2-P1-06`)!
-    for (const td of [...teardowns].reverse()) {
-      try {
-        await withBoundedTeardown(td(), TEARDOWN_TIMEOUT_MS, "Fixture teardown");
-      } catch (tdErr) {
-        cleanupErrors.push(tdErr);
-        if (tdErr instanceof Error && tdErr.message.includes("timed out after")) {
-          slot.quarantined = true;
-        }
-      }
-    }
-
-    // If the test body remained non-cooperatively pending after timeout, quarantine this WorkerSlot (`P1-13`)!
-    if (!bodySettled) {
-      slot.quarantined = true;
-    }
-  });
-
-  if (
-    primaryError instanceof TestSkippedSignal &&
-    softErrors.length === 0 &&
-    cleanupErrors.length === 0
-  ) {
-    testInfo.status = "skipped";
-    return "skipped";
-  }
-
-  const finalError =
-    (primaryError instanceof TestSkippedSignal ? undefined : primaryError) ??
-    softErrors[0] ??
-    cleanupErrors[0];
-
-  if (!finalError) {
-    testInfo.status = "passed";
-    console.log(
-      `  ✓ [${unit.projectName}] ${relative(cwd, t.file)} › ${t.titlePath.join(" › ")} (${Math.round(performance.now() - startedCase)}ms)`,
-    );
-    return "passed";
-  }
-
-  testInfo.status = deadlineCtrl.timedOut ? "timedOut" : "failed";
-  const rawMsg = finalError instanceof Error ? finalError.message : String(finalError);
-  const safeMsg = redactSensitiveNative(rawMsg);
-  const waitedMs = Math.round(performance.now() - startedCase);
-
-  if (isFinalAttempt) {
-    console.error(
-      `  ✗ [${unit.projectName}] ${relative(cwd, t.file)} › ${t.titlePath.join(" › ")} (${waitedMs}ms)\n    ${safeMsg}`,
-    );
-
-    if (capturedPageUrl === "about:blank" && holder.page) {
-      capturedPageUrl = holder.page.url();
-    }
-
-    writeDiagnostic({
-      schema_version: 1,
-      run_id: runId,
-      project_idx: unit.projectIdx,
-      project_name: unit.projectName,
-      shard: shardStr,
-      test_uid: t.id,
-      attempt,
-      is_final_attempt: isFinalAttempt,
-      status: "failed",
-      truncated: false,
-      location: relative(cwd, t.file),
-      test_title: t.titlePath.join(" > "),
-      waited_ms: waitedMs,
-      failed_op: "test",
-      error_code: rawMsg.includes("TargetCrashedError")
-        ? "TARGET_CRASHED"
-        : rawMsg.includes("StrictModeViolationError")
-          ? "STRICT_MODE_VIOLATION"
-          : deadlineCtrl.timedOut || rawMsg.includes("timed out") || rawMsg.includes("timeout")
-            ? "TIMEOUT"
-            : "ASSERTION_FAILED",
-      page_url: capturedPageUrl,
-      untrusted_evidence: {
-        correlated_events: [
-          {
-            dt_ms: 0,
-            kind: "failure_message",
-            summary: safeMsg.slice(0, 240),
-          },
-        ],
-        aria_snapshot: {
-          state: capturedAriaState,
-          scope: "main (depth<=3)",
-          ...(capturedAriaReason ? { reason: capturedAriaReason } : {}),
-          nodes: capturedAriaNodes,
-        },
-      },
-    });
-  }
-
-  return "failed";
 }

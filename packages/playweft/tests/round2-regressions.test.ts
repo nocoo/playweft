@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect as bunExpect, test as bunTest } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect as pwExpect } from "../src/expect.ts";
@@ -10,6 +10,8 @@ import { CookieJar } from "../src/network.ts";
 import { BrowserContext, Page } from "../src/page.ts";
 import { Opcode } from "../src/protocol.ts";
 import { runPlayweftSuite } from "../src/runner.ts";
+import { collectTestsFromFile } from "../src/test-api.ts";
+import { createWorkerLaneHandler, type LaneResponse } from "../src/worker-lane.ts";
 
 let server: ReturnType<typeof Bun.serve>;
 let origin = "";
@@ -29,6 +31,12 @@ beforeAll(() => {
             "cache-control": "public, max-age=3600, immutable",
           },
         });
+      }
+      if (u.pathname === "/set-cookie-inproc") {
+        const headers = new Headers({ "content-type": "text/plain" });
+        headers.append("set-cookie", "inproc_a=val1; Path=/; HttpOnly; SameSite=Lax; Max-Age=60");
+        headers.append("set-cookie", "inproc_del=gone; Path=/; Max-Age=0");
+        return new Response(req.headers.get("cookie") ?? "", { headers });
       }
       if (u.pathname === "/page-cache-host") {
         return new Response("<!doctype html><html><body><h1>Cache Host</h1></body></html>", {
@@ -190,8 +198,32 @@ describe("Round 2 Review Regressions (R2-P0-01..R2-P3-02)", () => {
         });
         bunExpect(thirdProbe.stored).toBeNull();
         bunExpect(thirdProbe.hit).toBe(2);
+        // Also verify secondary popup page with continuing timer-driven storage writes is completely destroyed (`R3-P0-01`)!
+        await l3.page.evaluate(() => {
+          const pop = window.open("/page-cache-host", "_blank");
+          if (pop) {
+            pop.addEventListener("load", () => {
+              pop.localStorage.setItem("popup_leak", "from_popup");
+              pop.setInterval(() => {
+                try {
+                  pop.localStorage.setItem("popup_leak", "from_popup_timer");
+                } catch {
+                  // ignore
+                }
+              }, 2);
+            });
+          }
+        });
+        await Bun.sleep(40);
         await l3.ctx.close();
         l3.port.close();
+
+        const l4 = await leaseDirectPage(engine);
+        await l4.page.goto(`${origin}/page-cache-host`);
+        const popupStored = await l4.page.evaluate(() => localStorage.getItem("popup_leak"));
+        bunExpect(popupStored).toBeNull();
+        await l4.ctx.close();
+        l4.port.close();
       } finally {
         engine.shutdown();
       }
@@ -250,28 +282,45 @@ describe("Round 2 Review Regressions (R2-P0-01..R2-P3-02)", () => {
       // Setting `Domain=github.io` from `https://alice.github.io/app` is a cross-registrable PSL suffix:
       // RFC 6265 §5.3 step 5 rejects non-identical PSL `Domain`, and even if `Domain` equals the host
       // itself it becomes host-only — never readable by `https://bob.github.io/`!
+      // 1. Full PSL enforcement (`tldts` ICANN + Private): each suffix MUST originate from a hostname
+      //    beneath that exact suffix (`R3-P0-02`)!
       const now = Date.now();
       jar.applySetCookies(
         new URL("https://alice.github.io/app"),
-        [
-          "psl_gh=leak1; Domain=github.io; Path=/",
-          "psl_uk=leak2; Domain=co.uk; Path=/",
-          "psl_tld=leak3; Domain=com; Path=/",
-          "psl_us=leak4; Domain=pvt.k12.ma.us; Path=/",
-          "valid_sub=ok1; Domain=alice.github.io; Path=/",
-        ],
+        ["psl_gh=leak1; Domain=github.io; Path=/", "valid_sub=ok1; Domain=alice.github.io; Path=/"],
+        now,
+      );
+      jar.applySetCookies(
+        new URL("https://shop.co.id/app"),
+        ["psl_id=leak2; Domain=co.id; Path=/"],
+        now,
+      );
+      jar.applySetCookies(
+        new URL("https://site.co.uk/app"),
+        ["psl_uk=leak3; Domain=co.uk; Path=/"],
+        now,
+      );
+      jar.applySetCookies(
+        new URL("https://site.com/app"),
+        ["psl_tld=leak4; Domain=com; Path=/"],
+        now,
+      );
+      jar.applySetCookies(
+        new URL("https://school.pvt.k12.ma.us/app"),
+        ["psl_us=leak5; Domain=pvt.k12.ma.us; Path=/"],
         now,
       );
 
       bunExpect(jar.getCookieHeader(new URL("https://bob.github.io/app"), now)).toBe("");
-      bunExpect(jar.getCookieHeader(new URL("https://other.co.uk/"), now)).toBe("");
-      bunExpect(jar.getCookieHeader(new URL("https://example.com/"), now)).toBe("");
-      bunExpect(jar.getCookieHeader(new URL("https://school.pvt.k12.ma.us/"), now)).toBe("");
+      bunExpect(jar.getCookieHeader(new URL("https://other.co.id/app"), now)).toBe("");
+      bunExpect(jar.getCookieHeader(new URL("https://other.co.uk/app"), now)).toBe("");
+      bunExpect(jar.getCookieHeader(new URL("https://example.com/app"), now)).toBe("");
+      bunExpect(jar.getCookieHeader(new URL("https://other.pvt.k12.ma.us/app"), now)).toBe("");
       bunExpect(jar.getCookieHeader(new URL("https://sub.alice.github.io/app"), now)).toBe(
         "valid_sub=ok1",
       );
 
-      // 2. CHIPS `Partitioned` cookie isolation across top-level sites
+      // 2. CHIPS `Partitioned` cookie isolation AND partition-scoped deletion (`R3-P2-05`)
       const topA = new URL("https://shop-a.example/checkout");
       const topB = new URL("https://shop-b.example/checkout");
       const embeddedCdn = new URL("https://embed.cdn-provider.example/widget");
@@ -285,24 +334,42 @@ describe("Round 2 Review Regressions (R2-P0-01..R2-P3-02)", () => {
       );
       bunExpect(jar.getCookieHeader(embeddedCdn, now, topA)).toBe("");
 
-      // Valid `Secure; Partitioned` cookie under `topA`
+      // Set identically named cookies in `topA`, `topB`, and unpartitioned
       jar.applySetCookies(
         embeddedCdn,
         ["__Host-chip=tenantA; Secure; Path=/; SameSite=None; Partitioned"],
         now,
         topA,
       );
-      bunExpect(jar.getCookieHeader(embeddedCdn, now, topA)).toBe("__Host-chip=tenantA");
-      // Must NOT be sent under `topB` or top-level unpartitioned navigation!
-      bunExpect(jar.getCookieHeader(embeddedCdn, now, topB)).toBe("");
-      bunExpect(jar.getCookieHeader(embeddedCdn, now)).toBe("");
+      jar.applySetCookies(
+        embeddedCdn,
+        ["__Host-chip=tenantB; Secure; Path=/; SameSite=None; Partitioned"],
+        now,
+        topB,
+      );
+      jar.applySetCookies(embeddedCdn, ["__Host-chip=unpart; Secure; Path=/; SameSite=None"], now);
+      bunExpect(jar.getCookieHeader(embeddedCdn, now, topA)).toContain("__Host-chip=tenantA");
+      bunExpect(jar.getCookieHeader(embeddedCdn, now, topB)).toContain("__Host-chip=tenantB");
+      bunExpect(jar.getCookieHeader(embeddedCdn, now, topB)).not.toContain("__Host-chip=tenantA");
+      bunExpect(jar.getCookieHeader(embeddedCdn, now)).toBe("__Host-chip=unpart");
+
+      // Expiring `__Host-chip` in `topA` MUST NOT delete `topB` or the unpartitioned cookie (`R3-P2-05`)!
+      jar.applySetCookies(
+        embeddedCdn,
+        ["__Host-chip=; Secure; Path=/; SameSite=None; Partitioned; Max-Age=0"],
+        now,
+        topA,
+      );
+      bunExpect(jar.getCookieHeader(embeddedCdn, now, topA)).not.toContain("__Host-chip=tenantA");
+      bunExpect(jar.getCookieHeader(embeddedCdn, now, topB)).toContain("__Host-chip=tenantB");
+      bunExpect(jar.getCookieHeader(embeddedCdn, now)).toBe("__Host-chip=unpart");
     },
   );
 
   bunTest(
     "R2-P1-01 & R2-P2-07: >32 MiB multi-byte UTF-8 request succeeds via chunked upload, >256 MiB fails fast, and quoted JSON credentials redact cleanly",
     async () => {
-      // Quoted JSON / YAML redaction (`R2-P2-07`)
+      // Quoted JSON AND YAML unquoted-key + quoted-value redaction (`R2-P2-07` & `R3-P2-06`)
       const dirtyJson = JSON.stringify({
         headers: {
           Authorization: "Bearer super_secret_jwt_123",
@@ -322,27 +389,50 @@ describe("Round 2 Review Regressions (R2-P0-01..R2-P3-02)", () => {
       bunExpect(redacted).toContain("keep-me");
       bunExpect(redacted).toContain("[REDACTED]");
 
-      // >32 MiB (`33,554,433`+ UTF-8 bytes with 4-byte emoji code points) over `PortClient`
-      const engine = new NativeEngine({
-        lazy_browser: true,
-        queue_cap_frames: 4,
-        inflight_cap: 2,
-      });
-      const port = engine.openPort();
-      try {
-        // `"😀".repeat(8_400_000)` is 33,600,000 UTF-8 bytes (> 32 MiB!)
-        const hugeEmoji = "😀".repeat(8_400_000);
-        const bodyObj = { tag: "utf8-33mb", text: hugeEmoji };
-        const encoded = new TextEncoder().encode(JSON.stringify(bodyObj));
-        bunExpect(encoded.byteLength).toBeGreaterThan(32 * 1024 * 1024 + 1);
+      const dirtyYaml = "Cookie: \"sid=yaml_private_val\"\nAuthorization: 'Bearer yaml_tok_888'\n";
+      const redactedYaml = redactSensitiveNative(dirtyYaml);
+      bunExpect(redactedYaml).not.toContain("yaml_private_val");
+      bunExpect(redactedYaml).not.toContain("yaml_tok_888");
+      bunExpect(redactedYaml).toContain("[REDACTED]");
 
-        // `OpCancel` on non-existent target reqId completes after full chunk reassembly & admission!
-        const { value } = await port.requestJson<{ cancelled: boolean }>({
-          opcode: Opcode.OpCancel,
-          timeoutMs: 15_000,
-          body: { reqId: 999_999, pad: hugeEmoji },
-        });
-        bunExpect(typeof value.cancelled).toBe("boolean");
+      // Real >32 MiB (`33,554,433`+ UTF-8 bytes) `OpEval` returning length & sentinels (`R3-P1-01`),
+      // PLUS oversized `OpCancel` rejected with `ERR_PROTOCOL`!
+      const engine = new NativeEngine({
+        renderer_limit: 1,
+        warm_target: 1,
+        microkernel_source: MICROKERNEL_SOURCE,
+      });
+      try {
+        const { port, ctx, page } = await leaseDirectPage(engine);
+        const hugeEmoji = `A${"😀".repeat(8_400_000)}Z`;
+        bunExpect(new TextEncoder().encode(hugeEmoji).byteLength).toBeGreaterThan(
+          32 * 1024 * 1024 + 1,
+        );
+
+        const evalRes = await page.evaluate(
+          (s: string) => ({
+            len: s.length,
+            head: s.slice(0, 3),
+            tail: s.slice(-3),
+          }),
+          hugeEmoji,
+        );
+        bunExpect(evalRes.len).toBe(hugeEmoji.length);
+        bunExpect(evalRes.head).toBe("A😀");
+        bunExpect(evalRes.tail).toBe("😀Z");
+
+        // Oversized chunked `OpCancel` (>16 MiB control limit) must be rejected (`R3-P1-01`)!
+        let cancelBigErr: Error | null = null;
+        try {
+          await port.requestJson({
+            opcode: Opcode.OpCancel,
+            timeoutMs: 5_000,
+            body: { targetReqId: 999_999, pad: "x".repeat(17 * 1024 * 1024) },
+          });
+        } catch (err) {
+          cancelBigErr = err as Error;
+        }
+        bunExpect(cancelBigErr).not.toBeNull();
 
         // `> 256 MiB` (`268,435,457` B) must reject immediately without hanging in backpressure
         const tooLarge = new Uint8Array(256 * 1024 * 1024 + 1);
@@ -358,8 +448,9 @@ describe("Round 2 Review Regressions (R2-P0-01..R2-P3-02)", () => {
         }
         bunExpect(oversizeErr).not.toBeNull();
         bunExpect(oversizeErr!.message).toMatch(/256 MiB|Oversize|exceeds/i);
-      } finally {
+        await ctx.close();
         port.close();
+      } finally {
         engine.shutdown();
       }
     },
@@ -451,18 +542,25 @@ test.describe("broken setup", () => {
         bunExpect(sumA.passed).toBe(0);
         bunExpect(sumA.failed).toBe(1);
 
-        // Sub-case B: non-cooperative timeout on test 1 attempt 1 quarantines slot, retries test 1 on replacement slot (passing!), AND still executes test 2!
+        // Sub-case B (`R3-P1-07`): non-cooperative timeout on attempt 1 schedules a post-timeout disk
+        // corruption write at 260ms; real `worker.terminate()` MUST kill attempt 1's Bun Worker isolate
+        // BEFORE 260ms so retry attempt 2 sees ZERO corruption, passes, AND test 2 still runs!
+        const poisonFile = join(dir, "poison.flag");
         writeFileSync(
           join(dir, "timeout-recover.spec.ts"),
-          `import { test, expect } from ${JSON.stringify(join(import.meta.dir, "../src/index.ts"))};
-let t1Attempts = 0;
+          `import { existsSync, writeFileSync } from "node:fs";
+import { test, expect } from ${JSON.stringify(join(import.meta.dir, "../src/index.ts"))};
 test.describe("ordered recovery", () => {
-  test("first test hangs on attempt 1 then passes on retry", async () => {
-    t1Attempts += 1;
-    if (t1Attempts === 1) {
+  test("first test hangs on attempt 1 then passes on retry without abandoned-timer corruption", async ({}, testInfo) => {
+    if (testInfo.retry === 0) {
+      setTimeout(() => {
+        writeFileSync(${JSON.stringify(poisonFile)}, "CORRUPTED_BY_ATTEMPT_1");
+      }, 260);
       await new Promise(() => {});
     }
-    expect(t1Attempts).toBe(2);
+    await Bun.sleep(150);
+    expect(existsSync(${JSON.stringify(poisonFile)})).toBe(false);
+    expect(testInfo.retry).toBe(1);
   });
   test("second test still runs and passes", async ({ page }) => {
     await page.setContent("<h1>Still Alive</h1>");
@@ -481,6 +579,7 @@ test.describe("ordered recovery", () => {
         bunExpect(sumB.flaky).toBe(1);
         bunExpect(sumB.failed).toBe(0);
         bunExpect(sumB.passed + sumB.failed + sumB.skipped).toBe(2);
+        bunExpect(existsSync(poisonFile)).toBe(false);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -505,41 +604,42 @@ test.describe("ordered recovery", () => {
   ],
 };\n`,
         );
-        writeFileSync(join(dir, "state.ts"), `export const events: string[] = [];\n`);
+        const eventsFile = join(dir, "events.log");
         writeFileSync(
           join(dir, "auth.setup.ts"),
-          `import { test, expect } from ${JSON.stringify(indexEntry)};
-import { events } from "./state.ts";
+          `import { appendFileSync } from "node:fs";
+import { test, expect } from ${JSON.stringify(indexEntry)};
 test("seed auth", async () => {
-  events.push("setup-ran");
-  expect(events.length).toBeGreaterThan(0);
+  appendFileSync(${JSON.stringify(eventsFile)}, "setup-ran\\n");
+  expect(true).toBe(true);
 });\n`,
         );
         writeFileSync(
           join(dir, "first.ui.spec.ts"),
-          `import { test as base, expect } from ${JSON.stringify(indexEntry)};
-import { events } from "./state.ts";
+          `import { appendFileSync, readFileSync } from "node:fs";
+import { test as base, expect } from ${JSON.stringify(indexEntry)};
 
 const testA = base.extend<{}, { sharedToken: string }>({
   sharedToken: [async ({}, use, info) => {
     const val = "defA:" + info.project.name;
-    events.push("init:" + val);
+    appendFileSync(${JSON.stringify(eventsFile)}, "init:" + val + "\\n");
     await use(val);
-    events.push("teardown:" + val);
+    appendFileSync(${JSON.stringify(eventsFile)}, "teardown:" + val + "\\n");
   }, { scope: "worker" }],
 });
 
 const testB = base.extend<{}, { sharedToken: string }>({
   sharedToken: [async ({}, use, info) => {
     const val = "defB:" + info.project.name;
-    events.push("init:" + val);
+    appendFileSync(${JSON.stringify(eventsFile)}, "init:" + val + "\\n");
     await use(val);
-    events.push("teardown:" + val);
+    appendFileSync(${JSON.stringify(eventsFile)}, "teardown:" + val + "\\n");
   }, { scope: "worker" }],
 });
 
 testA("alpha/beta defA check", async ({ sharedToken }, info) => {
-  expect(events[0]).toBe("setup-ran");
+  const lines = readFileSync(${JSON.stringify(eventsFile)}, "utf8").trim().split("\\n");
+  expect(lines[0]).toBe("setup-ran");
   expect(sharedToken).toBe("defA:" + info.project.name);
 });
 
@@ -549,10 +649,11 @@ testB("alpha/beta defB check", async ({ sharedToken }, info) => {
         );
         writeFileSync(
           join(dir, "second.ui.spec.ts"),
-          `import { test, expect } from ${JSON.stringify(indexEntry)};
-import { events } from "./state.ts";
+          `import { readFileSync } from "node:fs";
+import { test, expect } from ${JSON.stringify(indexEntry)};
 test("shard 2 target", async () => {
-  expect(events).toContain("setup-ran");
+  const lines = readFileSync(${JSON.stringify(eventsFile)}, "utf8").trim().split("\\n");
+  expect(lines).toContain("setup-ran");
 });\n`,
         );
 
@@ -566,18 +667,17 @@ test("shard 2 target", async () => {
         bunExpect(sum1.passed).toBe(5); // 1 setup + 2 projects x 2 tests
 
         // 2. Sharding `--shard=2/2` where `auth.setup.ts` alone would fall in shard 1 MUST still run `setup` before `second.ui.spec.ts`!
-        const stateMod = (await import(join(dir, "state.ts"))) as { events: string[] };
-        stateMod.events.length = 0;
+        rmSync(eventsFile, { force: true });
         const sum2 = await runPlayweftSuite({
           cwd: dir,
           shard: { index: 2, total: 2 },
         });
         bunExpect(sum2.failed).toBe(0);
         bunExpect(sum2.passed).toBe(3); // 1 setup + 2 projects x 1 sharded file
-        bunExpect(stateMod.events[0]).toBe("setup-ran");
+        bunExpect(readFileSync(eventsFile, "utf8").trim().split("\n")[0]).toBe("setup-ran");
 
         // 3. A `--grep` matching zero primary tests must NOT run `setup` and must fail with `No tests found`!
-        stateMod.events.length = 0;
+        rmSync(eventsFile, { force: true });
         let emptyErr: Error | null = null;
         try {
           await runPlayweftSuite({
@@ -589,7 +689,7 @@ test("shard 2 target", async () => {
         }
         bunExpect(emptyErr).not.toBeNull();
         bunExpect(emptyErr!.message).toContain("No tests found");
-        bunExpect(stateMod.events).toHaveLength(0);
+        bunExpect(existsSync(eventsFile)).toBe(false);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -769,7 +869,35 @@ test("shard 2 target", async () => {
         bunExpect(waitErr).not.toBeNull();
         bunExpect(waitErr!.message).toContain("TargetCrashedError");
 
-        await ctx.close().catch(() => {});
+        // `R3-P1-02`: After browser-side crash, `ctx.close()` MUST still release the native lease on the
+        // SAME still-open `port` so a subsequent `OpCtxLease` on the 1-slot engine succeeds immediately!
+        await ctx.close();
+        const { value: nextLease } = await port.requestJson<{
+          slotId: number;
+          slotGen: number;
+          browserContextId: string;
+        }>({
+          opcode: Opcode.OpCtxLease,
+          timeoutMs: 5_000,
+          body: {
+            viewport_width: 1280,
+            viewport_height: 720,
+            device_scale_factor: 1,
+            is_mobile: false,
+            has_touch: false,
+            user_agent: null,
+            timezone_id: null,
+            offline: false,
+            extra_http_headers: null,
+            http_credentials: null,
+          },
+        });
+        bunExpect(nextLease.browserContextId.length).toBeGreaterThan(0);
+        await port.requestJson({
+          opcode: Opcode.OpCtxRelease,
+          slotId: nextLease.slotId,
+          slotGen: nextLease.slotGen,
+        });
         port.close();
       } finally {
         engine.shutdown();
@@ -929,6 +1057,405 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
         port.close();
       } finally {
         engine.shutdown();
+      }
+    },
+  );
+
+  bunTest(
+    "R3-P1-07/09/10: in-process worker-lane protocol, stale ElementHandle rejection across navigation, and RouteDrainTimeoutError",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "pw-r3-lane-inproc-"));
+      const playweftEntry = join(import.meta.dir, "../src/index.ts");
+      const engine = new NativeEngine({
+        renderer_limit: 1,
+        warm_target: 1,
+        microkernel_source: MICROKERNEL_SOURCE,
+      });
+      try {
+        // 1. Exercise `createWorkerLaneHandler` end-to-end on the main isolate
+        const specPath = join(dir, "inproc-matrix.spec.ts");
+        writeFileSync(
+          specPath,
+          `import { test as base, expect } from ${JSON.stringify(playweftEntry)};
+           const test = base.extend<{ wTag: string; badTd: string; noUse: string; badWorkerTd: string }, { wTag: string; badWorkerTd: string }>({
+             wTag: [async ({}, use) => { await use("lane-worker"); }, { scope: "worker" }],
+             badWorkerTd: [async ({}, use) => { await use("bw"); throw new Error("worker-td-boom"); }, { scope: "worker" }],
+             badTd: async ({}, use) => { await use("x"); throw new Error("td-boom"); },
+             noUse: async () => {},
+           });
+           test.describe("lane suite", () => {
+             let hookCount = 0;
+             test.beforeAll(() => { hookCount += 1; });
+             test.afterAll(() => { hookCount += 1; });
+             test.beforeEach(() => { hookCount += 1; });
+             test.afterEach(() => { hookCount += 1; });
+             test("covers locator, page, and expect matrix", async ({ page, context, wTag }) => {
+               expect(wTag).toBe("lane-worker");
+               expect(hookCount).toBeGreaterThanOrEqual(2);
+               await page.setContent(\`
+                 <main>
+                   <h1>Title</h1>
+                   <label for="n">Name</label>
+                   <input id="n" placeholder="Enter name" title="NameInput" data-testid="name-box" />
+                   <input id="c" type="checkbox" />
+                   <select id="s"><option value="a">Alpha</option><option value="b">Beta</option></select>
+                   <button type="button" id="b" class="btn primary">Go</button>
+                   <img alt="Hero" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" />
+                   <ul id="list"><li>One</li><li>Two</li></ul>
+                 </main>
+               \`);
+               await expect(page.getByRole("heading", { name: "Title" })).toBeVisible();
+               await expect(page.getByText("Title")).toHaveText("Title");
+               await expect(page.getByText("Tit")).toContainText("Tit");
+               await expect(page.getByLabel("Name")).toBeEnabled();
+               await expect(page.getByPlaceholder("Enter name")).toBeEditable();
+               await expect(page.getByTitle("NameInput")).toHaveAttribute("id", "n");
+               await expect(page.getByTestId("name-box")).toBeInViewport();
+               await expect(page.getByAltText("Hero")).toBeVisible();
+               await page.getByTestId("name-box").fill("Alice");
+               await expect(page.getByTestId("name-box")).toHaveValue("Alice");
+               await page.getByTestId("name-box").clear();
+               await page.getByTestId("name-box").type("Bob");
+               await page.getByTestId("name-box").press("End");
+               await page.getByTestId("name-box").focus();
+               await expect(page.getByTestId("name-box")).toBeFocused();
+               await page.getByTestId("name-box").blur();
+               await page.locator("#c").check();
+               await expect(page.locator("#c")).toBeChecked();
+               await page.locator("#c").uncheck();
+               await expect(page.locator("#c")).toBeChecked({ checked: false });
+               await page.locator("#s").selectOption("b");
+               await expect(page.locator("#s")).toHaveValue("b");
+               await page.locator("#b").hover();
+               await page.locator("#b").click();
+               await page.locator("#b").dblclick();
+               await page.locator("#list li").first().scrollIntoViewIfNeeded();
+               await expect(page.locator("#list li")).toHaveCount(2);
+               await expect(page.locator("#list li")).toHaveText(["One", "Two"]);
+               await expect(page.locator("#list li")).toContainText(["On", "Tw"]);
+               expect(await page.locator("#list li").last().textContent()).toBe("Two");
+               expect(await page.locator("#list li").nth(0).innerText()).toBe("One");
+               expect(await page.locator("#list li").allTextContents()).toEqual(["One", "Two"]);
+               expect(await page.locator("#list li").allInnerTexts()).toEqual(["One", "Two"]);
+               expect((await page.locator("#list li").all()).length).toBe(2);
+               expect(await page.locator("#b").getAttribute("id")).toBe("b");
+               expect(await page.locator("#n").inputValue()).toBe("Bob");
+               expect(await page.locator("#b").isVisible()).toBe(true);
+               expect(await page.locator("#b").isEnabled()).toBe(true);
+               expect(await page.locator("#b").isDisabled()).toBe(false);
+               expect(await page.locator("#c").isChecked()).toBe(false);
+               expect(await page.locator("#n").isEditable()).toBe(true);
+               expect(await page.locator("#b").boundingBox()).not.toBeNull();
+               await page.locator("#b").tap();
+               await page.locator("#b").dispatchEvent("click");
+               await page.locator("#b").waitFor({ state: "visible" });
+               await page.locator("#nope").waitFor({ state: "detached" });
+               await expect(page.locator("main")).toMatchAriaSnapshot("- heading \\"Title\\"");
+               expect(await page.locator("#list li").filter({ hasText: "One" }).count()).toBe(1);
+               expect(await page.locator("#b").and(page.locator("button")).count()).toBe(1);
+               expect(await page.locator("#nope").or(page.locator("#b")).count()).toBe(1);
+               await expect(page.locator("#b")).toHaveClass(/btn/);
+               await expect(page.locator("#b")).toHaveClass(["btn primary"]);
+               await expect(page.locator("#b")).toContainClass("btn");
+               await expect(page.locator("#b")).toContainClass(["btn primary"]);
+               await expect(page.locator("#b")).toHaveAttribute("id");
+               await expect(page.locator("#b")).toHaveCSS("display", /.+/);
+               await expect(page.locator("#nope")).toBeHidden();
+               await expect(page.locator("#b")).not.toBeDisabled();
+               await page.evaluate(() => {
+                 const dis = document.createElement("button");
+                 dis.id = "dis";
+                 dis.disabled = true;
+                 document.body.appendChild(dis);
+               });
+               await expect(page.locator("#dis")).toBeDisabled();
+               expect(() => expect(page.locator("#b")).toContainClass(/bad/ as any)).toThrow(TypeError);
+               let badUrl = false;
+               try { await (expect(page.locator("#b")) as any).toHaveURL(/x/); } catch { badUrl = true; }
+               expect(badUrl).toBe(true);
+               let badTitle = false;
+               try { await (expect(page.locator("#b")) as any).toHaveTitle(/x/); } catch { badTitle = true; }
+               expect(badTitle).toBe(true);
+               let badOk = false;
+               try { await (expect(page) as any).toBeOK(); } catch { badOk = true; }
+               expect(badOk).toBe(true);
+               await expect(page.locator("#b")).toHaveText(/Go/);
+               await expect(page.locator("#b")).toContainText(/G/);
+               expect(await page.content()).toContain("Title");
+               expect(await page.locator("#b").evaluate((el) => el.id)).toBe("b");
+               expect(await page.locator("#list li").evaluateAll((els) => els.length)).toBe(2);
+               const jh = await page.evaluateHandle(() => ({ ok: 42 }));
+               expect(jh.asElement()).toBeNull();
+               expect(await jh.jsonValue()).toEqual({ ok: 42 });
+               await jh.dispose();
+               await page.mouse.move(5, 5);
+               await page.mouse.click(5, 5);
+               await page.keyboard.type("a");
+               await page.keyboard.press("Escape");
+               await page.clock.runFor(50);
+               await page.waitForTimeout(5);
+               await context.addInitScript(() => { (window as any).__inprocInit = 1; });
+               await page.route("**/inproc-mock", (r) => r.fulfill({ status: 200, body: "mock" }));
+               await page.goto(${JSON.stringify(`${origin}/nested-top`)});
+               const respP = page.waitForResponse("**/inproc-mock");
+               const reqP = page.waitForRequest("**/inproc-mock");
+               await page.evaluate(() => fetch("/inproc-mock").then((r) => r.text()));
+               const [mockResp, mockReq] = await Promise.all([respP, reqP]);
+               expect(mockResp.status()).toBe(200);
+               expect(mockReq.url()).toContain("/inproc-mock");
+               await page.unroute("**/inproc-mock");
+               await context.route("**/inproc-abort", (r) => r.abort("failed"));
+               await page.evaluate(() => fetch("/inproc-abort").catch(() => "aborted"));
+               await context.unroute("**/inproc-abort");
+               const realRespP = page.waitForResponse((r) => r.url().includes("/cached-counter"));
+               const realReqP = page.waitForRequest(new RegExp("/cached-counter$"));
+               await page.evaluate(() => fetch("/cached-counter").then((r) => r.text()));
+               const [realResp, realReq] = await Promise.all([realRespP, realReqP]);
+               expect(realReq.method()).toBe("GET");
+               expect(await realResp.text()).toContain("hit");
+               const mf = page.mainFrame();
+               expect(mf.page()).toBe(page);
+               expect(await mf.url()).toContain("/nested-top");
+               expect(typeof (await mf.title())).toBe("string");
+               expect(await mf.content()).toContain("html");
+               expect(await mf.locator("h1").count()).toBe(1);
+               const fh = await mf.evaluateHandle(() => ({ f: 1 }));
+               await fh.dispose();
+               const childFrames = (await page.frames()).filter((f) => f !== mf);
+               expect(childFrames.length).toBeGreaterThanOrEqual(1);
+               expect(await childFrames[0]!.url()).toContain("/nested-outer");
+               await page.evaluate(() => console.log("inproc-console"));
+               await page.evaluate(() => { setTimeout(() => { throw new Error("inproc-pageerr"); }, 0); });
+               await page.waitForTimeout(20);
+               const sc1 = await page.request.get(${JSON.stringify(`${origin}/set-cookie-inproc`)});
+               expect(sc1.status()).toBe(200);
+               const sc2 = await page.request.get(${JSON.stringify(`${origin}/set-cookie-inproc`)});
+               expect(await sc2.text()).toContain("inproc_a=val1");
+               await page.waitForURL(/nested-top/);
+               await page.waitForLoadState("domcontentloaded");
+               await page.waitForFunction(() => document.readyState === "complete");
+               await page.waitForRequest("**/never-fires", { timeout: 25 }).catch(() => {});
+               await page.waitForResponse("**/never-fires", { timeout: 25 }).catch(() => {});
+               await page.waitForEvent("console", { timeout: 25 }).catch(() => {});
+               await page.waitForURL(/never-matches-url/, { timeout: 25 }).catch(() => {});
+               expect(await page.goto("about:blank")).toBeNull();
+               expect(context.pages().length).toBeGreaterThanOrEqual(1);
+             });
+             test("worker td hook", async ({ badWorkerTd }) => {
+               expect(badWorkerTd).toBe("bw");
+             });
+             test("route error and close", async ({ page }) => {
+               await page.route("**/throw-route", () => { throw new Error("route-err-inproc"); });
+               await page.goto(${JSON.stringify(`${origin}/nested-top`)});
+               await page.evaluate(() => fetch("/throw-route").catch(() => {}));
+               await page.close();
+             });
+             test("runtime skip branch", async () => {
+               test.skip(true, "skip-reason");
+             });
+             test("slow branch", async () => {
+               test.slow();
+               expect(1).toBe(1);
+             });
+             test("bad teardown branch", async ({ badTd }) => {
+               expect(badTd).toBe("x");
+             });
+             test("missing use branch", async ({ noUse }) => {
+               expect(noUse).toBeUndefined();
+             });
+             test("timeout branch", async () => {
+               test.setTimeout(30);
+               await new Promise((r) => setTimeout(r, 150));
+             });
+             test.fixme("static fixme branch", async () => {
+               expect(1).toBe(2);
+             });
+             test("intentional failure produces diagnostic", async ({ page }) => {
+               await page.setContent("<div>only</div>");
+               await expect(page.locator("#missing-inproc")).toBeVisible({ timeout: 50 });
+             });
+           });
+           test.describe("failing hooks suite", () => {
+             test.beforeAll(() => { throw new Error("beforeall-inproc-boom"); });
+             test.afterAll(() => { throw new Error("afterall-inproc-boom"); });
+             test("blocked by beforeAll", async () => { expect(1).toBe(1); });
+           });\n`,
+        );
+
+        const collected = await collectTestsFromFile(specPath);
+        const responses: LaneResponse[] = [];
+        const handler = createWorkerLaneHandler((r) => responses.push(r));
+
+        // Uninitialized run_case returns error response cleanly
+        await handler({
+          type: "run_case",
+          reqId: 1,
+          unit: {
+            projectIdx: 0,
+            projectName: "chromium",
+            projectTimeout: 5_000,
+            projectUse: {},
+            projectRetries: 0,
+            serialGroup: false,
+          },
+          file: specPath,
+          testId: collected.tests[0]!.id,
+          attempt: 0,
+          isFinalAttempt: true,
+          expectTimeout: 1_000,
+          cwd: dir,
+          runId: "r3-inproc",
+          shardStr: "1/1",
+          suiteScopeKey: "0:0",
+        });
+        bunExpect(responses.at(-1)?.type).toBe("error");
+
+        await handler({
+          type: "init",
+          engineId: engine.engineId.toString(),
+          defaultTimeoutMs: 5_000,
+          projectIdx: 0,
+        });
+        bunExpect(responses.at(-1)?.type).toBe("ready");
+
+        for (let i = 0; i < collected.tests.length; i++) {
+          const t = collected.tests[i]!;
+          await handler({
+            type: "run_case",
+            reqId: 10 + i,
+            unit: {
+              projectIdx: 0,
+              projectName: "chromium",
+              projectTimeout: 5_000,
+              projectUse: { hasTouch: true },
+              projectRetries: 0,
+              serialGroup: false,
+            },
+            file: specPath,
+            testId: t.id,
+            attempt: 0,
+            isFinalAttempt: true,
+            expectTimeout: 1_000,
+            cwd: dir,
+            runId: "r3-inproc",
+            shardStr: "1/1",
+            suiteScopeKey: "0:0",
+          });
+        }
+        const passResp = responses.find((r) => r.type === "case_done" && r.reqId === 10);
+        const failResp = responses.find(
+          (r) => r.type === "case_done" && r.reqId === 10 + collected.tests.length - 1,
+        );
+        bunExpect(passResp?.type === "case_done" && passResp.outcome).toBe("passed");
+        bunExpect(failResp?.type === "case_done" && failResp.outcome).toBe("failed");
+
+        // Unknown testId returns error response cleanly
+        await handler({
+          type: "run_case",
+          reqId: 19,
+          unit: {
+            projectIdx: 0,
+            projectName: "chromium",
+            projectTimeout: 5_000,
+            projectUse: {},
+            projectRetries: 0,
+            serialGroup: false,
+          },
+          file: specPath,
+          testId: "does-not-exist",
+          attempt: 0,
+          isFinalAttempt: true,
+          expectTimeout: 1_000,
+          cwd: dir,
+          runId: "r3-inproc",
+          shardStr: "1/1",
+          suiteScopeKey: "0:0",
+        });
+        bunExpect(responses.at(-1)?.type).toBe("error");
+
+        await handler({
+          type: "finish_suite_scope",
+          reqId: 20,
+          suiteScopeKey: "0:0",
+          projectName: "chromium",
+          projectTimeout: 5_000,
+        });
+        bunExpect(responses.at(-1)?.type).toBe("scope_done");
+
+        await handler({ type: "teardown_worker_fixtures", reqId: 21, nextProjectIdx: null });
+        const tdResp = responses.at(-1);
+        bunExpect(tdResp?.type).toBe("teardown_done");
+        bunExpect(tdResp?.type === "teardown_done" && tdResp.errors.length).toBeGreaterThanOrEqual(
+          1,
+        );
+
+        await handler({ type: "shutdown", reqId: 22 });
+        bunExpect(responses.at(-1)?.type).toBe("shutdown_done");
+
+        // 2. R3-P1-10: Stale ElementHandle after navigation must be rejected by Rust
+        const { port, ctx, page } = await leaseDirectPage(engine);
+        await page.goto(`${origin}/nested-top`);
+        const staleHandle = (await page.locator("h1").elementHandles())[0];
+        bunExpect(staleHandle).not.toBeNull();
+        await page.goto(`${origin}/page-cache-host`);
+        let staleErr: Error | null = null;
+        try {
+          await staleHandle!.evaluate((el: Element) => el.tagName);
+        } catch (err) {
+          staleErr = err as Error;
+        }
+        bunExpect(staleErr).not.toBeNull();
+        bunExpect(staleErr!.message).toMatch(/stale or foreign remote object handle/i);
+
+        // 3. R3-P1-09: `_drainActiveRoutes` timeout returns `RouteDrainTimeoutError`
+        let releaseHungRoute!: () => void;
+        const hungRoutePromise = new Promise<void>((resolve) => {
+          releaseHungRoute = resolve;
+        });
+        (page as unknown as { activeRouteTasks: Set<Promise<void>> }).activeRouteTasks.add(
+          hungRoutePromise,
+        );
+        const drainErr = await page._drainActiveRoutes(40);
+        releaseHungRoute();
+        bunExpect(drainErr).toBeInstanceOf(Error);
+        bunExpect(drainErr?.message).toContain("RouteDrainTimeoutError");
+
+        // 4. Exercise event_overrun, requestfailed, and crash backend event handlers
+        let crashSeen = false;
+        page.on("crash", () => {
+          crashSeen = true;
+        });
+        const overrunWaiter = page.waitForEvent("console", { timeout: 1_000 }).catch((e) => e);
+        (page as any).handleBackendEvent({
+          seq: 999_001,
+          kind: "event_overrun",
+          data: { droppedFromSeq: 1, droppedToSeq: 2 },
+        });
+        const overrunErr = await overrunWaiter;
+        bunExpect(overrunErr instanceof Error && overrunErr.message).toContain(
+          "EventRingOverrunError",
+        );
+        (page as any).handleBackendEvent({
+          seq: 999_002,
+          kind: "requestfailed",
+          data: { networkId: "synthetic-fail", errorText: "net::ERR_FAILED" },
+        });
+        (page as any).handleBackendEvent({
+          seq: 999_003,
+          kind: "response",
+          data: { networkId: "synthetic-resp-only", url: origin, status: 200, headers: {} },
+        });
+        const crashWaiter = page.waitForEvent("console", { timeout: 1_000 }).catch((e) => e);
+        (page as any).handleBackendEvent({ seq: 999_004, kind: "crash", data: {} });
+        const crashErr = await crashWaiter;
+        bunExpect(crashSeen).toBe(true);
+        bunExpect(crashErr instanceof Error && crashErr.message).toContain("TargetCrashedError");
+
+        await ctx.close();
+        port.close();
+      } finally {
+        engine.shutdown();
+        rmSync(dir, { recursive: true, force: true });
       }
     },
   );

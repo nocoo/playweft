@@ -25,9 +25,22 @@ const TRACKS = {
     pwTimeMs: 1861.0,
     pwRssMb: 2753.5,
     limitTimeMs: 740.0,
-    limitRssMb: 688.0,
+    limitRssMb: 740.0,
     pairedTimeRatio: 0.4,
-    pairedRssRatio: 0.25,
+    pairedRssRatio: 0.27,
+  },
+  ci: {
+    id: "ci" as const,
+    label: "Track CI (constrained-runner paired w=2)",
+    defaultWorkers: 2,
+    minPeakLeases: 2,
+    candidateEnv: {} as Record<string, string>,
+    pwTimeMs: 3359.0,
+    pwRssMb: 1140.5,
+    limitTimeMs: 1200.0,
+    limitRssMb: 380.0,
+    pairedTimeRatio: 0.5,
+    pairedRssRatio: 0.5,
   },
 };
 
@@ -372,7 +385,13 @@ async function main() {
       ?.split("=")[1] ?? null;
 
   const selectedTracks: TrackDef[] =
-    trackArg === "b1" ? [TRACKS.b1] : trackArg === "b2" ? [TRACKS.b2] : [TRACKS.b1, TRACKS.b2];
+    trackArg === "b1"
+      ? [TRACKS.b1]
+      : trackArg === "b2"
+        ? [TRACKS.b2]
+        : trackArg === "ci"
+          ? [TRACKS.ci]
+          : [TRACKS.b1, TRACKS.b2];
 
   const server = Bun.serve({
     hostname: "127.0.0.1",

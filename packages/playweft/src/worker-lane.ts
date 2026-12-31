@@ -1,0 +1,245 @@
+import { closeRawPortHandle, openWorkerPort, type PortClient } from "./ffi-client";
+import {
+  executeSingleCaseInLane,
+  runSuiteAfterAllHooks,
+  TEARDOWN_TIMEOUT_MS,
+  withBoundedTeardown,
+  type WorkerFixtureEntry,
+  type WorkerSlot,
+  type WorkUnitMeta,
+} from "./lane-exec";
+import { type CollectedTest, collectTestsFromFile, type SuiteNode } from "./test-api";
+
+export type LaneRequest =
+  | {
+      type: "init";
+      engineId: string;
+      defaultTimeoutMs: number;
+      projectIdx: number;
+    }
+  | {
+      type: "run_case";
+      reqId: number;
+      unit: WorkUnitMeta;
+      file: string;
+      testId: string;
+      attempt: number;
+      isFinalAttempt: boolean;
+      expectTimeout: number;
+      cwd: string;
+      runId: string;
+      shardStr: string;
+      suiteScopeKey: string;
+    }
+  | {
+      type: "finish_suite_scope";
+      reqId: number;
+      suiteScopeKey: string;
+      projectName: string;
+      projectTimeout: number;
+    }
+  | {
+      type: "teardown_worker_fixtures";
+      reqId: number;
+      nextProjectIdx: number | null;
+    }
+  | {
+      type: "shutdown";
+      reqId: number;
+    };
+
+export type LaneResponse =
+  | {
+      type: "ready";
+      portHandle: string;
+    }
+  | {
+      type: "case_done";
+      reqId: number;
+      outcome: "passed" | "failed" | "skipped";
+      quarantined: boolean;
+      diagnostics: Array<Record<string, unknown>>;
+    }
+  | {
+      type: "scope_done";
+      reqId: number;
+      error: string | null;
+    }
+  | {
+      type: "teardown_done";
+      reqId: number;
+      errors: string[];
+    }
+  | {
+      type: "shutdown_done";
+      reqId: number;
+    }
+  | {
+      type: "error";
+      reqId?: number;
+      message: string;
+    };
+
+declare const self: Worker;
+
+export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => void) {
+  let engineId = 0n;
+  let port: PortClient | null = null;
+  let slot: WorkerSlot | null = null;
+  const fileCache = new Map<string, CollectedTest[]>();
+  const scopeState = new Map<
+    string,
+    { beforeAllDone: Set<SuiteNode>; afterAllPending: SuiteNode[] }
+  >();
+
+  async function loadTestsForFile(file: string): Promise<CollectedTest[]> {
+    const cached = fileCache.get(file);
+    if (cached) return cached;
+    const collected = await collectTestsFromFile(file);
+    fileCache.set(file, collected.tests);
+    return collected.tests;
+  }
+
+  async function teardownFixturesOnSlot(nextProjectIdx: number | null): Promise<string[]> {
+    const errs: string[] = [];
+    if (!slot) return errs;
+    for (const entry of [...slot.workerFixtures.values()].reverse()) {
+      try {
+        await withBoundedTeardown(entry.teardown(), TEARDOWN_TIMEOUT_MS, "Worker fixture teardown");
+      } catch (e) {
+        errs.push(e instanceof Error ? e.message : String(e));
+      }
+    }
+    slot.workerFixtures.clear();
+    slot.projectIdx = nextProjectIdx;
+    return errs;
+  }
+
+  return async function handleLaneMessage(msg: LaneRequest): Promise<void> {
+    try {
+      switch (msg.type) {
+        case "init": {
+          engineId = BigInt(msg.engineId);
+          port = openWorkerPort(engineId, msg.defaultTimeoutMs);
+          slot = {
+            port,
+            projectIdx: msg.projectIdx,
+            workerFixtures: new Map<string, WorkerFixtureEntry>(),
+            quarantined: false,
+          };
+          postMessage({
+            type: "ready",
+            portHandle: port.portHandle.toString(),
+          });
+          break;
+        }
+        case "run_case": {
+          if (!slot) {
+            throw new Error("Worker lane not initialized");
+          }
+          const tests = await loadTestsForFile(msg.file);
+          const target = tests.find((t) => t.id === msg.testId);
+          if (!target) {
+            throw new Error(`Test '${msg.testId}' not found in ${msg.file}`);
+          }
+          let sc = scopeState.get(msg.suiteScopeKey);
+          if (!sc) {
+            sc = { beforeAllDone: new Set(), afterAllPending: [] };
+            scopeState.set(msg.suiteScopeKey, sc);
+          }
+          const diagnostics: Array<Record<string, unknown>> = [];
+          const outcome = await executeSingleCaseInLane(
+            target,
+            msg.unit,
+            slot,
+            msg.cwd,
+            msg.runId,
+            msg.shardStr,
+            msg.attempt,
+            msg.isFinalAttempt,
+            msg.expectTimeout,
+            sc.beforeAllDone,
+            sc.afterAllPending,
+            (frame) => diagnostics.push(frame),
+          );
+          postMessage({
+            type: "case_done",
+            reqId: msg.reqId,
+            outcome,
+            quarantined: slot.quarantined,
+            diagnostics,
+          });
+          break;
+        }
+        case "finish_suite_scope": {
+          const sc = scopeState.get(msg.suiteScopeKey);
+          scopeState.delete(msg.suiteScopeKey);
+          let errMsg: string | null = null;
+          if (sc && sc.afterAllPending.length > 0) {
+            const err = await runSuiteAfterAllHooks(
+              sc.afterAllPending,
+              msg.projectName,
+              msg.projectTimeout,
+            );
+            if (err) {
+              errMsg = err instanceof Error ? err.message : String(err);
+            }
+          }
+          postMessage({
+            type: "scope_done",
+            reqId: msg.reqId,
+            error: errMsg,
+          });
+          break;
+        }
+        case "teardown_worker_fixtures": {
+          const errors = await teardownFixturesOnSlot(msg.nextProjectIdx);
+          postMessage({
+            type: "teardown_done",
+            reqId: msg.reqId,
+            errors,
+          });
+          break;
+        }
+        case "shutdown": {
+          const errors = await teardownFixturesOnSlot(null);
+          if (port) {
+            const ph = port.portHandle;
+            port.close();
+            if (engineId !== 0n && ph !== 0n) {
+              closeRawPortHandle(engineId, ph);
+            }
+            port = null;
+          }
+          slot = null;
+          if (errors.length > 0) {
+            postMessage({
+              type: "teardown_done",
+              reqId: msg.reqId,
+              errors,
+            });
+          } else {
+            postMessage({
+              type: "shutdown_done",
+              reqId: msg.reqId,
+            });
+          }
+          break;
+        }
+      }
+    } catch (err) {
+      postMessage({
+        type: "error",
+        reqId: "reqId" in msg ? msg.reqId : undefined,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+}
+
+if (!Bun.isMainThread && typeof self !== "undefined" && typeof self.postMessage === "function") {
+  const handleMessage = createWorkerLaneHandler((resp) => self.postMessage(resp));
+  self.onmessage = (event: MessageEvent<LaneRequest>) => {
+    void handleMessage(event.data);
+  };
+}

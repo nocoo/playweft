@@ -399,7 +399,7 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
   function evalSteps(initialRoots, steps) {
     let current = initialRoots;
     for (const step of steps) {
-      if (current.length === 0) return [];
+      if (current.length === 0 && step.kind !== "or") return [];
       switch (step.kind) {
         case "css": {
           current = queryCssAll(current, step.selector);

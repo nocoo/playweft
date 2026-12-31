@@ -1,7 +1,16 @@
+import type { parse as ParseTldFn } from "tldts";
 import type { PortClient } from "./ffi-client";
 import { matchesUrl, resolveWithBaseUrl } from "./glob";
 import { Opcode } from "./protocol";
 import type { UrlMatcher } from "./types";
+
+let cachedParseTld: typeof ParseTldFn | null = null;
+function parseTld(host: string, options?: Parameters<typeof ParseTldFn>[1]) {
+  if (!cachedParseTld) {
+    cachedParseTld = (require("tldts") as { parse: typeof ParseTldFn }).parse;
+  }
+  return cachedParseTld(host, options);
+}
 
 export interface HeaderEntry {
   name: string;
@@ -30,132 +39,27 @@ function isIpLiteral(host: string): boolean {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":");
 }
 
-const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
-  "co.uk",
-  "org.uk",
-  "gov.uk",
-  "ac.uk",
-  "me.uk",
-  "net.uk",
-  "ltd.uk",
-  "plc.uk",
-  "com.au",
-  "net.au",
-  "org.au",
-  "edu.au",
-  "gov.au",
-  "asn.au",
-  "id.au",
-  "co.jp",
-  "ne.jp",
-  "or.jp",
-  "ac.jp",
-  "go.jp",
-  "ed.jp",
-  "lg.jp",
-  "com.cn",
-  "net.cn",
-  "org.cn",
-  "gov.cn",
-  "edu.cn",
-  "ac.cn",
-  "com.hk",
-  "org.hk",
-  "edu.hk",
-  "gov.hk",
-  "net.hk",
-  "com.tw",
-  "org.tw",
-  "gov.tw",
-  "edu.tw",
-  "net.tw",
-  "com.sg",
-  "org.sg",
-  "gov.sg",
-  "edu.sg",
-  "net.sg",
-  "co.nz",
-  "org.nz",
-  "govt.nz",
-  "ac.nz",
-  "net.nz",
-  "co.kr",
-  "or.kr",
-  "go.kr",
-  "ac.kr",
-  "ne.kr",
-  "co.in",
-  "net.in",
-  "org.in",
-  "gov.in",
-  "ac.in",
-  "com.br",
-  "org.br",
-  "gov.br",
-  "net.br",
-  "edu.br",
-  "co.za",
-  "org.za",
-  "gov.za",
-  "net.za",
-  "ac.za",
-  "com.mx",
-  "org.mx",
-  "gob.mx",
-  "edu.mx",
-  "net.mx",
-  "com.tr",
-  "org.tr",
-  "gov.tr",
-  "edu.tr",
-  "co.il",
-  "org.il",
-  "gov.il",
-  "ac.il",
-  "eu.org",
-  // Private/shared hosting public suffixes (`R2-P0-03`)
-  "github.io",
-  "gitlab.io",
-  "pages.dev",
-  "workers.dev",
-  "vercel.app",
-  "netlify.app",
-  "herokuapp.com",
-  "fly.dev",
-  "onrender.com",
-  "web.app",
-  "firebaseapp.com",
-  "azurewebsites.net",
-  "cloudfront.net",
-  "amazonaws.com",
-  "s3.amazonaws.com",
-]);
-
-const WILDCARD_PUBLIC_SUFFIX_ROOTS = new Set(["ck", "fk", "jm", "kh", "mm", "np", "pg", "ye"]);
-
 /**
- * Checks whether `domain` is an ICANN or shared-hosting public suffix (`R2-P0-03`).
+ * Checks whether `domain` is a public suffix using the full ICANN + Private Public Suffix List
+ * via `tldts` (covering wildcards, exceptions, private suffixes, and punycode canonicalization, `R3-P0-02`).
  */
 export function isPublicSuffix(domain: string): boolean {
   const d = domain.replace(/^\.+|\.+$/g, "").toLowerCase();
   if (!d) return true;
   if (isIpLiteral(d)) return false;
-  const labels = d.split(".");
-  if (labels.length <= 1) {
-    // Every single-label TLD (`com`, `org`, `localhost`, `test`, `uk`, etc.) is a public suffix
+  if (!d.includes(".")) {
     return true;
   }
-  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(d)) {
-    return true;
-  }
-  if (labels.length === 2 && WILDCARD_PUBLIC_SUFFIX_ROOTS.has(labels[1]!)) {
-    return true;
-  }
-  return false;
+  const parsed = parseTld(d, { allowPrivateDomains: true, validHosts: ["localhost"] });
+  if (parsed.isIp) return false;
+  if (!parsed.hostname) return true;
+  // A hostname is a public suffix iff it equals its own publicSuffix or has no registrable domain above the PSL.
+  return parsed.publicSuffix === parsed.hostname || parsed.domain === null;
 }
 
 /**
- * Computes the canonical CHIPS top-level partition site (`scheme://registrable-domain` or `scheme://ip`) (`R2-P0-03`).
+ * Computes the canonical CHIPS top-level partition site (`scheme://registrable-domain` or `scheme://ip`)
+ * using the same full Public Suffix List (`R3-P0-02`).
  */
 export function registrableSiteOrigin(url: URL): string {
   const proto = url.protocol.toLowerCase();
@@ -163,22 +67,9 @@ export function registrableSiteOrigin(url: URL): string {
   if (!host || isIpLiteral(host)) {
     return `${proto}//${host}`;
   }
-  const labels = host.split(".");
-  if (labels.length <= 2) {
-    return `${proto}//${host}`;
-  }
-  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
-  const lastThree =
-    labels.length >= 3
-      ? `${labels[labels.length - 3]}.${labels[labels.length - 2]}.${labels[labels.length - 1]}`
-      : "";
-  if (lastThree && isPublicSuffix(lastThree) && labels.length >= 4) {
-    return `${proto}//${labels.slice(-4).join(".")}`;
-  }
-  if (isPublicSuffix(lastTwo)) {
-    return `${proto}//${labels.slice(-3).join(".")}`;
-  }
-  return `${proto}//${lastTwo}`;
+  const parsed = parseTld(host, { allowPrivateDomains: true, validHosts: ["localhost"] });
+  const reg = parsed.domain ?? parsed.hostname ?? host;
+  return `${proto}//${reg}`;
 }
 
 export function defaultCookiePath(urlPathname: string): string {
@@ -427,12 +318,22 @@ export class CookieJar {
       const key = CookieJar.keyOf(parsed.cookie);
       if (parsed.deleteExisting) {
         this.store.delete(key);
-        // Also delete matching (name, domain, path) regardless of hostOnly flag if Max-Age<=0
+        const targetPk = parsed.cookie.partitionKey;
+        const samePartition = (a?: CookiePartitionKey, b?: CookiePartitionKey): boolean => {
+          if (!a && !b) return true;
+          if (!a || !b) return false;
+          return (
+            a.topLevelSite.toLowerCase() === b.topLevelSite.toLowerCase() &&
+            Boolean(a.hasCrossSiteAncestor) === Boolean(b.hasCrossSiteAncestor)
+          );
+        };
+        // Delete matching (name, domain, path, partitionKey) only within the same partition (`R3-P2-05`)!
         for (const [k, existing] of this.store) {
           if (
             existing.name === parsed.cookie.name &&
             existing.domain === parsed.cookie.domain &&
-            existing.path === parsed.cookie.path
+            existing.path === parsed.cookie.path &&
+            samePartition(existing.partitionKey, targetPk)
           ) {
             this.store.delete(k);
           }

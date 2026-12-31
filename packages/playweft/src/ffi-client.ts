@@ -184,23 +184,6 @@ export function encodeDiagnosticYamlNative(frame: Record<string, unknown>): stri
   return textDecoder.decode(dst.subarray(0, n));
 }
 
-function fallbackJsRedact(input: string): string {
-  return input
-    .replace(
-      /(["'](?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|access_token|api_key|apikey|token|password|secret)["']\s*:\s*["'])(?:\\.|[^"'\\])*(["'])/gi,
-      "$1[REDACTED]$2",
-    )
-    .replace(
-      /((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\s*:\s*)[^\r\n"']+/gi,
-      "$1[REDACTED]",
-    )
-    .replace(/(bearer\s+)[^\s"';,]+/gi, "$1[REDACTED]")
-    .replace(
-      /((?:access_token|api_key|apikey|token|key|password|secret)=)[^\s&"';,]+/gi,
-      "$1[REDACTED]",
-    );
-}
-
 export function redactSensitiveNative(input: string): string {
   if (!input) return input;
   try {
@@ -222,9 +205,9 @@ export function redactSensitiveNative(input: string): string {
       break;
     }
   } catch {
-    // Fall through to fail-closed JS redactor (`R2-P2-07`)
+    // Fail-closed on unrecoverable native redactor failure (`R3-P2-06`)
   }
-  return fallbackJsRedact(input);
+  return "[REDACTED_DIAGNOSTIC_UNAVAILABLE]";
 }
 
 export function openWorkerPort(engineId: bigint, defaultTimeoutMs = 30_000): PortClient {
@@ -578,7 +561,10 @@ export class PortClient {
     });
   }
 
-  private async uploadLargePayloadChunks(payload: Uint8Array): Promise<number> {
+  private async uploadLargePayloadChunks(
+    payload: Uint8Array,
+    deadlineAtMs: number | null,
+  ): Promise<number> {
     if (payload.byteLength > MAX_CHUNKED_REQ_BYTES) {
       throw new RangeError(`Payload length ${payload.byteLength} exceeds 256 MiB limit`);
     }
@@ -586,6 +572,17 @@ export class PortClient {
     let offset = 0;
     try {
       while (offset < payload.byteLength) {
+        let chunkTimeoutMs = 0;
+        if (deadlineAtMs !== null) {
+          const rem = Math.ceil(deadlineAtMs - performance.now());
+          if (rem <= 0) {
+            throw new PlayweftWireError(
+              WireStatus.Timeout,
+              "Large payload upload timed out before completing chunks",
+            );
+          }
+          chunkTimeoutMs = rem;
+        }
         const take = Math.min(UPLOAD_CHUNK_BYTES, payload.byteLength - offset);
         const chunkBody = new Uint8Array(4 + take);
         new DataView(chunkBody.buffer).setUint32(0, chunkId >>> 0, true);
@@ -595,10 +592,11 @@ export class PortClient {
             hdrFlags: HDR_FLAG_TRANSPORT_CONTROL,
             opcode: TransportControl.UploadChunk as unknown as OpcodeValue,
             subcode: 0,
-            timeoutMs: 30_000,
+            timeoutMs: chunkTimeoutMs,
             payload: chunkBody,
           },
           undefined,
+          deadlineAtMs,
         );
         offset += take;
       }
@@ -641,13 +639,13 @@ export class PortClient {
     if (rawPayload.byteLength > MAX_CHUNKED_REQ_BYTES) {
       throw new RangeError(`Payload length ${rawPayload.byteLength} exceeds 256 MiB limit`);
     }
+    // Establish the single absolute operation deadline BEFORE chunk upload (`R3-P1-08`)!
+    const deadlineAtMs = this.computeDeadlineAtMs(spec.timeoutMs);
     if (
       rawPayload.byteLength > LARGE_UPLOAD_THRESHOLD_BYTES &&
       ((spec.hdrFlags ?? 0) & HDR_FLAG_TRANSPORT_CONTROL) === 0
     ) {
-      // Genuine bounded `<= 4 MiB` chunked upload (`R2-P1-01`):
-      // keeps the `SubmissionQueue` descriptor to 4 bytes so `> 32 MiB` requests always make progress!
-      const chunkId = await this.uploadLargePayloadChunks(rawPayload);
+      const chunkId = await this.uploadLargePayloadChunks(rawPayload, deadlineAtMs);
       const refPayload = new Uint8Array(4);
       new DataView(refPayload.buffer).setUint32(0, chunkId >>> 0, true);
       return this.requestRawInternal(
@@ -657,14 +655,16 @@ export class PortClient {
           payload: refPayload,
         },
         chunkId,
+        deadlineAtMs,
       );
     }
-    return this.requestRawInternal(spec, undefined);
+    return this.requestRawInternal(spec, undefined, deadlineAtMs);
   }
 
   private requestRawInternal(
     spec: RawRequestSpec,
     uploadedChunkId: number | undefined,
+    precomputedDeadlineAtMs?: number | null,
   ): Promise<{ targetSeq: number; data: Uint8Array; reqId: number }> {
     if (this.closed) {
       this.abortUploadedChunk(uploadedChunkId);
@@ -672,7 +672,10 @@ export class PortClient {
     }
     let deadlineAtMs: number | null;
     try {
-      deadlineAtMs = this.computeDeadlineAtMs(spec.timeoutMs);
+      deadlineAtMs =
+        precomputedDeadlineAtMs !== undefined
+          ? precomputedDeadlineAtMs
+          : this.computeDeadlineAtMs(spec.timeoutMs);
     } catch (err) {
       this.abortUploadedChunk(uploadedChunkId);
       return Promise.reject(err);
