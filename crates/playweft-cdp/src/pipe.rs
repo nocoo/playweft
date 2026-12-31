@@ -447,11 +447,10 @@ impl CdpPipeTransport {
                     if writer_closed.load(Ordering::Acquire) {
                         break;
                     }
-                    let (mut payload, _permit) = match msg {
+                    let (payload, _permit) = match msg {
                         WriterMsg::Frame(bytes, permit) => (bytes, permit),
                         WriterMsg::Shutdown => break,
                     };
-                    payload.push(0);
                     if write_all_eintr(&mut write_file, &payload).is_err() {
                         settle_all_closed(
                             &writer_in_flight,
@@ -672,9 +671,14 @@ impl CdpPipeTransport {
             .acquire(frame_bytes, &self.closed_flag, method, deadline)
             .await?;
 
-        let mut encoded = Vec::with_capacity(counter.0);
+        // Allocate exact `frame_bytes` (`JSON + NUL`) AFTER permit acquisition so writing the NUL
+        // delimiter never triggers an unbudgeted 2x `Vec` reallocation (`R8-P1-01`).
+        let mut encoded = Vec::with_capacity(frame_bytes);
         serde_json::to_writer(&mut encoded, &msg)
             .map_err(|e| CdpError::InvalidInput(e.to_string()))?;
+        encoded.push(0);
+        debug_assert_eq!(encoded.len(), frame_bytes);
+        debug_assert_eq!(encoded.capacity(), frame_bytes);
 
         if let Some((orig_dur, dl)) = deadline
             && Instant::now() >= dl
@@ -1026,5 +1030,18 @@ mod tests {
         assert!(matches!(closed_err, CdpError::ConnectionClosed));
         drop(held_permit);
         assert_eq!(budget.current_queued(), 0);
+
+        // 7. R8-P1-01: Pre-sized `JSON + NUL` buffer has exact capacity == len with zero reallocation.
+        let sample =
+            json!({ "id": 42, "method": "Runtime.evaluate", "params": { "expression": "1+1" } });
+        let mut c = CountingWriter(0);
+        serde_json::to_writer(&mut c, &sample).expect("count");
+        let exact_bytes = c.0 + 1;
+        let mut buf = Vec::with_capacity(exact_bytes);
+        serde_json::to_writer(&mut buf, &sample).expect("encode");
+        buf.push(0);
+        assert_eq!(buf.len(), exact_bytes);
+        assert_eq!(buf.capacity(), exact_bytes);
+        assert_eq!(buf.last(), Some(&0u8));
     }
 }

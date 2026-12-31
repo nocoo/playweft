@@ -1438,10 +1438,31 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
         );
 
         await handler({
+          type: "run_after_each",
+          reqId: 1956,
+          unit: {
+            projectIdx: 0,
+            projectName: "chromium",
+            projectTimeout: 5_000,
+            projectUse: {},
+            projectRetries: 0,
+            serialGroup: false,
+          },
+          file: specPath,
+          testId: reqHookTest.id,
+          attempt: 1,
+          expectTimeout: 1_000,
+          hookKeys: ["999:0"],
+        });
+        const filteredAeResp = responses.at(-1);
+        bunExpect(filteredAeResp?.type).toBe("after_each_done");
+        bunExpect(filteredAeResp?.type === "after_each_done" && filteredAeResp.error).toBeNull();
+
+        await handler({
           type: "run_after_all_for_suites",
           reqId: 196,
           file: specPath,
-          suiteIds: [0],
+          suiteIds: [0, ...collected.tests.flatMap((t) => t.suiteChain.map((s) => s.suiteId))],
           projectName: "chromium",
           projectTimeout: 5_000,
         });
@@ -1987,10 +2008,71 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
         const diag = readFileSync(sum.failureFramesPath!, "utf8");
         bunExpect(diag).toContain("CLEANUP_INFRASTRUCTURE_ERROR");
         bunExpect(diag).toContain("Indeterminate afterEach hook");
+
+        // R8-P1-03: Timed-out fixture teardown on attempt 1 MUST NOT be hidden by a passing retry!
+        const fixDir = mkdtempSync(join(tmpdir(), "pw-r8-fix-td-"));
+        try {
+          writeFileSync(
+            join(fixDir, "playwright.config.ts"),
+            `export default { testDir: ".", workers: 1, timeout: 2_000, retries: 1 };\n`,
+          );
+          writeFileSync(
+            join(fixDir, "fix-td.spec.ts"),
+            `import { test as base } from ${JSON.stringify(playweftEntry)};
+             const test = base.extend<{ slowFix: string }>({
+               slowFix: async ({}, use, info) => {
+                 await use("ok");
+                 if (info.retry === 0) {
+                   await new Promise(() => {});
+                 }
+               },
+             });
+             test("timed-out fixture teardown cannot be erased by passing retry", async ({ slowFix }) => {
+               if (!slowFix) throw new Error("missing");
+             });\n`,
+          );
+          const fSum = await runPlayweftSuite({ cwd: fixDir });
+          bunExpect(fSum.failed).toBe(1);
+          bunExpect(fSum.passed).toBe(0);
+          bunExpect(fSum.failureFramesPath).not.toBeNull();
+          bunExpect(readFileSync(fSum.failureFramesPath!, "utf8")).toContain("fixture:teardown");
+        } finally {
+          rmSync(fixDir, { recursive: true, force: true });
+        }
+
+        // R8-P1-02: Timeout inside clean-lane emergency afterEach quarantines that replacement Worker
+        // and hands remaining genuinely unstarted hooks to a bounded subsequent clean lane!
+        const cleanTimeoutDir = mkdtempSync(join(tmpdir(), "pw-r8-clean-ae-"));
+        try {
+          const cleanHook2Flag = join(cleanTimeoutDir, "clean-hook2.flag");
+          writeFileSync(
+            join(cleanTimeoutDir, "playwright.config.ts"),
+            `export default { testDir: ".", workers: 1, timeout: 80, retries: 0 };\n`,
+          );
+          writeFileSync(
+            join(cleanTimeoutDir, "clean-ae.spec.ts"),
+            `import { writeFileSync } from "node:fs";
+             import { test } from ${JSON.stringify(playweftEntry)};
+             test.afterEach(async () => {
+               await new Promise(() => {});
+             });
+             test.afterEach(async () => {
+               writeFileSync(${JSON.stringify(cleanHook2Flag)}, "ran-on-second-clean-lane");
+             });
+             test("non-coop body timeout then clean-lane hook1 timeout still runs hook2", async () => {
+               await new Promise(() => {});
+             });\n`,
+          );
+          const cSum = await runPlayweftSuite({ cwd: cleanTimeoutDir });
+          bunExpect(cSum.failed).toBe(1);
+          bunExpect(readFileSync(cleanHook2Flag, "utf8")).toBe("ran-on-second-clean-lane");
+        } finally {
+          rmSync(cleanTimeoutDir, { recursive: true, force: true });
+        }
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
     },
-    15_000,
+    30_000,
   );
 });

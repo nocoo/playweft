@@ -386,8 +386,10 @@ class TerminableWorkerLane {
     attempt: number;
     expectTimeout: number;
     hookKeys?: string[];
-  }): Promise<string | null> {
-    if (this.terminated || this.quarantined) return null;
+  }): Promise<{ error: string | null; quarantined: boolean; remainingHookKeys: string[] }> {
+    if (this.terminated || this.quarantined) {
+      return { error: null, quarantined: false, remainingHookKeys: [] };
+    }
     const reqId = this.nextReqId++;
     const res = await this.rpc(
       {
@@ -402,8 +404,17 @@ class TerminableWorkerLane {
       },
       TEARDOWN_TIMEOUT_MS + 2_000,
     );
-    if (res.type === "after_each_done") return res.error;
-    return null;
+    if (res.type === "after_each_done") {
+      if (res.quarantined) {
+        this.quarantined = true;
+      }
+      return {
+        error: res.error,
+        quarantined: Boolean(res.quarantined),
+        remainingHookKeys: res.remainingHookKeys ?? [],
+      };
+    }
+    return { error: null, quarantined: false, remainingHookKeys: [] };
   }
 
   async runAfterAllForSuites(
@@ -1583,6 +1594,38 @@ async function executeWorkUnitInLanes(
     });
   };
 
+  const runBoundedEmergencyAfterEach = async (
+    initialLane: TerminableWorkerLane,
+    t: CollectedTest,
+    attempt: number,
+    initialHookKeys: string[],
+  ): Promise<{ lane: TerminableWorkerLane; error: string | null }> => {
+    let lane = initialLane;
+    let remaining = [...initialHookKeys];
+    let firstErr: string | null = null;
+    // Bounded replacement cap (max 3 clean-lane hops) prevents infinite replacement loops (`R8-P1-02`).
+    for (let hop = 0; hop < 3 && remaining.length > 0; hop++) {
+      if (isCancelled()) throw new RunCancelledError();
+      const res = await lane.runAfterEach({
+        unit: unitMeta,
+        file: t.file,
+        testId: t.id,
+        attempt,
+        expectTimeout,
+        hookKeys: remaining,
+      });
+      if (res.error && firstErr === null) {
+        firstErr = res.error;
+      }
+      if (!res.quarantined) {
+        break;
+      }
+      lane = await replaceQuarantinedLane();
+      remaining = res.remainingHookKeys;
+    }
+    return { lane, error: firstErr };
+  };
+
   if (unit.serialGroup) {
     let hadGroupCleanupFailure = false;
     for (let attempt = 1; attempt <= unit.projectRetries + 1; attempt++) {
@@ -1678,20 +1721,19 @@ async function executeWorkUnitInLanes(
         if (curLane.quarantined) {
           if (isCancelled()) throw new RunCancelledError();
           // Immediately terminate poisoned Worker BEFORE running external afterEach/afterAll (`R4-P1-06` & `R6-P1-02`).
-          const freshLane = await replaceQuarantinedLane();
+          let freshLane = await replaceQuarantinedLane();
           if (needsAfterEach) {
-            const aeErr = await freshLane.runAfterEach({
-              unit: unitMeta,
-              file: t.file,
-              testId: t.id,
+            const aeRes = await runBoundedEmergencyAfterEach(
+              freshLane,
+              t,
               attempt,
-              expectTimeout,
-              hookKeys: pendingAfterEachKeys,
-            });
-            if (aeErr) {
+              pendingAfterEachKeys,
+            );
+            freshLane = aeRes.lane;
+            if (aeRes.error) {
               groupFailed = true;
               hadGroupCleanupFailure = true;
-              reportCleanupFailure(t, attempt, aeErr);
+              reportCleanupFailure(t, attempt, aeRes.error);
             }
           }
           if (scopePendingAfterAllSuiteIds.length > 0) {
@@ -1743,10 +1785,10 @@ async function executeWorkUnitInLanes(
       }
 
       if (isFinalAttempt) {
-        // Ensure serial outcome totals never exceed `unit.tests.length` when a cleanup failure is latched (`R7-P2-02`).
+        // Ensure serial outcome totals never exceed `unit.tests.length` when a cleanup failure is latched (`R7-P2-02` & `R8-P2-01`).
         const adjustedPassed =
-          attemptPassed + attemptSkipped >= unit.tests.length
-            ? Math.max(0, attemptPassed - 1)
+          attemptPassed > 0 && attemptPassed + attemptSkipped >= unit.tests.length
+            ? attemptPassed - 1
             : attemptPassed;
         return { passed: adjustedPassed, failed: 1, flaky: 0, skipped: attemptSkipped };
       }
@@ -1857,21 +1899,20 @@ async function executeWorkUnitInLanes(
           !isFinal ||
           tIdx + 1 < unit.tests.length
         ) {
-          const freshLane = await replaceQuarantinedLane();
+          let freshLane = await replaceQuarantinedLane();
           scopeKey = `scope_${nextSuiteScopeSeq++}`;
           if (needsAfterEach) {
-            const aeErr = await freshLane.runAfterEach({
-              unit: unitMeta,
-              file: t.file,
-              testId: t.id,
+            const aeRes = await runBoundedEmergencyAfterEach(
+              freshLane,
+              t,
               attempt,
-              expectTimeout,
-              hookKeys: pendingAfterEachKeys,
-            });
-            if (aeErr) {
+              pendingAfterEachKeys,
+            );
+            freshLane = aeRes.lane;
+            if (aeRes.error) {
               outcome = "failed";
               hadTestCleanupFailure = true;
-              reportCleanupFailure(t, attempt, aeErr);
+              reportCleanupFailure(t, attempt, aeRes.error);
             }
           }
           if (scopePendingAfterAllSuiteIds.length > 0) {

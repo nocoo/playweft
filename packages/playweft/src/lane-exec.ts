@@ -681,12 +681,28 @@ export async function executeSingleCaseInLane(
 
       if (!afterEachPoisoned) {
         for (const td of [...teardowns].reverse()) {
+          let tdSettled = false;
+          const tdPromise = Promise.resolve().then(() => td());
+          void tdPromise.then(
+            () => {
+              tdSettled = true;
+            },
+            () => {
+              tdSettled = true;
+            },
+          );
           try {
-            await withBoundedTeardown(td(), TEARDOWN_TIMEOUT_MS, "Fixture teardown");
+            await withBoundedTeardown(tdPromise, TEARDOWN_TIMEOUT_MS, "Fixture teardown");
           } catch (tdErr) {
             cleanupErrors.push(tdErr);
-            if (tdErr instanceof Error && tdErr.message.includes("timed out after")) {
+            if (!tdSettled) {
+              // Preserve indeterminate fixture teardown (`R8-P1-03`) so passing retries cannot hide it!
               slot.quarantined = true;
+              onLifecycleUpdate?.({
+                pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
+                pendingAfterEachKeys: [...remainingAfterEachKeys],
+                indeterminateHook: "fixture:teardown",
+              });
               break;
             }
           }
@@ -791,9 +807,10 @@ export async function runCaseAfterEachOnCleanLane(
   attempt: number,
   expectTimeout: number,
   onlyHookKeys?: string[],
-): Promise<unknown | null> {
+): Promise<{ error: unknown | null; quarantined: boolean; remainingHookKeys: string[] }> {
   setDefaultExpectTimeout(expectTimeout);
   let firstErr: unknown | null = null;
+  let quarantined = false;
   let mergedUse: UseOptions = { ...unit.projectUse };
   for (const s of t.suiteChain) {
     for (const u of s.useOverrides) {
@@ -801,6 +818,15 @@ export async function runCaseAfterEachOnCleanLane(
     }
   }
   const allowedKeys = onlyHookKeys ? new Set(onlyHookKeys) : null;
+  const remaining: string[] = [];
+  for (const s of [...t.suiteChain].reverse()) {
+    for (let j = 0; j < s.afterEach.length; j++) {
+      const k = `${s.suiteId}:${j}`;
+      if (!allowedKeys || allowedKeys.has(k)) {
+        remaining.push(k);
+      }
+    }
+  }
   const testInfo: TestInfo = {
     title: t.title,
     titlePath: t.titlePath,
@@ -815,13 +841,14 @@ export async function runCaseAfterEachOnCleanLane(
   };
   let apiReq: APIRequestContext | null = null;
   try {
-    for (const s of [...t.suiteChain].reverse()) {
+    outerClean: for (const s of [...t.suiteChain].reverse()) {
       for (let j = 0; j < s.afterEach.length; j++) {
         const hookKey = `${s.suiteId}:${j}`;
         if (allowedKeys && !allowedKeys.has(hookKey)) {
           continue;
         }
         const hook = s.afterEach[j]!;
+        let hookSettled = false;
         try {
           const needed = extractFixtureNames(hook);
           const bag: Record<string, any> = {};
@@ -840,14 +867,28 @@ export async function runCaseAfterEachOnCleanLane(
               );
             }
           }
-          await withBoundedTeardown(
-            Promise.resolve(hook(bag, testInfo)),
-            TEARDOWN_TIMEOUT_MS,
-            "afterEach hook",
+          const hookPromise = Promise.resolve().then(() => hook(bag, testInfo));
+          void hookPromise.then(
+            () => {
+              hookSettled = true;
+            },
+            () => {
+              hookSettled = true;
+            },
           );
+          await withBoundedTeardown(hookPromise, TEARDOWN_TIMEOUT_MS, "afterEach hook");
         } catch (err) {
           if (firstErr === null) firstErr = err;
+          if (!hookSettled && err instanceof Error && err.message.includes("timed out after")) {
+            // Quarantine replacement Worker on emergency hook timeout and preserve unstarted hooks (`R8-P1-02`).
+            quarantined = true;
+            const idx = remaining.indexOf(hookKey);
+            if (idx !== -1) remaining.splice(idx, 1);
+            break outerClean;
+          }
         }
+        const idx = remaining.indexOf(hookKey);
+        if (idx !== -1) remaining.splice(idx, 1);
       }
     }
   } finally {
@@ -855,5 +896,5 @@ export async function runCaseAfterEachOnCleanLane(
       await apiReq.dispose().catch(() => {});
     }
   }
-  return firstErr;
+  return { error: firstErr, quarantined, remainingHookKeys: remaining };
 }

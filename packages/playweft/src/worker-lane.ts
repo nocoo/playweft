@@ -99,6 +99,8 @@ export type LaneResponse =
       type: "after_each_done";
       reqId: number;
       error: string | null;
+      quarantined?: boolean;
+      remainingHookKeys?: string[];
     }
   | {
       type: "scope_done";
@@ -246,22 +248,31 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
           const tests = await loadTestsForFile(msg.file);
           const target = tests.find((t) => t.id === msg.testId);
           let errMsg: string | null = null;
+          let quarantined = false;
+          let remainingHookKeys: string[] = [];
           if (target) {
-            const err = await runCaseAfterEachOnCleanLane(
+            const res = await runCaseAfterEachOnCleanLane(
               target,
               msg.unit,
               msg.attempt,
               msg.expectTimeout,
               msg.hookKeys,
             );
-            if (err) {
-              errMsg = err instanceof Error ? err.message : String(err);
+            quarantined = res.quarantined;
+            remainingHookKeys = res.remainingHookKeys;
+            if (quarantined && slot) {
+              slot.quarantined = true;
+            }
+            if (res.error) {
+              errMsg = res.error instanceof Error ? res.error.message : String(res.error);
             }
           }
           postMessage({
             type: "after_each_done",
             reqId: msg.reqId,
             error: errMsg,
+            quarantined,
+            remainingHookKeys,
           });
           break;
         }
