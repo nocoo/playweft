@@ -1,0 +1,72 @@
+#!/usr/bin/env sh
+# pre-commit: S1 + S2 + S3 + G1 + L1 quality gate against the Git index snapshot.
+set -e
+
+command -v git >/dev/null 2>&1 || { echo "pre-commit: git is required" >&2; exit 1; }
+command -v bun >/dev/null 2>&1 || { echo "pre-commit: bun is required" >&2; exit 1; }
+command -v cargo >/dev/null 2>&1 || { echo "pre-commit: cargo is required" >&2; exit 1; }
+
+repo=$(git rev-parse --show-toplevel)
+snapshot=
+
+cleanup() {
+  status=$?
+  trap - EXIT INT TERM HUP
+  if [ -n "$snapshot" ]; then
+    rm -rf "$snapshot" || :
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap "exit 130" INT
+trap "exit 143" TERM
+trap "exit 129" HUP
+
+# Fast staged checks (preserves partial staging)
+bun fmt --check --staged --no-script
+bun lint --staged --no-script --max-warnings=0
+
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks git --staged --no-banner --redact
+fi
+
+snapshot=$(mktemp -d "${TMPDIR:-/tmp}/playweft-index-XXXXXX")
+git checkout-index --all --prefix="$snapshot/"
+
+for f in package.json bun.lock Cargo.toml Cargo.lock; do
+  if [ -f "$repo/$f" ] && [ ! -f "$snapshot/$f" ]; then
+    echo "pre-commit: $f exists in worktree but is not staged" >&2
+    exit 1
+  fi
+done
+
+if [ -d "$repo/node_modules" ]; then
+  ln -s "$repo/node_modules" "$snapshot/node_modules"
+fi
+
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+cd "$snapshot"
+
+if command -v actionlint >/dev/null 2>&1 && [ -d .github/workflows ]; then
+  for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
+    [ -f "$wf" ] && actionlint "$wf"
+  done
+fi
+
+export CARGO_TARGET_DIR="$repo/target"
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+bun fmt --check --no-script
+bun lint --no-script --max-warnings=0
+bun check --no-script
+
+if ls packages/playweft/tests/*.test.ts >/dev/null 2>&1; then
+  cargo build --release -p playweft-ffi -p playweft-watchdog
+  bun test --coverage --coverage-reporter=text --coverage-reporter=lcov --coverage-dir=coverage
+  bun scripts/lcov-gate.ts coverage/lcov.info
+fi
+
+echo "✅ pre-commit passed: S1 + S2 + S3 + G1 + L1 verified on Git index snapshot"

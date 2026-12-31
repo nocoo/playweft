@@ -1,0 +1,28 @@
+{
+  "name": "playweft-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "bun@1.5.0",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build:rust": "cargo build --release --workspace",
+    "build": "bun run build:rust",
+    "test:rust": "cargo test --workspace",
+    "test": "bun test",
+    "test:coverage": "bun test --coverage --coverage-reporter=text --coverage-reporter=lcov --coverage-dir=coverage && bun scripts/lcov-gate.ts",
+    "typecheck": "bun check --no-script",
+    "lint:rust": "cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings",
+    "lint": "bun lint --no-script --max-warnings=0",
+    "lint:fix": "bun lint --no-script --fix",
+    "format": "bun fmt --check --no-script",
+    "format:write": "bun fmt --no-script && cargo fmt",
+    "check": "bun fmt --check --no-script && bun lint --no-script --max-warnings=0 && bun run typecheck && bun run lint:rust",
+    "test:e2e": "bun packages/playweft/cli.js test --config e2e/playwright.config.ts",
+    "bench:b1": "bun scripts/bench-b1.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "1.5.0"
+  }
+}

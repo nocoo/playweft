@@ -1,0 +1,23 @@
+{
+  "name": "@nocoo/playweft",
+  "version": "0.1.0",
+  "description": "Drop-in Chromium E2E test framework built on Rust 2024 and Bun 1.5",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "bin": {
+    "playwright": "./cli.js",
+    "playweft": "./cli.js"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./cli.js": "./cli.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "cli.js",
+    "src",
+    "native"
+  ]
+}

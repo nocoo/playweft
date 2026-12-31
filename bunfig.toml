@@ -1,0 +1,54 @@
+[fmt]
+useTabs = false
+printWidth = 100
+singleQuote = false
+semi = true
+ignorePatterns = [
+  "**/*.md",
+  "**/*.toml",
+  "**/*.yml",
+  "**/*.yaml",
+  "bun.lock",
+  "Cargo.lock",
+  ".github/workflows/**",
+  "**/target/**",
+  "**/dist/**",
+  "**/coverage/**",
+  "**/.playweft/**",
+]
+
+[lint]
+maxWarnings = 0
+ignorePatterns = [
+  "**/target/**",
+  "**/dist/**",
+  "**/coverage/**",
+  "**/.playweft/**",
+]
+
+[lint.rules]
+"bun:test/no-focused-tests" = "error"
+"bun:test/no-disabled-tests" = "error"
+
+[test]
+pathIgnorePatterns = [
+  "**/node_modules/**",
+  "**/target/**",
+  "**/dist/**",
+  "**/e2e/**",
+]
+coverageSkipTestFiles = true
+coverageReporter = ["text", "lcov"]
+coverageDir = "./coverage"
+coveragePathIgnorePatterns = [
+  "**/node_modules/**",
+  "scripts/**",
+  "e2e/**",
+  "**/*.d.ts",
+  "**/*.test.ts",
+  "**/tests/**",
+  "**/index.ts",
+  "**/cli-main.ts",
+  "**/types.ts",
+  "**/injected-microkernel.ts",
+]
