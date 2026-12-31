@@ -727,6 +727,7 @@ pub struct Engine {
     scheduler: Mutex<SchedulerRuntimeState>,
     live_tree_rss_kb: AtomicU64,
     live_telemetry_ms: AtomicU64,
+    live_heartbeat_ms: AtomicU64,
     live_control_rtt_us: AtomicU64,
     live_heartbeat_failed: AtomicBool,
     shutdown_flag: AtomicBool,
@@ -1015,6 +1016,7 @@ impl Engine {
             }),
             live_tree_rss_kb: AtomicU64::new(0),
             live_telemetry_ms: AtomicU64::new(0),
+            live_heartbeat_ms: AtomicU64::new(0),
             live_control_rtt_us: AtomicU64::new(0),
             live_heartbeat_failed: AtomicBool::new(false),
             shutdown_flag: AtomicBool::new(false),
@@ -1057,6 +1059,8 @@ impl Engine {
                     if ok {
                         eng.live_control_rtt_us
                             .store(t0.elapsed().as_micros() as u64, Ordering::Release);
+                        eng.live_heartbeat_ms
+                            .store(elapsed_ms.max(1), Ordering::Release);
                     }
                 }
             }
@@ -1098,8 +1102,9 @@ impl Engine {
         let fd_used = count_open_fds();
         let live_tree_rss_kb = self.live_tree_rss_kb.load(Ordering::Acquire);
         let last_tel_ms = self.live_telemetry_ms.load(Ordering::Acquire);
+        let last_hb_ms = self.live_heartbeat_ms.load(Ordering::Acquire);
         let rtt_cdp_ms = (self.live_control_rtt_us.load(Ordering::Acquire) as f64) / 1000.0;
-        let heartbeat_failed = self.live_heartbeat_failed.load(Ordering::Acquire);
+        let mut heartbeat_failed = self.live_heartbeat_failed.load(Ordering::Acquire);
         let l_bun_ms = (bun_lag_us as f64) / 1000.0;
 
         let mut st = self.scheduler.lock();
@@ -1118,6 +1123,12 @@ impl Engine {
         let real_elapsed_ms = st.started_at.elapsed().as_millis() as u64;
         let telemetry_stale = real_elapsed_ms > 2_000
             && (live_tree_rss_kb == 0 || real_elapsed_ms.saturating_sub(last_tel_ms) > 5_000);
+        if real_elapsed_ms > 5_000
+            && last_hb_ms > 0
+            && real_elapsed_ms.saturating_sub(last_hb_ms) > 5_000
+        {
+            heartbeat_failed = true;
+        }
         let m_ratio = if let Ok(force_m) = std::env::var("PLAYWEFT_FORCE_M_RATIO")
             && let Ok(v) = force_m.trim().parse::<f64>()
         {
@@ -1869,8 +1880,15 @@ impl Engine {
         if sub.cancel_flag.load(Ordering::Acquire) {
             return;
         }
-        let exec_fut =
-            self.execute_business_op(&port, op, hdr, &sub.payload, rem_budget, &sub.cancel_flag);
+        let exec_fut = self.execute_business_op(
+            &port,
+            op,
+            hdr,
+            &sub.payload,
+            rem_budget,
+            &sub.cancel_flag,
+            sub._large_budget,
+        );
         let result = tokio::select! {
             _ = &mut cancel_notified => {
                 return;
@@ -2042,6 +2060,7 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_business_op(
         &self,
         port: &Arc<Port>,
@@ -2050,6 +2069,7 @@ impl Engine {
         payload: &Bytes,
         rem_budget: Option<u64>,
         cancel_flag: &Arc<AtomicBool>,
+        mut large_budget: Option<LargePayloadBudgetGuard>,
     ) -> Result<(u32, Bytes), (WireStatus, String)> {
         let deadline = rem_budget.map(|ms| Instant::now() + Duration::from_millis(ms));
         let step_timeout = |dl_opt: Option<Instant>,
@@ -3370,7 +3390,10 @@ impl Engine {
                         .map_err(|e| {
                             (WireStatus::InputErr, format!("invalid RouteDecision: {e}"))
                         })?;
-                mux.resolve_route(page_id, pause_id, decision)
+                let budget_box: Option<Box<dyn Send + 'static>> = large_budget
+                    .take()
+                    .map(|g| Box::new(g) as Box<dyn Send + 'static>);
+                mux.resolve_route_with_guard(page_id, pause_id, decision, budget_box)
                     .await
                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                 Ok((

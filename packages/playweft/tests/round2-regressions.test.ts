@@ -1275,10 +1275,27 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
                await expect(page.locator("#missing-inproc")).toBeVisible({ timeout: 50 });
              });
            });
-           test.describe("failing hooks suite", () => {
-             test.beforeAll(() => { throw new Error("beforeall-inproc-boom"); });
-             test.afterAll(() => { throw new Error("afterall-inproc-boom"); });
-             test("blocked by beforeAll", async () => { expect(1).toBe(1); });
+           test.describe("outer unwind suite", () => {
+             test.beforeAll(() => {});
+             test.afterAll(() => {});
+             test.describe("failing hooks suite", () => {
+               test.beforeAll(() => { throw new Error("beforeall-inproc-boom"); });
+               test.afterAll(() => { throw new Error("afterall-inproc-boom"); });
+               test("blocked by beforeAll", async () => { expect(1).toBe(1); });
+             });
+           });
+           test.describe("clean-lane request afterEach", () => {
+             test.afterEach(async ({ request }, info) => {
+               info.setTimeout(2_000);
+               await request.get(${JSON.stringify(`${origin}/page-cache-host`)});
+             });
+             test("clean request hook target", async () => { expect(1).toBe(1); });
+           });
+           test.describe("poisoned page afterEach", () => {
+             test.afterEach(async ({ page }) => {
+               await page.title();
+             });
+             test("poisoned page hook target", async () => { expect(1).toBe(1); });
            });\n`,
         );
 
@@ -1343,8 +1360,9 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
           });
         }
         const passResp = responses.find((r) => r.type === "case_done" && r.reqId === 10);
+        const blockedIdx = collected.tests.findIndex((t) => t.title === "blocked by beforeAll");
         const failResp = responses.find(
-          (r) => r.type === "case_done" && r.reqId === 10 + collected.tests.length - 1,
+          (r) => r.type === "case_done" && r.reqId === 10 + blockedIdx,
         );
         bunExpect(passResp?.type === "case_done" && passResp.outcome).toBe("passed");
         bunExpect(failResp?.type === "case_done" && failResp.outcome).toBe("failed");
@@ -1373,6 +1391,7 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
         });
         bunExpect(responses.at(-1)?.type).toBe("error");
 
+        const reqHookTest = collected.tests.find((t) => t.title === "clean request hook target")!;
         await handler({
           type: "run_after_each",
           reqId: 195,
@@ -1385,17 +1404,45 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
             serialGroup: false,
           },
           file: specPath,
-          testId: collected.tests[0]!.id,
+          testId: reqHookTest.id,
           attempt: 1,
           expectTimeout: 1_000,
         });
-        bunExpect(responses.at(-1)?.type).toBe("after_each_done");
+        const reqAeResp = responses.at(-1);
+        bunExpect(reqAeResp?.type).toBe("after_each_done");
+        bunExpect(reqAeResp?.type === "after_each_done" && reqAeResp.error).toBeNull();
+
+        const poisonedHookTest = collected.tests.find(
+          (t) => t.title === "poisoned page hook target",
+        )!;
+        await handler({
+          type: "run_after_each",
+          reqId: 1955,
+          unit: {
+            projectIdx: 0,
+            projectName: "chromium",
+            projectTimeout: 5_000,
+            projectUse: {},
+            projectRetries: 0,
+            serialGroup: false,
+          },
+          file: specPath,
+          testId: poisonedHookTest.id,
+          attempt: 1,
+          expectTimeout: 1_000,
+        });
+        const poisonedAeResp = responses.at(-1);
+        bunExpect(poisonedAeResp?.type).toBe("after_each_done");
+        bunExpect(poisonedAeResp?.type === "after_each_done" && poisonedAeResp.error).toContain(
+          "cannot reconstruct poisoned fixture 'page'",
+        );
 
         await handler({
           type: "run_after_all_for_test",
           reqId: 196,
           file: specPath,
           testId: collected.tests[0]!.id,
+          suiteIndices: [0],
           projectName: "chromium",
           projectTimeout: 5_000,
         });
@@ -1634,22 +1681,34 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
           rmSync(ambDir, { recursive: true, force: true });
         }
 
-        // R4-P1-06: Delayed abandoned test body MUST NOT execute during a slow afterEach!
+        // R4-P1-06 + R5-P1-02 + R5-P1-04 + R5-P2-02:
+        // 1. Delayed abandoned test body MUST NOT execute during a slow afterEach!
+        // 2. Clean-lane afterEach records per-test marker & resolves `{ request }` cleanly!
+        // 3. Serial suite hard kill runs `afterAll` exactly once (for initialized suite only).
+        // 4. Non-reconstructible poisoned fixture (`{ page }`) in clean-lane afterEach surfaces an explicit error.
         const poisonDir = mkdtempSync(join(tmpdir(), "pw-r4-slow-td-"));
         try {
           const poisonFlag = join(poisonDir, "abandoned-wrote.flag");
-          const afterEachFlag = join(poisonDir, "aftereach-ran.flag");
+          const nonCoopAfterEachFlag = join(poisonDir, "aftereach-noncoop.flag");
+          const serialAfterEachFlag = join(poisonDir, "aftereach-serial.flag");
+          const serialAfterAllLog = join(poisonDir, "serial-afterall.log");
+          const poisonedFixtureRanFlag = join(poisonDir, "poisoned-fixture-ran.flag");
           writeFileSync(
             join(poisonDir, "playwright.config.ts"),
             `export default { testDir: ".", workers: 1, timeout: 80, retries: 0 };\n`,
           );
           writeFileSync(
             join(poisonDir, "slow-td.spec.ts"),
-            `import { writeFileSync } from "node:fs";
+            `import { appendFileSync, writeFileSync } from "node:fs";
              import { test } from ${JSON.stringify(playweftEntry)};
-             test.afterEach(async () => {
-               await new Promise((r) => setTimeout(r, 200));
-               writeFileSync(${JSON.stringify(afterEachFlag)}, "ok");
+             test.afterEach(async ({ request }, testInfo) => {
+               await new Promise((r) => setTimeout(r, 150));
+               const res = await request.get(${JSON.stringify(`${origin}/page-cache-host`)});
+               if (testInfo.title.includes("non-cooperative")) {
+                 writeFileSync(${JSON.stringify(nonCoopAfterEachFlag)}, String(res.status()));
+               } else if (testInfo.title.includes("serial timeout")) {
+                 writeFileSync(${JSON.stringify(serialAfterEachFlag)}, String(res.status()));
+               }
              });
              test("dynamic setTimeout extends short project timeout via deadline_update", async () => {
                test.setTimeout(600);
@@ -1663,24 +1722,98 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
              });
              test.describe("serial quarantine cleanup", () => {
                test.describe.configure({ mode: "serial" });
-               test.afterEach(() => {});
-               test.afterAll(() => {});
+               test.beforeAll(() => {});
+               test.afterAll(() => {
+                 appendFileSync(${JSON.stringify(serialAfterAllLog)}, "ran\\n");
+               });
                test("serial timeout triggers clean-lane afterEach and afterAll", async () => {
+                 await new Promise(() => {});
+               });
+             });
+             test.describe("poisoned fixture afterEach", () => {
+               test.afterEach(async ({ page }) => {
+                 await page.title();
+                 writeFileSync(${JSON.stringify(poisonedFixtureRanFlag)}, "SHOULD_NOT_RUN");
+               });
+               test("hard kill refuses poisoned page fixture in clean-lane afterEach", async () => {
                  await new Promise(() => {});
                });
              });\n`,
           );
           const pSum = await runPlayweftSuite({ cwd: poisonDir });
           bunExpect(pSum.passed).toBe(1);
-          bunExpect(pSum.failed).toBe(2);
-          bunExpect(existsSync(afterEachFlag)).toBe(true);
+          bunExpect(pSum.failed).toBe(3);
+          bunExpect(readFileSync(nonCoopAfterEachFlag, "utf8")).toBe("200");
+          bunExpect(readFileSync(serialAfterEachFlag, "utf8")).toBe("200");
+          bunExpect(readFileSync(serialAfterAllLog, "utf8").trim().split("\n")).toEqual(["ran"]);
           bunExpect(existsSync(poisonFlag)).toBe(false);
+          bunExpect(existsSync(poisonedFixtureRanFlag)).toBe(false);
         } finally {
           rmSync(poisonDir, { recursive: true, force: true });
+        }
+
+        // R5-P1-01: Cancellation barrier (fatal cross-project teardown error during sibling active unit)
+        // sets `runCancelled`, terminates sibling Worker, and drains `activeUnitTasks` BEFORE `engine.shutdown()`.
+        const cancelDir = mkdtempSync(join(tmpdir(), "pw-r5-cancel-"));
+        try {
+          writeFileSync(
+            join(cancelDir, "playwright.config.ts"),
+            `export default {
+               testDir: ".",
+               workers: 2,
+               timeout: 10_000,
+               projects: [
+                 { name: "pa", testMatch: "a.spec.ts" },
+                 { name: "pb", testMatch: "b*.spec.ts" },
+               ],
+             };\n`,
+          );
+          writeFileSync(
+            join(cancelDir, "a.spec.ts"),
+            `import { test as base } from ${JSON.stringify(playweftEntry)};
+             const test = base.extend<{}, { boom: string }>({
+               boom: [async ({}, use) => {
+                 await use("ok");
+                 throw new Error("fatal_worker_teardown_cancel");
+               }, { scope: "worker" }],
+             });
+             test("fast unit with throwing worker teardown", async ({ boom }) => {
+               if (!boom) throw new Error("missing");
+               await new Promise((r) => setTimeout(r, 40));
+             });\n`,
+          );
+          writeFileSync(
+            join(cancelDir, "b1.spec.ts"),
+            `import { test } from ${JSON.stringify(playweftEntry)};
+             test("slow sibling unit cancelled by fatal wave error", async () => {
+               await new Promise((r) => setTimeout(r, 5_000));
+             });\n`,
+          );
+          writeFileSync(
+            join(cancelDir, "b2.spec.ts"),
+            `import { test } from ${JSON.stringify(playweftEntry)};
+             test("queued unit triggers cross-project lane retirement", async () => {
+               await new Promise((r) => setTimeout(r, 10));
+             });\n`,
+          );
+          const t0 = performance.now();
+          let cancelErr: Error | null = null;
+          try {
+            await runPlayweftSuite({ cwd: cancelDir });
+          } catch (e) {
+            cancelErr = e as Error;
+          }
+          const elapsed = performance.now() - t0;
+          bunExpect(cancelErr).not.toBeNull();
+          bunExpect(cancelErr!.message).toContain("fatal_worker_teardown_cancel");
+          bunExpect(elapsed).toBeLessThan(3_000);
+        } finally {
+          rmSync(cancelDir, { recursive: true, force: true });
         }
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
     },
+    15_000,
   );
 });

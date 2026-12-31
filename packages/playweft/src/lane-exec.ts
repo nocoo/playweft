@@ -238,6 +238,10 @@ export async function executeSingleCaseInLane(
   writeDiagnostic: (frame: Record<string, unknown>) => void,
   onDeadlineChange?: (nextTimeoutMs: number) => void,
   onNeedsExternalAfterEach?: () => void,
+  onLifecycleUpdate?: (update: {
+    enteredTestLifecycle: boolean;
+    pendingAfterAllIndices: number[];
+  }) => void,
 ): Promise<"passed" | "failed" | "skipped"> {
   if (t.skip) {
     return "skipped";
@@ -519,7 +523,21 @@ export async function executeSingleCaseInLane(
               }
             }
           }
+          const computePendingAfterAllIndices = (): number[] => {
+            const out: number[] = [];
+            for (let i = 0; i < t.suiteChain.length; i++) {
+              const s = t.suiteChain[i]!;
+              if (afterAllPending.includes(s) && s.afterAll.length > 0) {
+                out.push(i);
+              }
+            }
+            return out;
+          };
           enteredTestLifecycle = true;
+          onLifecycleUpdate?.({
+            enteredTestLifecycle: true,
+            pendingAfterAllIndices: computePendingAfterAllIndices(),
+          });
           for (const s of t.suiteChain) {
             for (const hook of s.beforeEach) {
               await prepareFixturesForFn(hook);
@@ -553,7 +571,23 @@ export async function executeSingleCaseInLane(
       slot.quarantined = true;
       if (newlyEnteredBeforeAll.length > 0) {
         await runSuiteAfterAllHooks(newlyEnteredBeforeAll, unit.projectName, unit.projectTimeout);
+        // Remove locally unwound suites from `afterAllPending` so replacement lanes never duplicate them (`R5-P1-02`)!
+        for (const unwound of newlyEnteredBeforeAll) {
+          const idx = afterAllPending.indexOf(unwound);
+          if (idx !== -1) afterAllPending.splice(idx, 1);
+        }
       }
+      const remainingIndices: number[] = [];
+      for (let i = 0; i < t.suiteChain.length; i++) {
+        const s = t.suiteChain[i]!;
+        if (afterAllPending.includes(s) && s.afterAll.length > 0) {
+          remainingIndices.push(i);
+        }
+      }
+      onLifecycleUpdate?.({
+        enteredTestLifecycle: false,
+        pendingAfterAllIndices: remainingIndices,
+      });
     }
 
     const preTeardownErr =
@@ -695,7 +729,9 @@ export async function executeSingleCaseInLane(
 
 /**
  * Runs a test's `afterEach` hooks inside a clean replacement Worker isolate after a
- * non-cooperatively timed-out Worker has been hard-terminated (`R4-P1-06`).
+ * non-cooperatively timed-out Worker has been hard-terminated (`R4-P1-06` & `R5-P1-02`).
+ * Resolves reconstructible fixtures (`request`) and explicitly classifies non-reconstructible
+ * poisoned fixtures (`page`, `context`, custom) as infrastructure errors rather than passing `{}`.
  */
 export async function runCaseAfterEachOnCleanLane(
   t: CollectedTest,
@@ -705,6 +741,12 @@ export async function runCaseAfterEachOnCleanLane(
 ): Promise<unknown | null> {
   setDefaultExpectTimeout(expectTimeout);
   let firstErr: unknown | null = null;
+  let mergedUse: UseOptions = { ...unit.projectUse };
+  for (const s of t.suiteChain) {
+    for (const u of s.useOverrides) {
+      mergedUse = { ...mergedUse, ...u };
+    }
+  }
   const testInfo: TestInfo = {
     title: t.title,
     titlePath: t.titlePath,
@@ -717,17 +759,41 @@ export async function runCaseAfterEachOnCleanLane(
       testInfo.timeout = ms;
     },
   };
-  for (const s of [...t.suiteChain].reverse()) {
-    for (const hook of s.afterEach) {
-      try {
-        await withBoundedTeardown(
-          Promise.resolve(hook({}, testInfo)),
-          TEARDOWN_TIMEOUT_MS,
-          "afterEach hook",
-        );
-      } catch (err) {
-        if (firstErr === null) firstErr = err;
+  let apiReq: APIRequestContext | null = null;
+  try {
+    for (const s of [...t.suiteChain].reverse()) {
+      for (const hook of s.afterEach) {
+        try {
+          const needed = extractFixtureNames(hook);
+          const bag: Record<string, any> = {};
+          for (const dep of needed) {
+            if (dep === "request") {
+              if (!apiReq) {
+                apiReq = new APIRequestContext({
+                  baseURL: mergedUse.baseURL,
+                  extraHTTPHeaders: mergedUse.extraHTTPHeaders,
+                });
+              }
+              bag.request = apiReq;
+            } else {
+              throw new Error(
+                `Clean-lane afterEach cannot reconstruct poisoned fixture '${dep}' after hard Worker termination`,
+              );
+            }
+          }
+          await withBoundedTeardown(
+            Promise.resolve(hook(bag, testInfo)),
+            TEARDOWN_TIMEOUT_MS,
+            "afterEach hook",
+          );
+        } catch (err) {
+          if (firstErr === null) firstErr = err;
+        }
       }
+    }
+  } finally {
+    if (apiReq) {
+      await apiReq.dispose().catch(() => {});
     }
   }
   return firstErr;

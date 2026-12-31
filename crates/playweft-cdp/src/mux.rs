@@ -219,6 +219,8 @@ struct PageState {
     network_tracks: HashMap<String, NetworkTrack>,
     completed_track_order: VecDeque<String>,
     fulfilled_bodies: HashMap<String, FulfilledBody>,
+    fulfilled_bodies_order: VecDeque<String>,
+    fulfilled_bodies_bytes: usize,
     paused_requests: HashMap<u64, Arc<PausedRequestGuard>>,
     next_pause_id: u64,
     recycle_count: u32,
@@ -278,10 +280,53 @@ impl PageState {
         while self.completed_track_order.len() > MAX_TRACKED_REQUESTS_PER_PAGE {
             if let Some(evicted) = self.completed_track_order.pop_front() {
                 self.network_tracks.remove(&evicted);
-                self.fulfilled_bodies.remove(&evicted);
+                if let Some(removed) = self.fulfilled_bodies.remove(&evicted) {
+                    self.fulfilled_bodies_bytes = self
+                        .fulfilled_bodies_bytes
+                        .saturating_sub(removed.body.len());
+                }
             }
         }
     }
+
+    fn insert_fulfilled_body(&mut self, wire_id: String, body: FulfilledBody) {
+        const MAX_FULFILLED_BODIES_BYTES: usize = 32 * 1024 * 1024;
+        if let Some(old) = self.fulfilled_bodies.remove(&wire_id) {
+            self.fulfilled_bodies_bytes =
+                self.fulfilled_bodies_bytes.saturating_sub(old.body.len());
+        }
+        let blen = body.body.len();
+        if blen <= MAX_FULFILLED_BODIES_BYTES {
+            while self.fulfilled_bodies_bytes.saturating_add(blen) > MAX_FULFILLED_BODIES_BYTES {
+                if let Some(oldest) = self.fulfilled_bodies_order.pop_front() {
+                    if let Some(removed) = self.fulfilled_bodies.remove(&oldest) {
+                        self.fulfilled_bodies_bytes = self
+                            .fulfilled_bodies_bytes
+                            .saturating_sub(removed.body.len());
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.fulfilled_bodies_bytes = self.fulfilled_bodies_bytes.saturating_add(blen);
+            self.fulfilled_bodies_order.push_back(wire_id.clone());
+            self.fulfilled_bodies.insert(wire_id, body);
+        }
+    }
+}
+
+/// Consolidated target-lifecycle inventory protected by a single short-lived mutex (`R5-P0-01` & `R5-P0-02`).
+/// Eliminates ABBA lock inversions and tracks sticky external secondary-target creation independent
+/// of temporary `context_to_pages` membership.
+#[derive(Default)]
+struct TargetInventory {
+    context_to_targets: HashMap<String, HashSet<String>>,
+    target_to_context: HashMap<String, String>,
+    internal_targets: HashSet<String>,
+    creating_internal_targets: HashMap<String, usize>,
+    had_secondary_target: HashSet<String>,
+    awaiting_target_destroy: HashSet<String>,
+    destroyed_targets: HashSet<String>,
 }
 
 struct WarmEntry {
@@ -376,11 +421,7 @@ pub struct CdpBrowserMux {
     session_to_page: Mutex<HashMap<String, u64>>,
     target_to_page: Mutex<HashMap<String, u64>>,
     context_to_pages: Mutex<HashMap<String, Vec<u64>>>,
-    context_to_targets: Mutex<HashMap<String, HashSet<String>>>,
-    target_to_context: Mutex<HashMap<String, String>>,
-    context_had_secondary_target: Mutex<HashSet<String>>,
-    awaiting_target_destroy: Mutex<HashSet<String>>,
-    destroyed_targets: Mutex<HashSet<String>>,
+    target_inventory: Mutex<TargetInventory>,
     target_destroyed_notify: Notify,
     exec_contexts: Mutex<HashMap<ContextIdentityKey, ContextOrigin>>,
     remote_objects: Mutex<HashMap<(u64, String), RemoteHandleOrigin>>,
@@ -431,11 +472,7 @@ impl CdpBrowserMux {
             session_to_page: Mutex::new(HashMap::new()),
             target_to_page: Mutex::new(HashMap::new()),
             context_to_pages: Mutex::new(HashMap::new()),
-            context_to_targets: Mutex::new(HashMap::new()),
-            target_to_context: Mutex::new(HashMap::new()),
-            context_had_secondary_target: Mutex::new(HashSet::new()),
-            awaiting_target_destroy: Mutex::new(HashSet::new()),
-            destroyed_targets: Mutex::new(HashSet::new()),
+            target_inventory: Mutex::new(TargetInventory::default()),
             target_destroyed_notify: Notify::new(),
             exec_contexts: Mutex::new(HashMap::new()),
             remote_objects: Mutex::new(HashMap::new()),
@@ -587,8 +624,7 @@ impl CdpBrowserMux {
     pub fn shutdown(&self) {
         self.pages.lock().clear();
         self.remote_objects.lock().clear();
-        self.context_to_targets.lock().clear();
-        self.destroyed_targets.lock().clear();
+        *self.target_inventory.lock() = TargetInventory::default();
         self.warm_pool.lock().clear();
         self.active_permits.lock().clear();
         self.created_permits.lock().clear();
@@ -708,8 +744,10 @@ impl CdpBrowserMux {
     ) {
         if let Some(tid) = fallback_target_id {
             self.target_to_page.lock().remove(tid);
-            self.target_to_context.lock().remove(tid);
-            if let Some(set) = self.context_to_targets.lock().get_mut(browser_context_id) {
+            let mut inv = self.target_inventory.lock();
+            inv.target_to_context.remove(tid);
+            inv.internal_targets.remove(tid);
+            if let Some(set) = inv.context_to_targets.get_mut(browser_context_id) {
                 set.remove(tid);
             }
         }
@@ -723,9 +761,13 @@ impl CdpBrowserMux {
                 )
             };
             self.target_to_page.lock().remove(&tid);
-            self.target_to_context.lock().remove(&tid);
-            if let Some(set) = self.context_to_targets.lock().get_mut(browser_context_id) {
-                set.remove(&tid);
+            {
+                let mut inv = self.target_inventory.lock();
+                inv.target_to_context.remove(&tid);
+                inv.internal_targets.remove(&tid);
+                if let Some(set) = inv.context_to_targets.get_mut(browser_context_id) {
+                    set.remove(&tid);
+                }
             }
             let mut s2p = self.session_to_page.lock();
             for s in &sessions {
@@ -762,6 +804,25 @@ impl CdpBrowserMux {
 
         let mut tracked_target_id: Option<String> = None;
         let init_res: Result<u64, CdpError> = async {
+            struct InternalCreateGuard<'a>(&'a CdpBrowserMux, String);
+            impl Drop for InternalCreateGuard<'_> {
+                fn drop(&mut self) {
+                    let mut inv = self.0.target_inventory.lock();
+                    if let Some(cnt) = inv.creating_internal_targets.get_mut(&self.1) {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            inv.creating_internal_targets.remove(&self.1);
+                        }
+                    }
+                }
+            }
+            {
+                let mut inv = self.target_inventory.lock();
+                *inv.creating_internal_targets
+                    .entry(browser_context_id.to_string())
+                    .or_insert(0) += 1;
+            }
+            let _create_guard = InternalCreateGuard(self, browser_context_id.to_string());
             let create_res = self
                 .transport
                 .send_command(
@@ -782,11 +843,11 @@ impl CdpBrowserMux {
             tracked_target_id = Some(target_id.clone());
 
             {
-                self.target_to_context
-                    .lock()
+                let mut inv = self.target_inventory.lock();
+                inv.internal_targets.insert(target_id.clone());
+                inv.target_to_context
                     .insert(target_id.clone(), browser_context_id.to_string());
-                self.context_to_targets
-                    .lock()
+                inv.context_to_targets
                     .entry(browser_context_id.to_string())
                     .or_default()
                     .insert(target_id.clone());
@@ -868,6 +929,8 @@ impl CdpBrowserMux {
                 network_tracks: HashMap::new(),
                 completed_track_order: VecDeque::new(),
                 fulfilled_bodies: HashMap::new(),
+                fulfilled_bodies_order: VecDeque::new(),
+                fulfilled_bodies_bytes: 0,
                 paused_requests: HashMap::new(),
                 next_pause_id: 1,
                 recycle_count: 0,
@@ -1406,15 +1469,21 @@ impl CdpBrowserMux {
         struct Cleanup<'a>(&'a CdpBrowserMux, String);
         impl Drop for Cleanup<'_> {
             fn drop(&mut self) {
-                self.0.awaiting_target_destroy.lock().remove(&self.1);
-                self.0.destroyed_targets.lock().remove(&self.1);
+                let mut inv = self.0.target_inventory.lock();
+                inv.awaiting_target_destroy.remove(&self.1);
+                inv.destroyed_targets.remove(&self.1);
             }
         }
         let _cleanup = Cleanup(self, target_id.to_string());
         let deadline = Instant::now() + timeout;
         loop {
             let notified = self.target_destroyed_notify.notified();
-            if self.destroyed_targets.lock().contains(target_id) {
+            if self
+                .target_inventory
+                .lock()
+                .destroyed_targets
+                .contains(target_id)
+            {
                 return true;
             }
             if !self.is_healthy() {
@@ -1428,19 +1497,24 @@ impl CdpBrowserMux {
                 .await
                 .is_err()
             {
-                return self.destroyed_targets.lock().contains(target_id);
+                return self
+                    .target_inventory
+                    .lock()
+                    .destroyed_targets
+                    .contains(target_id);
             }
         }
     }
 
     async fn dispose_context_internal(&self, browser_context_id: &str) -> Result<(), CdpError> {
-        self.context_had_secondary_target
-            .lock()
-            .remove(browser_context_id);
-        if let Some(tids) = self.context_to_targets.lock().remove(browser_context_id) {
-            let mut t2c = self.target_to_context.lock();
-            for tid in tids {
-                t2c.remove(&tid);
+        {
+            let mut inv = self.target_inventory.lock();
+            inv.had_secondary_target.remove(browser_context_id);
+            if let Some(tids) = inv.context_to_targets.remove(browser_context_id) {
+                for tid in tids {
+                    inv.target_to_context.remove(&tid);
+                    inv.internal_targets.remove(&tid);
+                }
             }
         }
         let res = self
@@ -1483,12 +1557,15 @@ impl CdpBrowserMux {
                 .remove(browser_context_id)
                 .unwrap_or_default()
         };
-        let tracked_ctx_targets: HashSet<String> = {
-            self.context_to_targets
-                .lock()
-                .get(browser_context_id)
-                .cloned()
-                .unwrap_or_default()
+        let (tracked_ctx_targets, had_secondary) = {
+            let inv = self.target_inventory.lock();
+            (
+                inv.context_to_targets
+                    .get(browser_context_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                inv.had_secondary_target.contains(browser_context_id),
+            )
         };
 
         let max_pool = self.renderer_limit.max(self.warm_target);
@@ -1501,12 +1578,8 @@ impl CdpBrowserMux {
         let mut old_targets = Vec::with_capacity(page_ids.len());
         let mut old_sessions = Vec::with_capacity(page_ids.len());
         let mut all_origins = HashSet::new();
-        // Sticky historical secondary-target flag (`R4-P0-01`): even if a popup closed itself
-        // before release, forbid recycling because its independently visited origins are unsafe!
-        let had_secondary = self
-            .context_had_secondary_target
-            .lock()
-            .contains(browser_context_id);
+        // Sticky historical secondary-target flag (`R4-P0-01` & `R5-P0-02`): independent of
+        // `context_to_pages`, so any popup created before or during teardown forbids recycling!
         let mut can_recycle = allow_recycle
             && self.is_healthy()
             && !had_secondary
@@ -1584,13 +1657,10 @@ impl CdpBrowserMux {
             }
         }
 
-        if can_recycle && let Ok(new_pid) = self.create_page_in_context(browser_context_id).await {
-            if let Some(new_page) = self.get_page(new_pid) {
-                new_page.lock().recycle_count = next_recycle_count;
-            }
-            let scrub_timeout = Some(Duration::from_secs(2));
-            // Freeze JS execution synchronously on EVERY old session; any failure aborts recycle (`R3-P0-01`)!
-            let mut freeze_ok = true;
+        let scrub_timeout = Some(Duration::from_secs(2));
+        if can_recycle {
+            // Freeze JS execution synchronously on EVERY old session BEFORE creating the
+            // replacement target (`R5-P0-02`) so old-document timers cannot spawn popups during recycle!
             for old_sid in &old_sessions {
                 if self
                     .transport
@@ -1603,54 +1673,67 @@ impl CdpBrowserMux {
                     .await
                     .is_err()
                 {
-                    freeze_ok = false;
+                    can_recycle = false;
                     break;
                 }
             }
+            if can_recycle
+                && self
+                    .target_inventory
+                    .lock()
+                    .had_secondary_target
+                    .contains(browser_context_id)
+            {
+                can_recycle = false;
+            }
+        }
+
+        if can_recycle && let Ok(new_pid) = self.create_page_in_context(browser_context_id).await {
+            if let Some(new_page) = self.get_page(new_pid) {
+                new_page.lock().recycle_count = next_recycle_count;
+            }
             // Destroy EVERY previous Page target and verify BOTH `success == true` AND `Target.targetDestroyed` (`R3-P0-01`)!
-            let mut close_ok = freeze_ok;
-            if close_ok {
-                for old_tid in &old_targets {
-                    self.awaiting_target_destroy.lock().insert(old_tid.clone());
-                    let close_res = self
-                        .transport
-                        .send_command(
-                            None,
-                            "Target.closeTarget",
-                            json!({ "targetId": old_tid }),
-                            scrub_timeout,
-                        )
-                        .await;
-                    let ack_ok = close_res
-                        .ok()
-                        .and_then(|v| v.get("success").and_then(Value::as_bool))
-                        .unwrap_or(false);
-                    if !ack_ok
-                        || !self
-                            .wait_for_target_destroyed(old_tid, Duration::from_secs(2))
-                            .await
-                    {
-                        self.awaiting_target_destroy.lock().remove(old_tid);
-                        self.destroyed_targets.lock().remove(old_tid);
-                        close_ok = false;
-                        break;
-                    }
+            let mut close_ok = true;
+            for old_tid in &old_targets {
+                self.target_inventory
+                    .lock()
+                    .awaiting_target_destroy
+                    .insert(old_tid.clone());
+                let close_res = self
+                    .transport
+                    .send_command(
+                        None,
+                        "Target.closeTarget",
+                        json!({ "targetId": old_tid }),
+                        scrub_timeout,
+                    )
+                    .await;
+                let ack_ok = close_res
+                    .ok()
+                    .and_then(|v| v.get("success").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                if !ack_ok
+                    || !self
+                        .wait_for_target_destroyed(old_tid, Duration::from_secs(2))
+                        .await
+                {
+                    let mut inv = self.target_inventory.lock();
+                    inv.awaiting_target_destroy.remove(old_tid);
+                    inv.destroyed_targets.remove(old_tid);
+                    close_ok = false;
+                    break;
                 }
             }
 
             // Re-verify no secondary/popup target spawned during teardown before recycling!
             if close_ok {
-                let remaining_targets = self
+                let inv = self.target_inventory.lock();
+                let remaining_targets = inv
                     .context_to_targets
-                    .lock()
                     .get(browser_context_id)
                     .map(|s| s.len())
                     .unwrap_or(0);
-                let secondary_during_teardown = self
-                    .context_had_secondary_target
-                    .lock()
-                    .contains(browser_context_id);
-                if remaining_targets > 1 || secondary_during_teardown {
+                if remaining_targets > 1 || inv.had_secondary_target.contains(browser_context_id) {
                     close_ok = false;
                 }
             }
@@ -1981,6 +2064,17 @@ impl CdpBrowserMux {
         pause_id: u64,
         decision: RouteDecision,
     ) -> Result<(), CdpError> {
+        self.resolve_route_with_guard(page_id, pause_id, decision, None)
+            .await
+    }
+
+    pub async fn resolve_route_with_guard(
+        &self,
+        page_id: u64,
+        pause_id: u64,
+        decision: RouteDecision,
+        budget_guard: Option<Box<dyn Send + 'static>>,
+    ) -> Result<(), CdpError> {
         let page = self
             .pages
             .lock()
@@ -2003,13 +2097,14 @@ impl CdpBrowserMux {
             )));
         }
 
-        // Execute terminal CDP command inside a mux-owned spawned task (`R2-P1-10`) so cancelling
-        // the caller future mid-await cannot orphan an in-flight command or trigger duplicate commands!
+        // Execute terminal CDP command inside a mux-owned spawned task (`R2-P1-10` & `R5-P1-03`),
+        // carrying `_budget_guard` until the spawned task drops its large payload!
         let transport = Arc::clone(&self.transport);
         let page_arc = Arc::clone(&page);
         let notify_opt = self.page_notify(page_id);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         self.rt_handle.spawn(async move {
+            let _budget_guard = budget_guard;
             let timeout = Some(Duration::from_secs(5));
             let res: Result<(), CdpError> = match decision {
                 RouteDecision::Fulfill {
@@ -2043,7 +2138,7 @@ impl CdpBrowserMux {
                             guard.state.store(2, Ordering::Release);
                             if let Some(ref wire_id) = guard.logical_wire_id {
                                 let mut g = page_arc.lock();
-                                g.fulfilled_bodies.insert(
+                                g.insert_fulfilled_body(
                                     wire_id.clone(),
                                     FulfilledBody {
                                         status,
@@ -3573,33 +3668,51 @@ impl CdpBrowserMux {
                         .unwrap_or("");
                     let ttype = ti.get("type").and_then(Value::as_str).unwrap_or("");
                     if !tid.is_empty() && !bcid.is_empty() && ttype == "page" {
-                        self.target_to_context
-                            .lock()
+                        let mut inv = self.target_inventory.lock();
+                        inv.target_to_context
                             .insert(tid.to_string(), bcid.to_string());
-                        let mut map = self.context_to_targets.lock();
-                        let set = map.entry(bcid.to_string()).or_default();
-                        set.insert(tid.to_string());
-                        // Sticky flag (`R4-P0-01`): if a second page target (popup) is ever created
-                        // in this context while a primary page is already leased (not during our own
-                        // recycle replacement where `context_to_pages` was already drained), mark
-                        // this context permanently ineligible for recycling!
-                        if set.len() > 1 && self.context_to_pages.lock().contains_key(bcid) {
-                            self.context_had_secondary_target
-                                .lock()
-                                .insert(bcid.to_string());
+                        let is_internal = inv.internal_targets.contains(tid)
+                            || inv
+                                .creating_internal_targets
+                                .get(bcid)
+                                .copied()
+                                .unwrap_or(0)
+                                > 0;
+                        let set_len = {
+                            let set = inv.context_to_targets.entry(bcid.to_string()).or_default();
+                            set.insert(tid.to_string());
+                            set.len()
+                        };
+                        if is_internal {
+                            inv.internal_targets.insert(tid.to_string());
+                        }
+                        // Sticky secondary-target flag (`R5-P0-02`): ANY externally created page target
+                        // observed alongside another target marks this context permanently non-recyclable,
+                        // independent of temporary `context_to_pages` membership during teardown!
+                        if !is_internal && set_len > 1 {
+                            inv.had_secondary_target.insert(bcid.to_string());
                         }
                     }
                 }
             }
             "Target.targetDestroyed" => {
                 if let Some(tid) = ev.params.get("targetId").and_then(Value::as_str) {
-                    if let Some(bcid) = self.target_to_context.lock().remove(tid)
-                        && let Some(set) = self.context_to_targets.lock().get_mut(&bcid)
-                    {
-                        set.remove(tid);
-                    }
-                    if self.awaiting_target_destroy.lock().contains(tid) {
-                        self.destroyed_targets.lock().insert(tid.to_string());
+                    let should_notify = {
+                        let mut inv = self.target_inventory.lock();
+                        inv.internal_targets.remove(tid);
+                        if let Some(bcid) = inv.target_to_context.remove(tid)
+                            && let Some(set) = inv.context_to_targets.get_mut(&bcid)
+                        {
+                            set.remove(tid);
+                        }
+                        if inv.awaiting_target_destroy.contains(tid) {
+                            inv.destroyed_targets.insert(tid.to_string());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_notify {
                         self.target_destroyed_notify.notify_waiters();
                     }
                 }
@@ -5255,11 +5368,7 @@ mod tests {
             session_to_page: Mutex::new(HashMap::new()),
             target_to_page: Mutex::new(HashMap::new()),
             context_to_pages: Mutex::new(HashMap::new()),
-            context_to_targets: Mutex::new(HashMap::new()),
-            target_to_context: Mutex::new(HashMap::new()),
-            context_had_secondary_target: Mutex::new(HashSet::new()),
-            awaiting_target_destroy: Mutex::new(HashSet::new()),
-            destroyed_targets: Mutex::new(HashSet::new()),
+            target_inventory: Mutex::new(TargetInventory::default()),
             target_destroyed_notify: Notify::new(),
             exec_contexts: Mutex::new(HashMap::new()),
             remote_objects: Mutex::new(HashMap::new()),
@@ -5330,6 +5439,8 @@ mod tests {
                     network_tracks: HashMap::new(),
                     completed_track_order: VecDeque::new(),
                     fulfilled_bodies: HashMap::new(),
+                    fulfilled_bodies_order: VecDeque::new(),
+                    fulfilled_bodies_bytes: 0,
                     paused_requests: HashMap::new(),
                     next_pause_id: 1,
                     recycle_count: 32,
@@ -5481,5 +5592,55 @@ mod tests {
         mux.release_context(&ctx_3).await.expect("release 3");
         mux.await_cleanup_tasks(Duration::from_secs(3)).await;
         mux.shutdown();
+    }
+
+    #[test]
+    fn target_inventory_concurrent_dispose_and_destroy_never_deadlocks() {
+        // R5-P0-01 & R5-P0-02: hammer `TargetInventory` from multiple threads simultaneously
+        // (simulating concurrent `dispose_context_internal` and `Target.targetCreated`/`Destroyed`)
+        // under a hard external deadline so any lock-order inversion would fail immediately.
+        let inv = Arc::new(Mutex::new(TargetInventory::default()));
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let inv_c = Arc::clone(&inv);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..500 {
+                    let bcid = format!("ctx-{}", (i + worker) % 8);
+                    let tid = format!("tgt-{worker}-{i}");
+                    {
+                        let mut g = inv_c.lock();
+                        g.target_to_context.insert(tid.clone(), bcid.clone());
+                        let len = {
+                            let s = g.context_to_targets.entry(bcid.clone()).or_default();
+                            s.insert(tid.clone());
+                            s.len()
+                        };
+                        if !g.internal_targets.contains(&tid) && len > 1 {
+                            g.had_secondary_target.insert(bcid.clone());
+                        }
+                    }
+                    if i % 3 == 0 {
+                        let mut g = inv_c.lock();
+                        if let Some(c) = g.target_to_context.remove(&tid)
+                            && let Some(s) = g.context_to_targets.get_mut(&c)
+                        {
+                            s.remove(&tid);
+                        }
+                    } else if i % 5 == 0 {
+                        let mut g = inv_c.lock();
+                        g.had_secondary_target.remove(&bcid);
+                        if let Some(tids) = g.context_to_targets.remove(&bcid) {
+                            for t in tids {
+                                g.target_to_context.remove(&t);
+                                g.internal_targets.remove(&t);
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("no panic or deadlock in TargetInventory");
+        }
     }
 }

@@ -71,6 +71,13 @@ interface WorkUnit extends WorkUnitMeta {
  * On non-cooperative timeout or teardown quarantine, `terminateHard()` kills the JS isolate
  * and closes its native FFI port handle immediately so abandoned promises/timers cannot resume.
  */
+class RunCancelledError extends Error {
+  constructor() {
+    super("Playweft run cancelled");
+    this.name = "RunCancelledError";
+  }
+}
+
 function effectiveCaseTimeout(t: CollectedTest, projectTimeout: number): number {
   let out = projectTimeout;
   for (const s of t.suiteChain) {
@@ -97,6 +104,10 @@ class TerminableWorkerLane {
       reject: (err: Error) => void;
       resetWatchdog?: (caseTimeoutMs: number) => void;
     }
+  >();
+  private readonly lifecycleByReq = new Map<
+    number,
+    { enteredTestLifecycle: boolean; pendingAfterAllIndices: number[] }
   >();
   private readonly readyPromise: Promise<void>;
 
@@ -155,6 +166,13 @@ class TerminableWorkerLane {
       if (msg.type === "deadline_update") {
         const entry = this.pending.get(msg.reqId);
         entry?.resetWatchdog?.(msg.timeoutMs);
+        return;
+      }
+      if (msg.type === "lifecycle_update") {
+        this.lifecycleByReq.set(msg.reqId, {
+          enteredTestLifecycle: msg.enteredTestLifecycle,
+          pendingAfterAllIndices: msg.pendingAfterAllIndices,
+        });
         return;
       }
       if ("reqId" in msg && msg.reqId !== undefined) {
@@ -264,43 +282,59 @@ class TerminableWorkerLane {
     outcome: "passed" | "failed" | "skipped";
     quarantined: boolean;
     needsAfterEach: boolean;
-    hasAfterAll: boolean;
+    pendingAfterAllIndices: number[];
     diagnostics: Array<Record<string, unknown>>;
   }> {
     const reqId = this.nextReqId++;
+    this.lifecycleByReq.set(reqId, { enteredTestLifecycle: false, pendingAfterAllIndices: [] });
     const watchdogMs =
       params.caseTimeoutMs > 0 ? params.caseTimeoutMs + TEARDOWN_TIMEOUT_MS + 4_000 : undefined;
-    const res = await this.rpc(
-      {
-        type: "run_case",
-        reqId,
-        unit: params.unit,
-        file: params.file,
-        testId: params.testId,
-        attempt: params.attempt,
-        isFinalAttempt: params.isFinalAttempt,
-        expectTimeout: params.expectTimeout,
-        cwd: params.cwd,
-        runId: params.runId,
-        shardStr: params.shardStr,
-        suiteScopeKey: params.suiteScopeKey,
-      },
-      watchdogMs,
-      true,
-    );
-    if (res.type !== "case_done") {
-      throw new Error(`Unexpected lane response '${res.type}'`);
+    try {
+      const res = await this.rpc(
+        {
+          type: "run_case",
+          reqId,
+          unit: params.unit,
+          file: params.file,
+          testId: params.testId,
+          attempt: params.attempt,
+          isFinalAttempt: params.isFinalAttempt,
+          expectTimeout: params.expectTimeout,
+          cwd: params.cwd,
+          runId: params.runId,
+          shardStr: params.shardStr,
+          suiteScopeKey: params.suiteScopeKey,
+        },
+        watchdogMs,
+        true,
+      );
+      if (res.type !== "case_done") {
+        throw new Error(`Unexpected lane response '${res.type}'`);
+      }
+      if (res.quarantined) {
+        this.quarantined = true;
+      }
+      const lc = this.lifecycleByReq.get(reqId);
+      this.lifecycleByReq.delete(reqId);
+      return {
+        outcome: res.outcome,
+        quarantined: res.quarantined,
+        needsAfterEach: Boolean(res.needsAfterEach),
+        pendingAfterAllIndices: res.pendingAfterAllIndices ?? lc?.pendingAfterAllIndices ?? [],
+        diagnostics: res.diagnostics,
+      };
+    } catch (err) {
+      // Preserve incrementally reported cleanup obligations even when hard watchdog kills the Worker (`R5-P1-04`)!
+      const lc = this.lifecycleByReq.get(reqId);
+      this.lifecycleByReq.delete(reqId);
+      const wrapped = err instanceof Error ? err : new Error(String(err));
+      (
+        wrapped as Error & {
+          lifecycle?: { enteredTestLifecycle: boolean; pendingAfterAllIndices: number[] };
+        }
+      ).lifecycle = lc;
+      throw wrapped;
     }
-    if (res.quarantined) {
-      this.quarantined = true;
-    }
-    return {
-      outcome: res.outcome,
-      quarantined: res.quarantined,
-      needsAfterEach: Boolean(res.needsAfterEach),
-      hasAfterAll: Boolean(res.hasAfterAll),
-      diagnostics: res.diagnostics,
-    };
   }
 
   async runAfterEach(params: {
@@ -331,10 +365,11 @@ class TerminableWorkerLane {
   async runAfterAllForTest(
     file: string,
     testId: string,
+    suiteIndices: number[],
     projectName: string,
     projectTimeout: number,
   ): Promise<string | null> {
-    if (this.terminated || this.quarantined) return null;
+    if (this.terminated || this.quarantined || suiteIndices.length === 0) return null;
     const reqId = this.nextReqId++;
     const res = await this.rpc(
       {
@@ -342,6 +377,7 @@ class TerminableWorkerLane {
         reqId,
         file,
         testId,
+        suiteIndices,
         projectName,
         projectTimeout,
       },
@@ -413,8 +449,10 @@ class TerminableWorkerLane {
   }
 
   terminateHard(): void {
-    this.registry.delete(this);
-    if (this.terminated) return;
+    if (this.terminated) {
+      this.registry.delete(this);
+      return;
+    }
     this.terminated = true;
     const err = new Error("Worker lane terminated");
     for (const entry of this.pending.values()) {
@@ -435,6 +473,7 @@ class TerminableWorkerLane {
         // ignore if already closed
       }
     }
+    this.registry.delete(this);
   }
 }
 
@@ -987,8 +1026,10 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
 
   let stopWebServers: (() => Promise<void>) | null = null;
   let peakActiveLeases = 0;
+  let runCancelled = false;
   const allLanes = new Set<TerminableWorkerLane>();
   const idleLanes: TerminableWorkerLane[] = [];
+  const activeUnitTasks = new Set<Promise<void>>();
   let passed = 0;
   let failed = 0;
   let flaky = 0;
@@ -1102,9 +1143,16 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     };
 
     const createFreshLane = async (projectIdx: number): Promise<TerminableWorkerLane> => {
+      if (runCancelled) {
+        throw new RunCancelledError();
+      }
       const lane = new TerminableWorkerLane(engine!.engineId, defaultTimeout, projectIdx, allLanes);
       try {
         await lane.waitReady();
+        if (runCancelled) {
+          lane.terminateHard();
+          throw new RunCancelledError();
+        }
       } catch (err) {
         lane.terminateHard();
         throw err;
@@ -1162,8 +1210,9 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
           waveSettled = true;
           clearInterval(schedTimer);
           if (err !== undefined) {
-            // Stop and hard-terminate EVERY owned Worker (including concurrently active sibling
-            // lanes) before rejecting so no delayed side effects can run after shutdown (`R4-P1-01`).
+            // Set run-wide cancellation barrier FIRST (`R5-P1-01`) so sibling catch/retry paths
+            // cannot construct replacement Workers while shutting down!
+            runCancelled = true;
             pendingUnits.length = 0;
             for (const l of [...allLanes]) {
               l.terminateHard();
@@ -1235,14 +1284,16 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
               if (cand.lockKey) heldLocks.add(cand.lockKey);
               dispatched = true;
 
-              void (async () => {
+              const task = (async () => {
                 let lane: TerminableWorkerLane | null = null;
                 try {
+                  if (runCancelled) throw new RunCancelledError();
                   // Slot/lane acquisition is strictly INSIDE `try/finally` (`R3-P1-06`) so any
                   // prior teardown error or port init failure settles wave accounting cleanly!
                   lane = await acquireLaneForProject(cand.projectIdx);
                   const replaceQuarantinedLane = async (): Promise<TerminableWorkerLane> => {
                     lane?.terminateHard();
+                    if (runCancelled) throw new RunCancelledError();
                     lane = await createFreshLane(cand.projectIdx);
                     return lane;
                   };
@@ -1250,6 +1301,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
                     cand,
                     () => lane!,
                     replaceQuarantinedLane,
+                    () => runCancelled,
                     cwd,
                     runId,
                     shardStr,
@@ -1265,14 +1317,16 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
                   if (stats.failed > 0) {
                     failedProjectNames.add(cand.projectName);
                   }
-                  if (lane.quarantined) {
+                  if (lane.quarantined || runCancelled) {
                     lane.terminateHard();
                   } else {
                     idleLanes.push(lane);
                   }
                 } catch (err) {
                   lane?.terminateHard();
-                  finishWave(err);
+                  if (!(err instanceof RunCancelledError)) {
+                    finishWave(err);
+                  }
                 } finally {
                   activeTotal -= 1;
                   activeByProjectIdx.set(
@@ -1283,6 +1337,8 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
                   pump();
                 }
               })();
+              activeUnitTasks.add(task);
+              void task.finally(() => activeUnitTasks.delete(task));
               break;
             }
           }
@@ -1306,6 +1362,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       peakActiveLeases = engine.peakActiveLeases();
     }
   } finally {
+    runCancelled = true;
     if (engine) {
       peakActiveLeases = Math.max(peakActiveLeases, engine.peakActiveLeases());
     }
@@ -1313,6 +1370,13 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       lane.terminateHard();
     }
     idleLanes.length = 0;
+    // Join all dispatched unit closures before dropping engine & webServer ownership (`R5-P1-01`).
+    if (activeUnitTasks.size > 0) {
+      await Promise.race([Promise.allSettled([...activeUnitTasks]), Bun.sleep(2_000)]);
+    }
+    for (const lane of [...allLanes]) {
+      lane.terminateHard();
+    }
     engine?.shutdown();
     if (stopWebServers) {
       await stopWebServers();
@@ -1398,6 +1462,7 @@ async function executeWorkUnitInLanes(
   unit: WorkUnit,
   getLane: () => TerminableWorkerLane,
   replaceQuarantinedLane: () => Promise<TerminableWorkerLane>,
+  isCancelled: () => boolean,
   cwd: string,
   runId: string,
   shardStr: string,
@@ -1433,8 +1498,9 @@ async function executeWorkUnitInLanes(
         const curLane = getLane();
         let outcome: "passed" | "failed" | "skipped";
         let needsAfterEach = false;
-        let hadAfterAll = false;
+        let pendingAfterAllIndices: number[] = [];
         try {
+          if (isCancelled()) throw new RunCancelledError();
           const res = await curLane.runCase({
             unit: unitMeta,
             file: t.file,
@@ -1453,10 +1519,23 @@ async function executeWorkUnitInLanes(
           }
           outcome = res.outcome;
           needsAfterEach = res.needsAfterEach;
-          hadAfterAll = res.hasAfterAll;
-        } catch {
+          pendingAfterAllIndices = res.pendingAfterAllIndices;
+        } catch (err) {
+          if (isCancelled() || err instanceof RunCancelledError) {
+            throw new RunCancelledError();
+          }
           curLane.quarantined = true;
           outcome = "failed";
+          const lc = (
+            err as Error & {
+              lifecycle?: { enteredTestLifecycle: boolean; pendingAfterAllIndices: number[] };
+            }
+          ).lifecycle;
+          if (lc) {
+            needsAfterEach =
+              lc.enteredTestLifecycle && t.suiteChain.some((s) => s.afterEach.length > 0);
+            pendingAfterAllIndices = lc.pendingAfterAllIndices;
+          }
         }
         if (outcome === "passed") {
           attemptPassed += 1;
@@ -1466,7 +1545,8 @@ async function executeWorkUnitInLanes(
           groupFailed = true;
         }
         if (curLane.quarantined) {
-          // Immediately terminate poisoned Worker BEFORE running external afterEach/afterAll (`R4-P1-06`).
+          if (isCancelled()) throw new RunCancelledError();
+          // Immediately terminate poisoned Worker BEFORE running external afterEach/afterAll (`R4-P1-06` & `R5-P1-02`).
           const freshLane = await replaceQuarantinedLane();
           if (needsAfterEach) {
             const aeErr = await freshLane.runAfterEach({
@@ -1480,10 +1560,11 @@ async function executeWorkUnitInLanes(
               groupFailed = true;
             }
           }
-          if (hadAfterAll) {
+          if (pendingAfterAllIndices.length > 0) {
             const aaErr = await freshLane.runAfterAllForTest(
               t.file,
               t.id,
+              pendingAfterAllIndices,
               unit.projectName,
               unit.projectTimeout,
             );
@@ -1556,8 +1637,9 @@ async function executeWorkUnitInLanes(
       const curLane = getLane();
       let outcome: "passed" | "failed" | "skipped";
       let needsAfterEach = false;
-      let hadAfterAll = false;
+      let pendingAfterAllIndices: number[] = [];
       try {
+        if (isCancelled()) throw new RunCancelledError();
         const res = await curLane.runCase({
           unit: unitMeta,
           file: t.file,
@@ -1576,14 +1658,33 @@ async function executeWorkUnitInLanes(
         }
         outcome = res.outcome;
         needsAfterEach = res.needsAfterEach;
-        hadAfterAll = res.hasAfterAll;
-      } catch {
+        pendingAfterAllIndices = res.pendingAfterAllIndices;
+      } catch (err) {
+        if (isCancelled() || err instanceof RunCancelledError) {
+          throw new RunCancelledError();
+        }
         curLane.quarantined = true;
         outcome = "failed";
+        const lc = (
+          err as Error & {
+            lifecycle?: { enteredTestLifecycle: boolean; pendingAfterAllIndices: number[] };
+          }
+        ).lifecycle;
+        if (lc) {
+          needsAfterEach =
+            lc.enteredTestLifecycle && t.suiteChain.some((s) => s.afterEach.length > 0);
+          pendingAfterAllIndices = lc.pendingAfterAllIndices;
+        }
       }
       if (curLane.quarantined) {
-        // Immediately kill poisoned Worker BEFORE running external afterEach/afterAll (`R4-P1-06`).
-        if (needsAfterEach || hadAfterAll || !isFinal || tIdx + 1 < unit.tests.length) {
+        if (isCancelled()) throw new RunCancelledError();
+        // Immediately kill poisoned Worker BEFORE running external afterEach/afterAll (`R4-P1-06` & `R5-P1-02`).
+        if (
+          needsAfterEach ||
+          pendingAfterAllIndices.length > 0 ||
+          !isFinal ||
+          tIdx + 1 < unit.tests.length
+        ) {
           const freshLane = await replaceQuarantinedLane();
           scopeKey = `scope_${nextSuiteScopeSeq++}`;
           if (needsAfterEach) {
@@ -1598,10 +1699,11 @@ async function executeWorkUnitInLanes(
               outcome = "failed";
             }
           }
-          if (hadAfterAll) {
+          if (pendingAfterAllIndices.length > 0) {
             const aaErr = await freshLane.runAfterAllForTest(
               t.file,
               t.id,
+              pendingAfterAllIndices,
               unit.projectName,
               unit.projectTimeout,
             );

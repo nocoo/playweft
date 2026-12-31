@@ -210,8 +210,21 @@ fn set_cloexec(fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
+const MAX_WRITER_QUEUED_BYTES: usize = 128 * 1024 * 1024;
+
+struct WriterBytePermit {
+    bytes: usize,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for WriterBytePermit {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 enum WriterMsg {
-    Frame(Vec<u8>),
+    Frame(Vec<u8>, WriterBytePermit),
     Shutdown,
 }
 
@@ -227,6 +240,7 @@ pub struct CdpPipeTransport {
     closed_flag: Arc<AtomicBool>,
     in_flight: Arc<Mutex<InFlightMap>>,
     write_tx: Mutex<Option<mpsc::Sender<WriterMsg>>>,
+    writer_queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
     child_pid_atomic: AtomicU32,
     child: Mutex<Option<Child>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
@@ -322,6 +336,7 @@ impl CdpPipeTransport {
         }));
 
         let (write_tx, mut write_rx) = mpsc::channel::<WriterMsg>(2048);
+        let writer_queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let writer_in_flight = Arc::clone(&in_flight);
         let writer_closed = Arc::clone(&closed_flag);
@@ -334,8 +349,8 @@ impl CdpPipeTransport {
                     if writer_closed.load(Ordering::Acquire) {
                         break;
                     }
-                    let mut payload = match msg {
-                        WriterMsg::Frame(bytes) => bytes,
+                    let (mut payload, _permit) = match msg {
+                        WriterMsg::Frame(bytes, permit) => (bytes, permit),
                         WriterMsg::Shutdown => break,
                     };
                     payload.push(0);
@@ -436,6 +451,7 @@ impl CdpPipeTransport {
             closed_flag,
             in_flight,
             write_tx: Mutex::new(Some(write_tx)),
+            writer_queued_bytes,
             child_pid_atomic: AtomicU32::new(spawned_pid),
             child: Mutex::new(Some(child)),
             writer_thread: Mutex::new(Some(writer_handle)),
@@ -528,6 +544,30 @@ impl CdpPipeTransport {
         };
         let encoded =
             serde_json::to_vec(&msg).map_err(|e| CdpError::InvalidInput(e.to_string()))?;
+        let frame_bytes = encoded.len().saturating_add(1);
+        // Reserve aggregate CDP writer byte budget (`R5-P1-03`) before enqueueing!
+        let mut cur_q = self.writer_queued_bytes.load(Ordering::Acquire);
+        loop {
+            if cur_q.saturating_add(frame_bytes) > MAX_WRITER_QUEUED_BYTES {
+                return Err(CdpError::InvalidInput(format!(
+                    "CDP writer byte budget exceeded ({} + {} > {})",
+                    cur_q, frame_bytes, MAX_WRITER_QUEUED_BYTES
+                )));
+            }
+            match self.writer_queued_bytes.compare_exchange_weak(
+                cur_q,
+                cur_q + frame_bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_q = actual,
+            }
+        }
+        let byte_permit = WriterBytePermit {
+            bytes: frame_bytes,
+            queued: Arc::clone(&self.writer_queued_bytes),
+        };
 
         let (tx, rx) = oneshot::channel();
         {
@@ -550,7 +590,12 @@ impl CdpPipeTransport {
             match deadline {
                 Some((orig_dur, dl)) => {
                     let rem = dl.saturating_duration_since(Instant::now());
-                    match tokio::time::timeout(rem, sender.send(WriterMsg::Frame(encoded))).await {
+                    match tokio::time::timeout(
+                        rem,
+                        sender.send(WriterMsg::Frame(encoded, byte_permit)),
+                    )
+                    .await
+                    {
                         Ok(Ok(())) => Ok(()),
                         Ok(Err(_)) => Err(CdpError::ConnectionClosed),
                         Err(_) => Err(CdpError::CommandTimeout {
@@ -560,7 +605,7 @@ impl CdpPipeTransport {
                     }
                 }
                 None => sender
-                    .send(WriterMsg::Frame(encoded))
+                    .send(WriterMsg::Frame(encoded, byte_permit))
                     .await
                     .map_err(|_| CdpError::ConnectionClosed),
             }

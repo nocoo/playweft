@@ -46,6 +46,7 @@ export type LaneRequest =
       reqId: number;
       file: string;
       testId: string;
+      suiteIndices: number[];
       projectName: string;
       projectTimeout: number;
     }
@@ -77,12 +78,18 @@ export type LaneResponse =
       timeoutMs: number;
     }
   | {
+      type: "lifecycle_update";
+      reqId: number;
+      enteredTestLifecycle: boolean;
+      pendingAfterAllIndices: number[];
+    }
+  | {
       type: "case_done";
       reqId: number;
       outcome: "passed" | "failed" | "skipped";
       quarantined: boolean;
       needsAfterEach?: boolean;
-      hasAfterAll?: boolean;
+      pendingAfterAllIndices?: number[];
       diagnostics: Array<Record<string, unknown>>;
     }
   | {
@@ -179,6 +186,7 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
           }
           const diagnostics: Array<Record<string, unknown>> = [];
           let needsAfterEach = false;
+          let lastPendingAfterAllIndices: number[] = [];
           const outcome = await executeSingleCaseInLane(
             target,
             msg.unit,
@@ -201,6 +209,15 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
             () => {
               needsAfterEach = true;
             },
+            (update) => {
+              lastPendingAfterAllIndices = update.pendingAfterAllIndices;
+              postMessage({
+                type: "lifecycle_update",
+                reqId: msg.reqId,
+                enteredTestLifecycle: update.enteredTestLifecycle,
+                pendingAfterAllIndices: update.pendingAfterAllIndices,
+              });
+            },
           );
           postMessage({
             type: "case_done",
@@ -208,7 +225,7 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
             outcome,
             quarantined: slot.quarantined,
             needsAfterEach,
-            hasAfterAll: sc.afterAllPending.length > 0,
+            pendingAfterAllIndices: lastPendingAfterAllIndices,
             diagnostics,
           });
           break;
@@ -239,11 +256,17 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
           const tests = await loadTestsForFile(msg.file);
           const target = tests.find((t) => t.id === msg.testId);
           let errMsg: string | null = null;
-          if (target) {
-            const suitesWithAfterAll = target.suiteChain.filter((s) => s.afterAll.length > 0);
-            if (suitesWithAfterAll.length > 0) {
+          if (target && msg.suiteIndices.length > 0) {
+            const suitesToRun: SuiteNode[] = [];
+            for (const idx of msg.suiteIndices) {
+              const s = target.suiteChain[idx];
+              if (s && s.afterAll.length > 0) {
+                suitesToRun.push(s);
+              }
+            }
+            if (suitesToRun.length > 0) {
               const err = await runSuiteAfterAllHooks(
-                suitesWithAfterAll,
+                suitesToRun,
                 msg.projectName,
                 msg.projectTimeout,
               );
