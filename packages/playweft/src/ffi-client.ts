@@ -1,6 +1,6 @@
-import { dlopen, FFIType, ptr, suffix } from "bun:ffi";
 import { existsSync } from "node:fs";
-import { Socket } from "node:net";
+import { createRequire } from "node:module";
+import { createConnection, Socket } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -41,7 +41,8 @@ export function resolveNativeLibPath(): string {
     return process.env.PLAYWEFT_NATIVE_LIB;
   }
   const here = dirname(fileURLToPath(import.meta.url));
-  const libName = `libplayweft.${suffix}`;
+  const ext = process.platform === "darwin" ? "dylib" : process.platform === "win32" ? "dll" : "so";
+  const libName = `libplayweft.${ext}`;
   const candidates = [
     resolve(here, "../native", libName),
     resolve(here, "../../../target/release", libName),
@@ -78,9 +79,48 @@ export function resolveWatchdogBinPath(): string {
   );
 }
 
+export function resolveDaemonBinPath(): string {
+  if (process.env.PLAYWEFT_DAEMON_BIN) {
+    if (existsSync(process.env.PLAYWEFT_DAEMON_BIN)) {
+      return process.env.PLAYWEFT_DAEMON_BIN;
+    }
+    throw new Error(`PLAYWEFT_DAEMON_BIN does not exist: ${process.env.PLAYWEFT_DAEMON_BIN}`);
+  }
+  const here = dirname(fileURLToPath(import.meta.url));
+  const binName = process.platform === "win32" ? "playweftd.exe" : "playweftd";
+  const candidates = [
+    resolve(here, "../native", binName),
+    resolve(here, "../../../target/daemon-release", binName),
+    resolve(here, "../../../target/release", binName),
+    resolve(here, "../../../target/debug", binName),
+  ];
+  for (const cand of candidates) {
+    if (existsSync(cand)) {
+      return cand;
+    }
+  }
+  throw new Error(`Playweft daemon binary (${binName}) not found. Run 'bun run build:rust' first.`);
+}
+
+type BunFfiModule = typeof import("bun:ffi");
+let cachedBunFfi: BunFfiModule | null = null;
+
+function getBunFfi(): BunFfiModule {
+  if (!cachedBunFfi) {
+    const req = createRequire(import.meta.url);
+    cachedBunFfi = req("bun:ffi") as BunFfiModule;
+  }
+  return cachedBunFfi;
+}
+
+function ffiPtr(view: ArrayBufferView): ReturnType<BunFfiModule["ptr"]> {
+  return getBunFfi().ptr(view as Uint8Array);
+}
+
 type NativeSymbols = ReturnType<typeof loadSymbols>;
 
 function loadSymbols() {
+  const { dlopen, FFIType } = getBunFfi();
   const libPath = resolveNativeLibPath();
   return dlopen(libPath, {
     pw_engine_init: {
@@ -163,7 +203,12 @@ export function encodeDiagnosticJsonlNative(frame: Record<string, unknown>): str
   const src = encodeJsonPayload(frame);
   const dst = new Uint8Array(2048);
   const n = Number(
-    lib.symbols.pw_encode_diagnostic_jsonl(ptr(src), src.byteLength, ptr(dst), dst.byteLength),
+    lib.symbols.pw_encode_diagnostic_jsonl(
+      ffiPtr(src),
+      src.byteLength,
+      ffiPtr(dst),
+      dst.byteLength,
+    ),
   );
   if (n <= 0) {
     throw new Error(`pw_encode_diagnostic_jsonl failed (${n})`);
@@ -176,7 +221,7 @@ export function encodeDiagnosticYamlNative(frame: Record<string, unknown>): stri
   const src = encodeJsonPayload(frame);
   const dst = new Uint8Array(2048);
   const n = Number(
-    lib.symbols.pw_encode_diagnostic_yaml(ptr(src), src.byteLength, ptr(dst), dst.byteLength),
+    lib.symbols.pw_encode_diagnostic_yaml(ffiPtr(src), src.byteLength, ffiPtr(dst), dst.byteLength),
   );
   if (n <= 0) {
     throw new Error(`pw_encode_diagnostic_yaml failed (${n})`);
@@ -193,7 +238,7 @@ export function redactSensitiveNative(input: string): string {
     for (let attempt = 0; attempt < 3; attempt++) {
       const dst = new Uint8Array(cap);
       const n = Number(
-        lib.symbols.pw_redact_sensitive(ptr(src), src.byteLength, ptr(dst), dst.byteLength),
+        lib.symbols.pw_redact_sensitive(ffiPtr(src), src.byteLength, ffiPtr(dst), dst.byteLength),
       );
       if (n >= 0) {
         return textDecoder.decode(dst.subarray(0, n));
@@ -218,6 +263,81 @@ export function openWorkerPort(engineId: bigint, defaultTimeoutMs = 30_000): Por
   return new PortClient(engineId, handle, defaultTimeoutMs, () => {});
 }
 
+export function openDaemonWorkerPort(
+  socketPath: string,
+  sessionToken: string,
+  defaultTimeoutMs = 30_000,
+): Promise<PortClient> {
+  return new Promise<PortClient>((resolvePort, rejectPort) => {
+    const sock = createConnection(socketPath);
+    let settled = false;
+    let buf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      rejectPort(new Error("Daemon port_open handshake timed out"));
+    }, 4_000);
+
+    sock.once("connect", () => {
+      sock.write(`${JSON.stringify({ kind: "port_open", session_token: sessionToken })}\n`);
+    });
+
+    const onHandshakeData = (chunk: Buffer) => {
+      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+      const nlIdx = buf.indexOf(0x0a);
+      if (nlIdx === -1 || settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.removeListener("data", onHandshakeData);
+      sock.removeAllListeners("error");
+      sock.removeAllListeners("close");
+      try {
+        const parsed = JSON.parse(buf.subarray(0, nlIdx).toString("utf8")) as {
+          ok?: boolean;
+          port_handle?: string;
+          error?: string;
+        };
+        if (!parsed.ok || !parsed.port_handle) {
+          sock.destroy();
+          rejectPort(new Error(parsed.error ?? "Daemon port_open rejected"));
+          return;
+        }
+        const rest = buf.subarray(nlIdx + 1);
+        const initialBytes = rest.byteLength > 0 ? new Uint8Array(rest) : undefined;
+        resolvePort(
+          new PortClient(
+            0n,
+            BigInt(parsed.port_handle),
+            defaultTimeoutMs,
+            () => {},
+            sock,
+            initialBytes,
+          ),
+        );
+      } catch (err) {
+        sock.destroy();
+        rejectPort(err instanceof Error ? err : new Error(String(err)));
+      }
+    };
+
+    sock.on("data", onHandshakeData);
+    sock.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      rejectPort(err);
+    });
+    sock.once("close", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectPort(new Error("Daemon socket closed before port_open completed"));
+    });
+  });
+}
+
 export function closeRawPortHandle(engineId: bigint, portHandle: bigint): void {
   getNative().symbols.pw_port_close(engineId, portHandle);
 }
@@ -238,6 +358,8 @@ export interface EngineInitOptions {
 }
 
 export class NativeEngine {
+  readonly mode = "ffi" as const;
+  readonly daemonPid = null;
   readonly engineId: bigint;
   readonly defaultTimeoutMs: number;
   private closed = false;
@@ -247,7 +369,7 @@ export class NativeEngine {
     const lib = getNative();
     this.defaultTimeoutMs = opts.default_timeout_ms ?? 30_000;
     const cfgBytes = encodeJsonPayload(opts);
-    const id = BigInt(lib.symbols.pw_engine_init(ptr(cfgBytes), cfgBytes.byteLength));
+    const id = BigInt(lib.symbols.pw_engine_init(ffiPtr(cfgBytes), cfgBytes.byteLength));
     if (id === ERR_INSUFFICIENT_RESOURCES) {
       throw new Error("InsufficientResourceError: startup CPU, memory, or FD hard cap is 0");
     }
@@ -311,6 +433,17 @@ export class NativeEngine {
     }
     getNative().symbols.pw_engine_shutdown(this.engineId);
   }
+
+  closePortFromCoordinator(portHandle: bigint): void {
+    if (this.closed || portHandle === 0n) return;
+    closeRawPortHandle(this.engineId, portHandle);
+  }
+
+  async finishAndShutdown(): Promise<number> {
+    const peak = this.peakActiveLeases();
+    this.shutdown();
+    return peak;
+  }
 }
 
 interface PendingCall {
@@ -353,6 +486,12 @@ export class PortClient {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private backpressureExpiryTimer: ReturnType<typeof setInterval> | null = null;
   private notifySocket: Socket | null = null;
+  private udsSocket: Socket | null = null;
+  private udsRecvBuf = new Uint8Array(0);
+  private readonly blobReaders = new Map<
+    number,
+    { origReqId: number; targetSeq: number; chunks: Uint8Array[]; totalBytes: number }
+  >();
   private readonly onClosedHook: () => void;
 
   constructor(
@@ -360,11 +499,24 @@ export class PortClient {
     portHandle: bigint,
     defaultTimeoutMs: number,
     onClosedHook: () => void,
+    udsSocket: Socket | null = null,
+    initialUdsBytes?: Uint8Array,
   ) {
     this.engineId = engineId;
     this.portHandle = portHandle;
     this.defaultTimeoutMs = defaultTimeoutMs;
     this.onClosedHook = onClosedHook;
+    if (udsSocket) {
+      this.udsSocket = udsSocket;
+      udsSocket.on("data", (chunk: Buffer) => this.onUdsData(chunk));
+      udsSocket.on("error", () => this.close());
+      udsSocket.on("close", () => this.close());
+      udsSocket.unref();
+      if (initialUdsBytes && initialUdsBytes.byteLength > 0) {
+        this.onUdsData(initialUdsBytes);
+      }
+      return;
+    }
     const dupFd = Number(getNative().symbols.pw_port_dup_notify_fd(engineId, portHandle));
     if (dupFd >= 0) {
       let adopted = false;
@@ -420,6 +572,14 @@ export class PortClient {
         }
       }, 10);
     }
+    if (this.udsSocket) {
+      if (this.hasActiveWork()) {
+        this.udsSocket.ref();
+      } else {
+        this.udsSocket.unref();
+      }
+      return;
+    }
     if (this.notifySocket) {
       if (this.hasActiveWork()) {
         this.notifySocket.ref();
@@ -450,6 +610,24 @@ export class PortClient {
     this.subs.delete(subId);
   }
 
+  private submitRawFrame(frame: Uint8Array): number {
+    if (this.closed) {
+      return -4;
+    }
+    if (this.udsSocket) {
+      this.udsSocket.write(frame);
+      return 0;
+    }
+    return Number(
+      getNative().symbols.pw_submit(
+        this.engineId,
+        this.portHandle,
+        ffiPtr(frame),
+        frame.byteLength,
+      ),
+    );
+  }
+
   private abortUploadedChunk(chunkId: number | undefined): void {
     if (chunkId === undefined || this.closed) return;
     const body = new Uint8Array(4);
@@ -462,7 +640,7 @@ export class PortClient {
       timeoutMs: 1_000,
       payload: body,
     });
-    getNative().symbols.pw_submit(this.engineId, this.portHandle, ptr(frame), frame.byteLength);
+    this.submitRawFrame(frame);
   }
 
   cancelRequest(targetReqId: number): void {
@@ -491,8 +669,10 @@ export class PortClient {
       timeoutMs: 1_000,
       payload: cancelBody,
     });
-    getNative().symbols.pw_submit(this.engineId, this.portHandle, ptr(frame), frame.byteLength);
-    queueMicrotask(() => this.drainOnce());
+    this.submitRawFrame(frame);
+    if (!this.udsSocket) {
+      queueMicrotask(() => this.drainOnce());
+    }
   }
 
   private allocateReqId(): number {
@@ -696,7 +876,9 @@ export class PortClient {
       });
       this.trySubmitOrEnqueue(spec, reqId, deadlineAtMs, uploadedChunkId, reject);
       this.ensurePolling();
-      queueMicrotask(() => this.drainOnce());
+      if (!this.udsSocket) {
+        queueMicrotask(() => this.drainOnce());
+      }
     });
   }
 
@@ -726,10 +908,7 @@ export class PortClient {
       reject(new PlayweftWireError(WireStatus.Timeout, "operation timed out before submission"));
       return;
     }
-    const lib = getNative();
-    const rc = Number(
-      lib.symbols.pw_submit(this.engineId, this.portHandle, ptr(frame), frame.byteLength),
-    );
+    const rc = this.submitRawFrame(frame);
     if (rc === 0) {
       return;
     }
@@ -769,7 +948,6 @@ export class PortClient {
   }
 
   private flushSingleQueue(q: BackpressureEntry[]): void {
-    const lib = getNative();
     while (q.length > 0 && !this.closed) {
       const head = q[0]!;
       let frame: Uint8Array | null;
@@ -794,9 +972,7 @@ export class PortClient {
         );
         continue;
       }
-      const rc = Number(
-        lib.symbols.pw_submit(this.engineId, this.portHandle, ptr(frame), frame.byteLength),
-      );
+      const rc = this.submitRawFrame(frame);
       if (rc === 0) {
         q.shift();
       } else if (rc === ERR_BACKPRESSURE) {
@@ -817,8 +993,146 @@ export class PortClient {
     this.flushSingleQueue(this.backpressureQueue);
   }
 
+  private settlePendingResult(
+    reqId: number,
+    status: number,
+    targetSeq: number,
+    payload: Uint8Array,
+  ) {
+    const waiter = this.pending.get(reqId);
+    if (!waiter) return;
+    this.pending.delete(reqId);
+    if (status === WireStatus.Ok) {
+      waiter.resolve({ targetSeq, data: payload });
+    } else {
+      let msg = `Wire error (status=${status})`;
+      try {
+        const parsed = JSON.parse(textDecoder.decode(payload)) as { error?: string };
+        if (parsed.error) {
+          msg = parsed.error;
+        }
+      } catch {
+        // keep default message
+      }
+      waiter.reject(new PlayweftWireError(status, msg));
+    }
+  }
+
+  private onUdsData(chunk: Uint8Array): void {
+    if (this.closed || chunk.byteLength === 0) return;
+    if (this.udsRecvBuf.byteLength === 0) {
+      this.udsRecvBuf =
+        chunk instanceof Buffer
+          ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+          : chunk;
+    } else {
+      const merged = new Uint8Array(this.udsRecvBuf.byteLength + chunk.byteLength);
+      merged.set(this.udsRecvBuf, 0);
+      merged.set(chunk, this.udsRecvBuf.byteLength);
+      this.udsRecvBuf = merged;
+    }
+
+    let offset = 0;
+    let sawWriteCredit = false;
+    while (this.udsRecvBuf.byteLength - offset >= HEADER_LEN) {
+      const hdr = decodeCompletionHeader(this.udsRecvBuf, offset);
+      const bodyStart = offset + HEADER_LEN;
+      const bodyEnd = bodyStart + hdr.wireLen;
+      if (bodyEnd > this.udsRecvBuf.byteLength) {
+        break;
+      }
+
+      if (hdr.frameKind === FrameKind.WriteCredit) {
+        sawWriteCredit = true;
+        offset = bodyEnd;
+        continue;
+      }
+
+      if (hdr.storageMode === StorageMode.LargeBlobRef) {
+        const refBytes = this.udsRecvBuf.slice(bodyStart, bodyStart + 16);
+        const readReqId = this.allocateReqId();
+        this.blobReaders.set(readReqId, {
+          origReqId: hdr.reqId,
+          targetSeq: hdr.targetSeq,
+          chunks: [],
+          totalBytes: 0,
+        });
+        const readFrame = encodeRequestFrame({
+          hdrFlags: HDR_FLAG_TRANSPORT_CONTROL,
+          opcode: TransportControl.ReadBlob as unknown as OpcodeValue,
+          subcode: 0,
+          reqId: readReqId,
+          timeoutMs: 30_000,
+          payload: refBytes,
+        });
+        this.submitRawFrame(readFrame);
+        offset = bodyEnd;
+        continue;
+      }
+
+      const payload = this.udsRecvBuf.slice(bodyStart, bodyEnd);
+      if (hdr.frameKind === FrameKind.CommandResult) {
+        const blobState = this.blobReaders.get(hdr.reqId);
+        if (blobState) {
+          if (hdr.status !== WireStatus.Ok) {
+            this.blobReaders.delete(hdr.reqId);
+            this.settlePendingResult(blobState.origReqId, hdr.status, blobState.targetSeq, payload);
+          } else {
+            blobState.chunks.push(payload);
+            blobState.totalBytes += payload.byteLength;
+            if (hdr.targetSeq === 0) {
+              this.blobReaders.delete(hdr.reqId);
+              let assembled: Uint8Array;
+              if (blobState.chunks.length === 1) {
+                assembled = blobState.chunks[0]!;
+              } else {
+                assembled = new Uint8Array(blobState.totalBytes);
+                let pos = 0;
+                for (const c of blobState.chunks) {
+                  assembled.set(c, pos);
+                  pos += c.byteLength;
+                }
+              }
+              this.settlePendingResult(
+                blobState.origReqId,
+                WireStatus.Ok,
+                blobState.targetSeq,
+                assembled,
+              );
+            }
+          }
+        } else {
+          this.settlePendingResult(hdr.reqId, hdr.status, hdr.targetSeq, payload);
+        }
+      } else if (hdr.frameKind === FrameKind.SubscriptionEvent) {
+        const listener = this.subs.get(hdr.reqId);
+        if (listener) {
+          try {
+            listener(hdr.targetSeq, JSON.parse(textDecoder.decode(payload)));
+          } catch {
+            // ignore malformed event payload
+          }
+        }
+      }
+      offset = bodyEnd;
+    }
+
+    if (offset >= this.udsRecvBuf.byteLength) {
+      this.udsRecvBuf = new Uint8Array(0);
+    } else if (offset > 0) {
+      this.udsRecvBuf = this.udsRecvBuf.slice(offset);
+    }
+
+    if (sawWriteCredit) {
+      this.flushBackpressureQueue();
+    }
+    if (this.udsSocket && !this.hasActiveWork()) {
+      this.udsSocket.unref();
+    }
+  }
+
   drainOnce(): void {
-    if (this.closed) {
+    if (this.closed || this.udsSocket) {
       return;
     }
     const lib = getNative();
@@ -827,7 +1141,7 @@ export class PortClient {
         lib.symbols.pw_drain(
           this.engineId,
           this.portHandle,
-          ptr(this.drainBuf),
+          ffiPtr(this.drainBuf),
           this.drainBuf.byteLength,
         ),
       );
@@ -869,7 +1183,7 @@ export class PortClient {
               this.portHandle,
               bref.blobId,
               bref.blobGen,
-              ptr(payload),
+              ffiPtr(payload),
               payload.byteLength,
             ),
           );
@@ -945,7 +1259,20 @@ export class PortClient {
         // ignore socket close error
       }
     }
-    getNative().symbols.pw_port_close(this.engineId, this.portHandle);
+    const hadUds = this.udsSocket !== null;
+    if (this.udsSocket) {
+      const sock = this.udsSocket;
+      this.udsSocket = null;
+      try {
+        sock.destroy();
+      } catch {
+        // ignore socket close error
+      }
+    }
+    if (!hadUds) {
+      getNative().symbols.pw_port_close(this.engineId, this.portHandle);
+    }
+    this.blobReaders.clear();
     const err = new Error("PlayweftPortClosedError: port closed");
     for (const waiter of this.pending.values()) {
       waiter.reject(err);

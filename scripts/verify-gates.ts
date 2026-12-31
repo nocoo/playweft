@@ -1,11 +1,12 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { readRunningDaemonMeta, stopRunningDaemon } from "../packages/playweft/src/daemon-client";
 
 const TRACKS = {
   b1: {
     id: "b1" as const,
-    label: "Track B1 (default adaptive vs PW w=2)",
+    label: "Track B1 (playweftd warm vs PW w=2)",
     defaultWorkers: 2,
     minPeakLeases: 2,
     candidateEnv: {} as Record<string, string>,
@@ -18,23 +19,23 @@ const TRACKS = {
   },
   b2: {
     id: "b2" as const,
-    label: "Track B2 (locked w=6)",
+    label: "Track B2 (playweftd warm locked w=6 vs PW w=6)",
     defaultWorkers: 6,
     minPeakLeases: 6,
     candidateEnv: {} as Record<string, string>,
     pwTimeMs: 1861.0,
     pwRssMb: 2753.5,
-    limitTimeMs: 740.0,
-    limitRssMb: 740.0,
-    pairedTimeRatio: 0.4,
-    pairedRssRatio: 0.27,
+    limitTimeMs: 465.0,
+    limitRssMb: 688.0,
+    pairedTimeRatio: 0.25,
+    pairedRssRatio: 0.25,
   },
   ci: {
     id: "ci" as const,
-    label: "Track CI (constrained-runner paired w=2)",
+    label: "Track CI (cold constrained-runner paired w=2)",
     defaultWorkers: 2,
     minPeakLeases: 2,
-    candidateEnv: {} as Record<string, string>,
+    candidateEnv: { PLAYWEFT_NO_DAEMON: "1" } as Record<string, string>,
     pwTimeMs: 3359.0,
     pwRssMb: 1140.5,
     limitTimeMs: 1200.0,
@@ -63,7 +64,7 @@ function median(values: number[]): number {
     : (sorted[mid] ?? 0);
 }
 
-async function sampleSubtreeRssMb(rootPid: number): Promise<number> {
+async function sampleSubtreeRssMb(rootPids: number[]): Promise<number> {
   const proc = Bun.spawn(["ps", "-axo", "pid=,ppid=,rss="], {
     stdout: "pipe",
     stderr: "ignore",
@@ -87,7 +88,7 @@ async function sampleSubtreeRssMb(rootPid: number): Promise<number> {
   }
 
   let totalKb = 0;
-  const stack = [rootPid];
+  const stack = [...rootPids];
   const visited = new Set<number>();
   while (stack.length > 0) {
     const cur = stack.pop()!;
@@ -221,10 +222,19 @@ async function runSampledCommand(
   let running = true;
   let nextDeadline = performance.now();
 
-  // Fixed 20ms (50Hz) deadline sampler (`docs/01` §3.1 & `P2-09`)
+  // Fixed 20ms (50Hz) deadline sampler (`docs/01` §3.1-3.2 & `P2-09`):
+  // includes `playweftd` + warm Chromium process tree whenever daemon mode is active!
+  const includeDaemon = extraEnv.PLAYWEFT_NO_DAEMON !== "1";
   const sampler = (async () => {
     while (running) {
-      const rss = await sampleSubtreeRssMb(child.pid);
+      const roots = [child.pid];
+      if (includeDaemon) {
+        const meta = readRunningDaemonMeta();
+        if (meta && meta.pid > 0) {
+          roots.push(meta.pid);
+        }
+      }
+      const rss = await sampleSubtreeRssMb(roots);
       if (rss > 0) {
         sampleCount += 1;
         if (rss > peakRssMb) peakRssMb = rss;
@@ -442,6 +452,7 @@ async function main() {
       process.exit(1);
     }
   } finally {
+    await stopRunningDaemon().catch(() => {});
     server.stop(true);
   }
 }

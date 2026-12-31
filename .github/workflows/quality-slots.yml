@@ -159,7 +159,10 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release native artifacts
-        run: cargo build --locked --release --workspace
+        run: |
+          cargo build --locked --release --workspace
+          cargo build --locked --profile daemon-release -p playweft-daemon
+          cp target/daemon-release/playweftd target/release/playweftd
       - name: Upload native release artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -167,6 +170,7 @@ jobs:
           path: |
             target/release/libplayweft.so
             target/release/playweft-watchdog
+            target/release/playweftd
           if-no-files-found: error
           retention-days: 1
       - name: Record tested SHA
@@ -212,8 +216,8 @@ jobs:
         with:
           name: b1-native-linux-x64
           path: target/release
-      - name: Mark watchdog executable
-        run: chmod +x target/release/playweft-watchdog
+      - name: Mark native binaries executable
+        run: chmod +x target/release/playweft-watchdog target/release/playweftd
       - name: Run Bun unit tests with >=90% LCOV gate
         uses: nocoo/base-ci/.github/actions/bun-test@38ddab065c72a86abb85ebf9d88404fc95e257aa # v2026.29
         with:
@@ -261,8 +265,8 @@ jobs:
         with:
           name: b1-native-linux-x64
           path: target/release
-      - name: Mark watchdog executable
-        run: chmod +x target/release/playweft-watchdog
+      - name: Mark native binaries executable
+        run: chmod +x target/release/playweft-watchdog target/release/playweftd
       - name: Run FFI and watchdog integration checks
         run: bun test packages/playweft/tests/ffi-integration.test.ts
       - name: Record tested SHA
@@ -295,8 +299,8 @@ jobs:
         with:
           name: b1-native-linux-x64
           path: target/release
-      - name: Mark watchdog executable
-        run: chmod +x target/release/playweft-watchdog
+      - name: Mark native binaries executable
+        run: chmod +x target/release/playweft-watchdog target/release/playweftd
       - name: Run self-hosted browser E2E suite
         run: bun run test:e2e
       - name: Verify constrained-CI 50Hz paired benchmark gate (N=10, w=2)
@@ -335,8 +339,8 @@ jobs:
         with:
           name: b1-native-linux-x64
           path: packages/playweft/native
-      - name: Mark watchdog executable
-        run: chmod +x packages/playweft/native/playweft-watchdog
+      - name: Mark native binaries executable
+        run: chmod +x packages/playweft/native/playweft-watchdog packages/playweft/native/playweftd
       - name: Pack tarball and verify clean consumer installation
         run: bun run verify:pack
       - name: Record tested SHA

@@ -1,4 +1,9 @@
-import { closeRawPortHandle, openWorkerPort, type PortClient } from "./ffi-client";
+import {
+  closeRawPortHandle,
+  openDaemonWorkerPort,
+  openWorkerPort,
+  type PortClient,
+} from "./ffi-client";
 import {
   executeSingleCaseInLane,
   runCaseAfterEachOnCleanLane,
@@ -15,6 +20,8 @@ export type LaneRequest =
   | {
       type: "init";
       engineId: string;
+      daemonSocketPath?: string;
+      daemonSessionToken?: string;
       defaultTimeoutMs: number;
       projectIdx: number;
     }
@@ -31,6 +38,7 @@ export type LaneRequest =
       runId: string;
       shardStr: string;
       suiteScopeKey: string;
+      finishScope?: boolean;
     }
   | {
       type: "run_after_each";
@@ -93,6 +101,8 @@ export type LaneResponse =
       pendingAfterAllSuiteIds?: number[];
       pendingAfterEachKeys?: string[];
       indeterminateHook?: string | null;
+      scopeFinished?: boolean;
+      scopeError?: string | null;
       diagnostics: Array<Record<string, unknown>>;
     }
   | {
@@ -126,6 +136,8 @@ declare const self: Worker;
 
 export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => void) {
   let engineId = 0n;
+  let isDaemonMode = false;
+  let completedCases = 0;
   let port: PortClient | null = null;
   let slot: WorkerSlot | null = null;
   const fileCache = new Map<string, CollectedTest[]>();
@@ -134,11 +146,14 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
     { beforeAllDone: Set<SuiteNode>; afterAllPending: SuiteNode[] }
   >();
 
+  let dirtyImportsSinceGc = false;
+
   async function loadTestsForFile(file: string): Promise<CollectedTest[]> {
     const cached = fileCache.get(file);
     if (cached) return cached;
     const collected = await collectTestsFromFile(file);
     fileCache.set(file, collected.tests);
+    dirtyImportsSinceGc = true;
     return collected.tests;
   }
 
@@ -162,7 +177,16 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
       switch (msg.type) {
         case "init": {
           engineId = BigInt(msg.engineId);
-          port = openWorkerPort(engineId, msg.defaultTimeoutMs);
+          if (msg.daemonSocketPath && msg.daemonSessionToken) {
+            isDaemonMode = true;
+            port = await openDaemonWorkerPort(
+              msg.daemonSocketPath,
+              msg.daemonSessionToken,
+              msg.defaultTimeoutMs,
+            );
+          } else {
+            port = openWorkerPort(engineId, msg.defaultTimeoutMs);
+          }
           slot = {
             port,
             projectIdx: msg.projectIdx,
@@ -231,6 +255,27 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
               });
             },
           );
+          let scopeFinished = false;
+          let scopeError: string | null = null;
+          if (
+            msg.finishScope &&
+            !slot.quarantined &&
+            (outcome === "passed" || outcome === "skipped" || msg.isFinalAttempt)
+          ) {
+            scopeState.delete(msg.suiteScopeKey);
+            scopeFinished = true;
+            if (sc.afterAllPending.length > 0) {
+              const err = await runSuiteAfterAllHooks(
+                sc.afterAllPending,
+                msg.unit.projectName,
+                msg.unit.projectTimeout,
+              );
+              if (err) {
+                scopeError = err instanceof Error ? err.message : String(err);
+              }
+            }
+            lastPendingAfterAllSuiteIds = [];
+          }
           postMessage({
             type: "case_done",
             reqId: msg.reqId,
@@ -240,8 +285,17 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
             pendingAfterAllSuiteIds: lastPendingAfterAllSuiteIds,
             pendingAfterEachKeys: lastPendingAfterEachKeys,
             indeterminateHook: lastIndeterminateHook,
+            scopeFinished,
+            scopeError,
             diagnostics,
           });
+          completedCases += 1;
+          if (dirtyImportsSinceGc) {
+            dirtyImportsSinceGc = false;
+            Bun.gc(true);
+          } else if (completedCases % 6 === 0) {
+            Bun.gc(false);
+          }
           break;
         }
         case "run_after_each": {
@@ -346,7 +400,7 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
           if (port) {
             const ph = port.portHandle;
             port.close();
-            if (engineId !== 0n && ph !== 0n) {
+            if (!isDaemonMode && engineId !== 0n && ph !== 0n) {
               closeRawPortHandle(engineId, ph);
             }
             port = null;

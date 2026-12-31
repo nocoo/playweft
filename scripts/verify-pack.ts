@@ -15,15 +15,18 @@ async function main() {
     existsSync(join(nativeDir, "libplayweft.dylib")) ||
     existsSync(join(nativeDir, "libplayweft.so"));
   const watchdogOk = existsSync(join(nativeDir, "playweft-watchdog"));
-  if (!dylibOk || !watchdogOk) {
+  const daemonOk = existsSync(join(nativeDir, "playweftd"));
+  if (!dylibOk || !watchdogOk || !daemonOk) {
     throw new Error(
-      `packages/playweft/native is missing built binaries (dylib=${dylibOk}, watchdog=${watchdogOk}). Run 'bun run build:rust' first.`,
+      `packages/playweft/native is missing built binaries (dylib=${dylibOk}, watchdog=${watchdogOk}, playweftd=${daemonOk}). Run 'bun run build:rust' first.`,
     );
   }
 
   const consumerDir = mkdtempSync(join(tmpdir(), "playweft-consumer-verify-"));
+  const daemonDir = mkdtempSync("/tmp/pw-pack-");
   const packOutDir = join(consumerDir, "packed");
   mkdirSync(packOutDir, { recursive: true });
+  const consumerEnv = { ...process.env, PLAYWEFT_DAEMON_DIR: daemonDir };
 
   try {
     const packProc = Bun.spawn(["bun", "pm", "pack", "--destination", packOutDir], {
@@ -89,8 +92,10 @@ test("packed consumer browser smoke", async ({ page }) => {
 });\n`,
     );
 
-    const verProc = Bun.spawn([join(consumerDir, "node_modules/.bin/playwright"), "--version"], {
+    const cliBin = join(consumerDir, "node_modules/.bin/playwright");
+    const verProc = Bun.spawn([cliBin, "--version"], {
       cwd: consumerDir,
+      env: consumerEnv,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -99,8 +104,9 @@ test("packed consumer browser smoke", async ({ page }) => {
       throw new Error(`Consumer CLI --version failed: '${verOut}'`);
     }
 
-    const runProc = Bun.spawn([join(consumerDir, "node_modules/.bin/playwright"), "test"], {
+    const runProc = Bun.spawn([cliBin, "test"], {
       cwd: consumerDir,
+      env: consumerEnv,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -113,8 +119,17 @@ test("packed consumer browser smoke", async ({ page }) => {
       );
     }
 
+    const stopProc = Bun.spawn([cliBin, "daemon", "stop"], {
+      cwd: consumerDir,
+      env: consumerEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await stopProc.exited;
+
     console.log(`✅ Verified packed tarball ${tgzName} in isolated consumer (${verOut})`);
   } finally {
+    rmSync(daemonDir, { recursive: true, force: true });
     rmSync(consumerDir, { recursive: true, force: true });
   }
 }

@@ -1465,7 +1465,6 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
   return true;
 })();`;
 
-const microkernelTranspiler = new Bun.Transpiler({ loader: "js", minifyWhitespace: true });
-export const MICROKERNEL_SOURCE = microkernelTranspiler
-  .transformSync(RAW_MICROKERNEL_SOURCE)
+export const MICROKERNEL_SOURCE = RAW_MICROKERNEL_SOURCE.replace(/^[ \t]*\/\/.*$/gm, "")
+  .replace(/\n[ \t]+/g, "\n")
   .trim();

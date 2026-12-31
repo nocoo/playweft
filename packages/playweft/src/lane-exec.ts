@@ -284,11 +284,23 @@ export async function executeSingleCaseInLane(
     context: null,
   };
 
+  const resolveEnvTimezoneId = (): string | null => {
+    const raw = process.env.TZ?.trim().replace(/^:/, "");
+    if (!raw) return null;
+    try {
+      Intl.DateTimeFormat(undefined, { timeZone: raw });
+      return raw;
+    } catch {
+      return null;
+    }
+  };
+
   // Every test attempt leases an exclusive isolated `BrowserContext` (`P0-01`).
   const ensureContextAndPage = async (): Promise<{ context: BrowserContext; page: Page }> => {
     if (holder.context && holder.page) {
       return { context: holder.context, page: holder.page };
     }
+    const effectiveTimezoneId = mergedUse.timezoneId ?? resolveEnvTimezoneId();
     const { value: lease } = await port.requestJson<{
       slotId: number;
       slotGen: number;
@@ -305,7 +317,7 @@ export async function executeSingleCaseInLane(
         is_mobile: Boolean(mergedUse.isMobile),
         has_touch: Boolean(mergedUse.hasTouch),
         user_agent: mergedUse.userAgent ?? null,
-        timezone_id: mergedUse.timezoneId ?? null,
+        timezone_id: effectiveTimezoneId,
         offline: Boolean(mergedUse.offline),
         extra_http_headers: mergedUse.extraHTTPHeaders ?? null,
         http_credentials: mergedUse.httpCredentials

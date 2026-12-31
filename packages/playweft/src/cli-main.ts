@@ -18,16 +18,18 @@ function parseNonNegInt(raw: string, flag: string): number {
 }
 
 export function parseCliArgs(argv: string[]): {
-  command: "test" | "check-compat" | "version" | "help";
+  command: "test" | "check-compat" | "daemon" | "version" | "help";
   options: RunnerCliOptions;
   compatDir?: string;
+  daemonAction?: "status" | "stop";
 } {
   const options: RunnerCliOptions = {
     fileFilters: [],
     projectsFilter: [],
   };
-  let command: "test" | "check-compat" | "version" | "help" = "test";
+  let command: "test" | "check-compat" | "daemon" | "version" | "help" = "test";
   let compatDir: string | undefined;
+  let daemonAction: "status" | "stop" | undefined;
 
   let i = 0;
   while (i < argv.length) {
@@ -42,6 +44,16 @@ export function parseCliArgs(argv: string[]): {
       command = "test";
       i += 1;
       continue;
+    }
+    if (arg === "daemon" && i === 0) {
+      command = "daemon";
+      const sub = argv[i + 1];
+      if (sub === "stop" || sub === "status") {
+        daemonAction = sub;
+      } else {
+        daemonAction = "status";
+      }
+      return { command, options, daemonAction };
     }
     if (arg === "check-compat" && i === 0) {
       command = "check-compat";
@@ -74,6 +86,11 @@ export function parseCliArgs(argv: string[]): {
     }
     if (arg === "--fully-parallel") {
       options.fullyParallel = true;
+      i += 1;
+      continue;
+    }
+    if (arg === "--no-daemon") {
+      options.noDaemon = true;
       i += 1;
       continue;
     }
@@ -180,7 +197,7 @@ export function parseCliArgs(argv: string[]): {
     i += 1;
   }
 
-  return { command, options, compatDir };
+  return { command, options, compatDir, daemonAction };
 }
 
 function parseShardSpec(raw: string): { index: number; total: number } {
@@ -204,9 +221,27 @@ export async function runCliMain(argv: string[] = process.argv.slice(2)): Promis
   }
   if (parsed.command === "help") {
     console.log(
-      "Usage: playweft [test] [--config <file>] [--project <name>] [--workers <n>] [--shard <i>/<n>] [--grep <re>] [--pass-with-no-tests] [--list]\n" +
+      "Usage: playweft [test] [--config <file>] [--project <name>] [--workers <n>] [--shard <i>/<n>] [--grep <re>] [--pass-with-no-tests] [--no-daemon] [--list]\n" +
+        "       playweft daemon [status|stop]\n" +
         "       playweft check-compat [dir]",
     );
+    return;
+  }
+  if (parsed.command === "daemon") {
+    const { queryDaemonStatus, stopRunningDaemon } = await import("./daemon-client");
+    if (parsed.daemonAction === "stop") {
+      const stopped = await stopRunningDaemon();
+      console.log(stopped ? "playweftd stopped" : "playweftd is not running");
+    } else {
+      const st = await queryDaemonStatus();
+      if (st.running) {
+        console.log(
+          `playweftd running (pid=${st.pid}, version=${st.version}, activeRuns=${st.activeRuns}, socket=${st.socketPath})`,
+        );
+      } else {
+        console.log(`playweftd not running (socket=${st.socketPath})`);
+      }
+    }
     return;
   }
   if (parsed.command === "check-compat") {

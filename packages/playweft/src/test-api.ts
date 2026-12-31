@@ -191,6 +191,9 @@ function createEmptySuite(title: string, suiteId: number): SuiteNode {
   };
 }
 
+const importedSpecFilesInIsolate = new Set<string>();
+let specReimportSeq = 0;
+
 export async function collectTestsFromFile(filePath: string): Promise<{
   root: SuiteNode;
   tests: CollectedTest[];
@@ -208,7 +211,14 @@ export async function collectTestsFromFile(filePath: string): Promise<{
   const prev = gs.collector;
   gs.collector = state;
   try {
-    await import(`${filePath}?t=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+    let specifier: string;
+    if (importedSpecFilesInIsolate.has(filePath)) {
+      specifier = `${filePath}?pw_reimport=${++specReimportSeq}`;
+    } else {
+      importedSpecFilesInIsolate.add(filePath);
+      specifier = filePath;
+    }
+    await import(specifier);
   } finally {
     gs.collector = prev;
   }
