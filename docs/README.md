@@ -17,13 +17,13 @@ Playweft 确立三条鲜明的开源原则：
 
 | 编号 | 文档 | 核心解决的问题与关键契约 | 状态 |
 | --- | --- | --- | --- |
-| [01](./01-vision-and-performance-model.md) | **愿景、实测基线与 4×→10× 物理性能模型** | 10Hz 同刻子树/全树峰值与分桶异时峰值严格分离、单轮联合得分 $s_i \le 1.0$ 门禁判据、单一权威四轨基准表（Track A/B1/B2/C/D）与七大设计反转 | v1.2-draft |
-| [02](./02-rust-bun-hybrid-architecture.md) | **Rust 2024 + Bun 1.5 双核混合运行时架构** | Per-Worker 独立 `Port` 生命周期、逐字节 LE 非对齐安全 24B 帧与 16B `LargeBlobRef`、锁内线性化唤醒与 `WriteCredit`、三态超时、`JoinSet` Panic 监管、首次自动安装浏览器与 `playweft-watchdog` 直接父进程收割 | v1.2-draft |
-| [03](./03-cdp-multiplexing-and-dom-kernel.md) | **单浏览器 CDP 多路复用、目标类型能力矩阵与 DOM 微内核** | 四元组全局上下文键、按 Target 类型分化初始化矩阵、有界租赁熔断、正常 `targetDestroyed` 与崩溃分离、一次性引导页 IndexedDB 状态还原、`bindingCalled` 来源复核、逐事件动作表与 Axe 子帧句柄链 | v1.2-draft |
-| [04](./04-api-compatibility-and-pruning.md) | **Drop-in 兼容契约、精确符号清单与线性化网络规范** | 188 个公开符号项到 28 个主 Opcode 的精确映射、按数组/标量重载区分的 Strict/`.not` 真值表、单槽 FIFO 线性化 `OP_SUBSCRIBE` 水位、`Network.setCacheDisabled` 联动、按需主世界 WS 代理与服务端静态文件内存服 | v1.2-draft |
-| [05](./05-bimodal-adaptive-scheduler.md) | **双极端硬件自适应调度器** | 非负饱和硬预算（允许 `C=0` 阻断）、互斥三档画像、`response.timing` 与 `30x` 去重多桶归并、带 `DRAIN` 锁存与 `BACKOFF` 防连砍守卫的四态 AIMD 总函数及仅跨文档 HTTP(S) 导航双闸 | v1.2-draft |
-| [06](./06-ai-native-diagnostics-and-skills.md) | **AI-Native 零噪音诊断协议与五套 Skills 左移体系** | 六元运行归因与每运行独立 JSONL、统一 `untrusted_evidence` 对象容器、序列化后四级迭代裁剪严格保证 `≤ 2,048 B（2 KiB，含 \n）` 算法与五套官方 Skills 边界 | v1.2-draft |
-| [07](./07-roadmap-and-verification-gates.md) | **分阶段实施路线图、同分母联合门禁与全量对账验收** | M0 协议前置必过单测、50Hz 联合门禁、≥50 仓逐 `(project, shard, test_id)` 与同源覆盖集合全量对账、Axe 子帧违规注入与双平台空缓存一步通关验收 | v1.2-draft |
+| [01](./01-vision-and-performance-model.md) | **愿景、实测基线与 4×→10× 物理性能模型** | 10Hz 同刻子树/全树峰值与分桶异时峰值严格分离、单轮联合得分 $s_i \le 1.0$ 门禁判据、单一权威四轨基准表（Track A/B1/B2/C/D 统一 ≥4.00× & ≤25%）与七大设计反转 | v1.3-final |
+| [02](./02-rust-bun-hybrid-architecture.md) | **Rust 2024 + Bun 1.5 双核混合运行时架构** | Per-Worker 独立 `Port` 与 `Arc<OwnedFd>` 关口、24B 逐字节帧与 16B `LargeBlobRef`、入队/在途分离 `WriteCredit`、三态超时、单层 `JoinSet` Panic 监管、`playweftd` 单实例租约与 `playweft-watchdog` 仅持读端 EOF 收割 | v1.3-final |
+| [03](./03-cdp-multiplexing-and-dom-kernel.md) | **单浏览器 CDP 多路复用、目标类型能力矩阵与 DOM 微内核** | 四元组全局上下文键、按 Target 类型分化初始化、有界租赁熔断、正常销毁与崩溃分离、一次性引导页 IndexedDB 状态还原、`dblclick`/`tap`/`fill`/`type` 逐事件对齐与 Axe 子帧 `256 MiB` 分块契约 | v1.3-final |
+| [04](./04-api-compatibility-and-pruning.md) | **Drop-in 兼容契约、精确符号清单与线性化网络规范** | 全局×项目双 `workers` 硬上限、188 个公开符号到 28 个主 Opcode 精确映射、重载级 Strict/`.not` 真值表、跨子帧归并 `page_event_seq` 水位、双轨 Cookie 罐、Page 级路由缓存隔离与服务端静态文件内存服 | v1.3-final |
+| [05](./05-bimodal-adaptive-scheduler.md) | **双极端硬件自适应调度器** | 动态非负饱和硬预算、互斥三档画像、`response.timing` 互斥四分支归并、前置 `DRAIN` 30s 截止检查与防连砍的四态 AIMD 单步总函数及跨文档 HTTP(S) 导航终局归还双闸 | v1.3-final |
+| [06](./06-ai-native-diagnostics-and-skills.md) | **AI-Native 零噪音诊断协议与五套 Skills 左移体系** | 定长 ASCII 核心归属头、统一 `untrusted_evidence` 容器、含预证明 `< 280 B` Stage-5 紧急兜底帧的 `≤ 2,048 B（2 KiB，含 \n）` 五级裁剪算法与五套官方 Skills | v1.3-final |
+| [07](./07-roadmap-and-verification-gates.md) | **分阶段实施路线图、同分母联合门禁与全量对账验收** | M0 协议前置必过单测、50Hz 单轮联合得分 $s_i \le 1.0$ 门禁（含 Track D 全仓 ≥4.00×）、≥50 仓逐例结果与同源覆盖集合对账、Axe 子帧违规注入与空缓存一步通关验收 | v1.3-final |
 
 ---
 
