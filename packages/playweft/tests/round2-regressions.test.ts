@@ -1438,11 +1438,10 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
         );
 
         await handler({
-          type: "run_after_all_for_test",
+          type: "run_after_all_for_suites",
           reqId: 196,
           file: specPath,
-          testId: collected.tests[0]!.id,
-          suiteIndices: [0],
+          suiteIds: [0],
           projectName: "chromium",
           projectTimeout: 5_000,
         });
@@ -1692,6 +1691,7 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
           const nonCoopAfterEachFlag = join(poisonDir, "aftereach-noncoop.flag");
           const serialAfterEachFlag = join(poisonDir, "aftereach-serial.flag");
           const serialAfterAllLog = join(poisonDir, "serial-afterall.log");
+          const siblingAfterAllLog = join(poisonDir, "sibling-afterall.log");
           const poisonedFixtureRanFlag = join(poisonDir, "poisoned-fixture-ran.flag");
           writeFileSync(
             join(poisonDir, "playwright.config.ts"),
@@ -1720,6 +1720,18 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
                }, 120);
                await new Promise(() => {});
              });
+             test.describe("sibling A beforeAll/afterAll", () => {
+               test.beforeAll(() => {});
+               test.afterAll(() => {
+                 appendFileSync(${JSON.stringify(siblingAfterAllLog)}, "sibling-a\\n");
+               });
+               test("sibling A passes", async () => {});
+             });
+             test.describe("sibling B timeout after A", () => {
+               test("sibling B non-cooperative timeout still runs sibling A afterAll", async () => {
+                 await new Promise(() => {});
+               });
+             });
              test.describe("serial quarantine cleanup", () => {
                test.describe.configure({ mode: "serial" });
                test.beforeAll(() => {});
@@ -1731,31 +1743,45 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
                });
              });
              test.describe("poisoned fixture afterEach", () => {
-               test.afterEach(async ({ page }) => {
+               test.describe.configure({ retries: 1 });
+               test.afterEach(async ({ page }, info) => {
                  await page.title();
-                 writeFileSync(${JSON.stringify(poisonedFixtureRanFlag)}, "SHOULD_NOT_RUN");
+                 if (info.retry === 0) {
+                   writeFileSync(${JSON.stringify(poisonedFixtureRanFlag)}, "SHOULD_NOT_RUN");
+                 }
                });
-               test("hard kill refuses poisoned page fixture in clean-lane afterEach", async () => {
-                 await new Promise(() => {});
+               test("hard kill refuses poisoned page fixture even if retry passes", async ({}, info) => {
+                 if (info.retry === 0) {
+                   await new Promise(() => {});
+                 }
                });
              });\n`,
           );
           const pSum = await runPlayweftSuite({ cwd: poisonDir });
-          bunExpect(pSum.passed).toBe(1);
-          bunExpect(pSum.failed).toBe(3);
+          bunExpect(pSum.passed).toBe(2);
+          bunExpect(pSum.failed).toBe(4);
           bunExpect(readFileSync(nonCoopAfterEachFlag, "utf8")).toBe("200");
           bunExpect(readFileSync(serialAfterEachFlag, "utf8")).toBe("200");
           bunExpect(readFileSync(serialAfterAllLog, "utf8").trim().split("\n")).toEqual(["ran"]);
+          bunExpect(readFileSync(siblingAfterAllLog, "utf8").trim().split("\n")).toEqual([
+            "sibling-a",
+          ]);
           bunExpect(existsSync(poisonFlag)).toBe(false);
           bunExpect(existsSync(poisonedFixtureRanFlag)).toBe(false);
+          // R6-P1-04: Coordinator MUST surface CLEANUP_INFRASTRUCTURE_ERROR into failures.jsonl!
+          bunExpect(pSum.failureFramesPath).not.toBeNull();
+          const diagText = readFileSync(pSum.failureFramesPath!, "utf8");
+          bunExpect(diagText).toContain("CLEANUP_INFRASTRUCTURE_ERROR");
+          bunExpect(diagText).toContain("cannot reconstruct poisoned fixture 'page'");
         } finally {
           rmSync(poisonDir, { recursive: true, force: true });
         }
 
-        // R5-P1-01: Cancellation barrier (fatal cross-project teardown error during sibling active unit)
-        // sets `runCancelled`, terminates sibling Worker, and drains `activeUnitTasks` BEFORE `engine.shutdown()`.
+        // R5-P1-01 & R6-P1-05 & R6-P3-01: Cancellation barrier (fatal cross-project teardown error during sibling active unit)
+        // sets `runCancelled`, confirms sibling Worker exit BEFORE `engine.shutdown()`, and prevents delayed post-cancel side effects.
         const cancelDir = mkdtempSync(join(tmpdir(), "pw-r5-cancel-"));
         try {
+          const postCancelLeakFlag = join(cancelDir, "post-cancel-leak.flag");
           writeFileSync(
             join(cancelDir, "playwright.config.ts"),
             `export default {
@@ -1784,8 +1810,12 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
           );
           writeFileSync(
             join(cancelDir, "b1.spec.ts"),
-            `import { test } from ${JSON.stringify(playweftEntry)};
+            `import { writeFileSync } from "node:fs";
+             import { test } from ${JSON.stringify(playweftEntry)};
              test("slow sibling unit cancelled by fatal wave error", async () => {
+               setTimeout(() => {
+                 writeFileSync(${JSON.stringify(postCancelLeakFlag)}, "LEAKED_AFTER_CANCEL");
+               }, 350);
                await new Promise((r) => setTimeout(r, 5_000));
              });\n`,
           );
@@ -1807,6 +1837,9 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
           bunExpect(cancelErr).not.toBeNull();
           bunExpect(cancelErr!.message).toContain("fatal_worker_teardown_cancel");
           bunExpect(elapsed).toBeLessThan(3_000);
+          // Wait past b1's 350ms timer to prove sibling Worker actually exited and produced zero post-cancel writes!
+          await Bun.sleep(450);
+          bunExpect(existsSync(postCancelLeakFlag)).toBe(false);
         } finally {
           rmSync(cancelDir, { recursive: true, force: true });
         }

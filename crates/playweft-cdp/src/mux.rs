@@ -284,6 +284,7 @@ impl PageState {
                     self.fulfilled_bodies_bytes = self
                         .fulfilled_bodies_bytes
                         .saturating_sub(removed.body.len());
+                    self.fulfilled_bodies_order.retain(|id| id != &evicted);
                 }
             }
         }
@@ -315,18 +316,123 @@ impl PageState {
     }
 }
 
-/// Consolidated target-lifecycle inventory protected by a single short-lived mutex (`R5-P0-01` & `R5-P0-02`).
-/// Eliminates ABBA lock inversions and tracks sticky external secondary-target creation independent
-/// of temporary `context_to_pages` membership.
+/// Consolidated target-lifecycle inventory protected by a single short-lived mutex (`R5-P0-01` & `R6-P0-01`).
+/// Eliminates ABBA lock inversions and reconciles provisional target IDs against exact `Target.createTarget`
+/// responses so externally created popups are never misclassified as internal targets even if destroyed early.
 #[derive(Default)]
 struct TargetInventory {
     context_to_targets: HashMap<String, HashSet<String>>,
     target_to_context: HashMap<String, String>,
     internal_targets: HashSet<String>,
     creating_internal_targets: HashMap<String, usize>,
+    provisional_targets: HashMap<String, HashSet<String>>,
     had_secondary_target: HashSet<String>,
     awaiting_target_destroy: HashSet<String>,
     destroyed_targets: HashSet<String>,
+}
+
+impl TargetInventory {
+    fn begin_internal_creation(&mut self, bcid: &str) {
+        *self
+            .creating_internal_targets
+            .entry(bcid.to_string())
+            .or_insert(0) += 1;
+    }
+
+    fn reconcile_internal_target(&mut self, bcid: &str, tid: &str) {
+        self.internal_targets.insert(tid.to_string());
+        self.target_to_context
+            .insert(tid.to_string(), bcid.to_string());
+        self.context_to_targets
+            .entry(bcid.to_string())
+            .or_default()
+            .insert(tid.to_string());
+        if let Some(prov) = self.provisional_targets.get_mut(bcid) {
+            prov.remove(tid);
+            if prov.is_empty() {
+                self.provisional_targets.remove(bcid);
+            }
+        }
+    }
+
+    fn end_internal_creation(&mut self, bcid: &str) {
+        if let Some(cnt) = self.creating_internal_targets.get_mut(bcid) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.creating_internal_targets.remove(bcid);
+                // Any provisional target observed during creation that did NOT match an exact
+                // `Target.createTarget` response is an external secondary target (even if already destroyed)!
+                if let Some(unmatched) = self.provisional_targets.remove(bcid)
+                    && !unmatched.is_empty()
+                {
+                    self.had_secondary_target.insert(bcid.to_string());
+                }
+            }
+        }
+    }
+
+    fn on_target_created(&mut self, bcid: &str, tid: &str) {
+        self.target_to_context
+            .insert(tid.to_string(), bcid.to_string());
+        self.context_to_targets
+            .entry(bcid.to_string())
+            .or_default()
+            .insert(tid.to_string());
+        if self.internal_targets.contains(tid) {
+            return;
+        }
+        if self
+            .creating_internal_targets
+            .get(bcid)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            // Hold as provisional until exact `Target.createTarget` reconciliation (`R6-P0-01`).
+            self.provisional_targets
+                .entry(bcid.to_string())
+                .or_default()
+                .insert(tid.to_string());
+        } else {
+            self.had_secondary_target.insert(bcid.to_string());
+        }
+    }
+
+    fn on_target_destroyed(&mut self, tid: &str) -> bool {
+        self.internal_targets.remove(tid);
+        if let Some(bcid) = self.target_to_context.remove(tid)
+            && let Some(set) = self.context_to_targets.get_mut(&bcid)
+        {
+            set.remove(tid);
+        }
+        // Deliberately do NOT remove `tid` from `provisional_targets`: an external popup that
+        // self-closes before `end_internal_creation` MUST still be caught as unmatched (`R6-P0-01`).
+        if self.awaiting_target_destroy.contains(tid) {
+            self.destroyed_targets.insert(tid.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn dispose_context(&mut self, bcid: &str) {
+        self.had_secondary_target.remove(bcid);
+        self.provisional_targets.remove(bcid);
+        if let Some(tids) = self.context_to_targets.remove(bcid) {
+            for tid in tids {
+                self.target_to_context.remove(&tid);
+                self.internal_targets.remove(&tid);
+            }
+        }
+    }
+
+    fn has_unreconciled_or_secondary(&self, bcid: &str) -> bool {
+        self.had_secondary_target.contains(bcid)
+            || self
+                .provisional_targets
+                .get(bcid)
+                .is_some_and(|s| !s.is_empty())
+    }
 }
 
 struct WarmEntry {
@@ -807,21 +913,15 @@ impl CdpBrowserMux {
             struct InternalCreateGuard<'a>(&'a CdpBrowserMux, String);
             impl Drop for InternalCreateGuard<'_> {
                 fn drop(&mut self) {
-                    let mut inv = self.0.target_inventory.lock();
-                    if let Some(cnt) = inv.creating_internal_targets.get_mut(&self.1) {
-                        *cnt = cnt.saturating_sub(1);
-                        if *cnt == 0 {
-                            inv.creating_internal_targets.remove(&self.1);
-                        }
-                    }
+                    self.0
+                        .target_inventory
+                        .lock()
+                        .end_internal_creation(&self.1);
                 }
             }
-            {
-                let mut inv = self.target_inventory.lock();
-                *inv.creating_internal_targets
-                    .entry(browser_context_id.to_string())
-                    .or_insert(0) += 1;
-            }
+            self.target_inventory
+                .lock()
+                .begin_internal_creation(browser_context_id);
             let _create_guard = InternalCreateGuard(self, browser_context_id.to_string());
             let create_res = self
                 .transport
@@ -842,16 +942,10 @@ impl CdpBrowserMux {
                 .to_string();
             tracked_target_id = Some(target_id.clone());
 
-            {
-                let mut inv = self.target_inventory.lock();
-                inv.internal_targets.insert(target_id.clone());
-                inv.target_to_context
-                    .insert(target_id.clone(), browser_context_id.to_string());
-                inv.context_to_targets
-                    .entry(browser_context_id.to_string())
-                    .or_default()
-                    .insert(target_id.clone());
-            }
+            self.target_inventory
+                .lock()
+                .reconcile_internal_target(browser_context_id, &target_id);
+            drop(_create_guard);
 
             let session_id = {
                 let existing = self
@@ -1507,16 +1601,9 @@ impl CdpBrowserMux {
     }
 
     async fn dispose_context_internal(&self, browser_context_id: &str) -> Result<(), CdpError> {
-        {
-            let mut inv = self.target_inventory.lock();
-            inv.had_secondary_target.remove(browser_context_id);
-            if let Some(tids) = inv.context_to_targets.remove(browser_context_id) {
-                for tid in tids {
-                    inv.target_to_context.remove(&tid);
-                    inv.internal_targets.remove(&tid);
-                }
-            }
-        }
+        self.target_inventory
+            .lock()
+            .dispose_context(browser_context_id);
         let res = self
             .transport
             .send_command(
@@ -1564,7 +1651,7 @@ impl CdpBrowserMux {
                     .get(browser_context_id)
                     .cloned()
                     .unwrap_or_default(),
-                inv.had_secondary_target.contains(browser_context_id),
+                inv.has_unreconciled_or_secondary(browser_context_id),
             )
         };
 
@@ -1681,8 +1768,7 @@ impl CdpBrowserMux {
                 && self
                     .target_inventory
                     .lock()
-                    .had_secondary_target
-                    .contains(browser_context_id)
+                    .has_unreconciled_or_secondary(browser_context_id)
             {
                 can_recycle = false;
             }
@@ -1733,7 +1819,7 @@ impl CdpBrowserMux {
                     .get(browser_context_id)
                     .map(|s| s.len())
                     .unwrap_or(0);
-                if remaining_targets > 1 || inv.had_secondary_target.contains(browser_context_id) {
+                if remaining_targets > 1 || inv.has_unreconciled_or_secondary(browser_context_id) {
                     close_ok = false;
                 }
             }
@@ -3668,50 +3754,13 @@ impl CdpBrowserMux {
                         .unwrap_or("");
                     let ttype = ti.get("type").and_then(Value::as_str).unwrap_or("");
                     if !tid.is_empty() && !bcid.is_empty() && ttype == "page" {
-                        let mut inv = self.target_inventory.lock();
-                        inv.target_to_context
-                            .insert(tid.to_string(), bcid.to_string());
-                        let is_internal = inv.internal_targets.contains(tid)
-                            || inv
-                                .creating_internal_targets
-                                .get(bcid)
-                                .copied()
-                                .unwrap_or(0)
-                                > 0;
-                        let set_len = {
-                            let set = inv.context_to_targets.entry(bcid.to_string()).or_default();
-                            set.insert(tid.to_string());
-                            set.len()
-                        };
-                        if is_internal {
-                            inv.internal_targets.insert(tid.to_string());
-                        }
-                        // Sticky secondary-target flag (`R5-P0-02`): ANY externally created page target
-                        // observed alongside another target marks this context permanently non-recyclable,
-                        // independent of temporary `context_to_pages` membership during teardown!
-                        if !is_internal && set_len > 1 {
-                            inv.had_secondary_target.insert(bcid.to_string());
-                        }
+                        self.target_inventory.lock().on_target_created(bcid, tid);
                     }
                 }
             }
             "Target.targetDestroyed" => {
                 if let Some(tid) = ev.params.get("targetId").and_then(Value::as_str) {
-                    let should_notify = {
-                        let mut inv = self.target_inventory.lock();
-                        inv.internal_targets.remove(tid);
-                        if let Some(bcid) = inv.target_to_context.remove(tid)
-                            && let Some(set) = inv.context_to_targets.get_mut(&bcid)
-                        {
-                            set.remove(tid);
-                        }
-                        if inv.awaiting_target_destroy.contains(tid) {
-                            inv.destroyed_targets.insert(tid.to_string());
-                            true
-                        } else {
-                            false
-                        }
-                    };
+                    let should_notify = self.target_inventory.lock().on_target_destroyed(tid);
                     if should_notify {
                         self.target_destroyed_notify.notify_waiters();
                     }
@@ -5596,51 +5645,62 @@ mod tests {
 
     #[test]
     fn target_inventory_concurrent_dispose_and_destroy_never_deadlocks() {
-        // R5-P0-01 & R5-P0-02: hammer `TargetInventory` from multiple threads simultaneously
-        // (simulating concurrent `dispose_context_internal` and `Target.targetCreated`/`Destroyed`)
-        // under a hard external deadline so any lock-order inversion would fail immediately.
+        // R6-P0-01 & R6-P2-03:
+        // 1. Deterministically inject an external popup `targetCreated` + `targetDestroyed` pair
+        //    WHILE an internal creation is pending; verify the external popup is NEVER classified
+        //    as internal and permanently disqualifies the context via `had_secondary_target`.
+        {
+            let mut inv = TargetInventory::default();
+            inv.begin_internal_creation("ctx-race");
+            inv.on_target_created("ctx-race", "ext-popup-1");
+            assert!(!inv.internal_targets.contains("ext-popup-1"));
+            assert!(inv.has_unreconciled_or_secondary("ctx-race"));
+            // External popup self-closes BEFORE `Target.createTarget` returns!
+            inv.on_target_destroyed("ext-popup-1");
+            // Internal target arrives and reconciles its exact ID
+            inv.on_target_created("ctx-race", "internal-page-1");
+            inv.reconcile_internal_target("ctx-race", "internal-page-1");
+            inv.end_internal_creation("ctx-race");
+            assert!(inv.internal_targets.contains("internal-page-1"));
+            assert!(!inv.internal_targets.contains("ext-popup-1"));
+            assert!(
+                inv.had_secondary_target.contains("ctx-race"),
+                "unmatched external popup destroyed during internal creation must permanently disqualify context"
+            );
+        }
+
+        // 2. Concurrent hammer of production `TargetInventory` transitions under a hard external deadline.
         let inv = Arc::new(Mutex::new(TargetInventory::default()));
-        let mut handles = Vec::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         for worker in 0..4 {
             let inv_c = Arc::clone(&inv);
-            handles.push(std::thread::spawn(move || {
+            let tx = done_tx.clone();
+            std::thread::spawn(move || {
                 for i in 0..500 {
                     let bcid = format!("ctx-{}", (i + worker) % 8);
                     let tid = format!("tgt-{worker}-{i}");
-                    {
-                        let mut g = inv_c.lock();
-                        g.target_to_context.insert(tid.clone(), bcid.clone());
-                        let len = {
-                            let s = g.context_to_targets.entry(bcid.clone()).or_default();
-                            s.insert(tid.clone());
-                            s.len()
-                        };
-                        if !g.internal_targets.contains(&tid) && len > 1 {
-                            g.had_secondary_target.insert(bcid.clone());
-                        }
+                    if i % 4 == 0 {
+                        inv_c.lock().begin_internal_creation(&bcid);
+                        inv_c.lock().on_target_created(&bcid, &tid);
+                        inv_c.lock().reconcile_internal_target(&bcid, &tid);
+                        inv_c.lock().end_internal_creation(&bcid);
+                    } else {
+                        inv_c.lock().on_target_created(&bcid, &tid);
                     }
                     if i % 3 == 0 {
-                        let mut g = inv_c.lock();
-                        if let Some(c) = g.target_to_context.remove(&tid)
-                            && let Some(s) = g.context_to_targets.get_mut(&c)
-                        {
-                            s.remove(&tid);
-                        }
+                        inv_c.lock().on_target_destroyed(&tid);
                     } else if i % 5 == 0 {
-                        let mut g = inv_c.lock();
-                        g.had_secondary_target.remove(&bcid);
-                        if let Some(tids) = g.context_to_targets.remove(&bcid) {
-                            for t in tids {
-                                g.target_to_context.remove(&t);
-                                g.internal_targets.remove(&t);
-                            }
-                        }
+                        inv_c.lock().dispose_context(&bcid);
                     }
                 }
-            }));
+                let _ = tx.send(worker);
+            });
         }
-        for h in handles {
-            h.join().expect("no panic or deadlock in TargetInventory");
+        drop(done_tx);
+        for _ in 0..4 {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("TargetInventory concurrent hammer exceeded hard 5s deadlock deadline");
         }
     }
 }

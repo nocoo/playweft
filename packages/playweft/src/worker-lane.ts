@@ -40,13 +40,13 @@ export type LaneRequest =
       testId: string;
       attempt: number;
       expectTimeout: number;
+      hookKeys?: string[];
     }
   | {
-      type: "run_after_all_for_test";
+      type: "run_after_all_for_suites";
       reqId: number;
       file: string;
-      testId: string;
-      suiteIndices: number[];
+      suiteIds: number[];
       projectName: string;
       projectTimeout: number;
     }
@@ -80,8 +80,9 @@ export type LaneResponse =
   | {
       type: "lifecycle_update";
       reqId: number;
-      enteredTestLifecycle: boolean;
-      pendingAfterAllIndices: number[];
+      pendingAfterAllSuiteIds: number[];
+      pendingAfterEachKeys: string[];
+      indeterminateHook: string | null;
     }
   | {
       type: "case_done";
@@ -89,7 +90,8 @@ export type LaneResponse =
       outcome: "passed" | "failed" | "skipped";
       quarantined: boolean;
       needsAfterEach?: boolean;
-      pendingAfterAllIndices?: number[];
+      pendingAfterAllSuiteIds?: number[];
+      pendingAfterEachKeys?: string[];
       diagnostics: Array<Record<string, unknown>>;
     }
   | {
@@ -186,7 +188,10 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
           }
           const diagnostics: Array<Record<string, unknown>> = [];
           let needsAfterEach = false;
-          let lastPendingAfterAllIndices: number[] = [];
+          let lastPendingAfterAllSuiteIds: number[] = sc.afterAllPending
+            .filter((s) => s.afterAll.length > 0)
+            .map((s) => s.suiteId);
+          let lastPendingAfterEachKeys: string[] = [];
           const outcome = await executeSingleCaseInLane(
             target,
             msg.unit,
@@ -210,12 +215,14 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
               needsAfterEach = true;
             },
             (update) => {
-              lastPendingAfterAllIndices = update.pendingAfterAllIndices;
+              lastPendingAfterAllSuiteIds = update.pendingAfterAllSuiteIds;
+              lastPendingAfterEachKeys = update.pendingAfterEachKeys;
               postMessage({
                 type: "lifecycle_update",
                 reqId: msg.reqId,
-                enteredTestLifecycle: update.enteredTestLifecycle,
-                pendingAfterAllIndices: update.pendingAfterAllIndices,
+                pendingAfterAllSuiteIds: update.pendingAfterAllSuiteIds,
+                pendingAfterEachKeys: update.pendingAfterEachKeys,
+                indeterminateHook: update.indeterminateHook,
               });
             },
           );
@@ -225,7 +232,8 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
             outcome,
             quarantined: slot.quarantined,
             needsAfterEach,
-            pendingAfterAllIndices: lastPendingAfterAllIndices,
+            pendingAfterAllSuiteIds: lastPendingAfterAllSuiteIds,
+            pendingAfterEachKeys: lastPendingAfterEachKeys,
             diagnostics,
           });
           break;
@@ -240,6 +248,7 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
               msg.unit,
               msg.attempt,
               msg.expectTimeout,
+              msg.hookKeys,
             );
             if (err) {
               errMsg = err instanceof Error ? err.message : String(err);
@@ -252,14 +261,19 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
           });
           break;
         }
-        case "run_after_all_for_test": {
+        case "run_after_all_for_suites": {
           const tests = await loadTestsForFile(msg.file);
-          const target = tests.find((t) => t.id === msg.testId);
+          const suiteById = new Map<number, SuiteNode>();
+          for (const testItem of tests) {
+            for (const s of testItem.suiteChain) {
+              suiteById.set(s.suiteId, s);
+            }
+          }
           let errMsg: string | null = null;
-          if (target && msg.suiteIndices.length > 0) {
+          if (msg.suiteIds.length > 0) {
             const suitesToRun: SuiteNode[] = [];
-            for (const idx of msg.suiteIndices) {
-              const s = target.suiteChain[idx];
+            for (const sid of msg.suiteIds) {
+              const s = suiteById.get(sid);
               if (s && s.afterAll.length > 0) {
                 suitesToRun.push(s);
               }

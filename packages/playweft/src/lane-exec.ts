@@ -223,6 +223,12 @@ function instantiateCustomFixture(
   });
 }
 
+export interface LifecycleCheckpoint {
+  pendingAfterAllSuiteIds: number[];
+  pendingAfterEachKeys: string[];
+  indeterminateHook: string | null;
+}
+
 export async function executeSingleCaseInLane(
   t: CollectedTest,
   unit: WorkUnitMeta,
@@ -238,10 +244,7 @@ export async function executeSingleCaseInLane(
   writeDiagnostic: (frame: Record<string, unknown>) => void,
   onDeadlineChange?: (nextTimeoutMs: number) => void,
   onNeedsExternalAfterEach?: () => void,
-  onLifecycleUpdate?: (update: {
-    enteredTestLifecycle: boolean;
-    pendingAfterAllIndices: number[];
-  }) => void,
+  onLifecycleUpdate?: (update: LifecycleCheckpoint) => void,
 ): Promise<"passed" | "failed" | "skipped"> {
   if (t.skip) {
     return "skipped";
@@ -499,6 +502,26 @@ export async function executeSingleCaseInLane(
     }
   };
 
+  const computePendingAfterAllSuiteIds = (): number[] => {
+    const out: number[] = [];
+    for (const s of afterAllPending) {
+      if (s.afterAll.length > 0 && !out.includes(s.suiteId)) {
+        out.push(s.suiteId);
+      }
+    }
+    return out;
+  };
+  const computeAfterEachHookKeys = (): string[] => {
+    const keys: string[] = [];
+    for (const s of [...t.suiteChain].reverse()) {
+      for (let j = 0; j < s.afterEach.length; j++) {
+        keys.push(`${s.suiteId}:${j}`);
+      }
+    }
+    return keys;
+  };
+  let remainingAfterEachKeys: string[] = [];
+
   await runWithRuntimeTestInfo(testInfo, async () => {
     const newlyEnteredBeforeAll: SuiteNode[] = [];
     let beforeAllFailed = false;
@@ -513,30 +536,28 @@ export async function executeSingleCaseInLane(
                   await prepareFixturesForFn(hook);
                   await hook(resolvedFixtures, testInfo);
                 }
-                // Mark `beforeAllDone` ONLY AFTER all `s.beforeAll` hooks succeed (`R2-P1-07`)!
+                // Mark `beforeAllDone` ONLY AFTER all `s.beforeAll` hooks succeed (`R2-P1-07`)
+                // and emit an immediate suite-scope lifecycle checkpoint (`R6-P1-02` & `R6-P1-03`)!
                 beforeAllDone.add(s);
                 afterAllPending.push(s);
                 newlyEnteredBeforeAll.pop();
+                onLifecycleUpdate?.({
+                  pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
+                  pendingAfterEachKeys: [],
+                  indeterminateHook: null,
+                });
               } catch (baErr) {
                 beforeAllFailed = true;
                 throw baErr;
               }
             }
           }
-          const computePendingAfterAllIndices = (): number[] => {
-            const out: number[] = [];
-            for (let i = 0; i < t.suiteChain.length; i++) {
-              const s = t.suiteChain[i]!;
-              if (afterAllPending.includes(s) && s.afterAll.length > 0) {
-                out.push(i);
-              }
-            }
-            return out;
-          };
           enteredTestLifecycle = true;
+          remainingAfterEachKeys = computeAfterEachHookKeys();
           onLifecycleUpdate?.({
-            enteredTestLifecycle: true,
-            pendingAfterAllIndices: computePendingAfterAllIndices(),
+            pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
+            pendingAfterEachKeys: [...remainingAfterEachKeys],
+            indeterminateHook: null,
           });
           for (const s of t.suiteChain) {
             for (const hook of s.beforeEach) {
@@ -577,16 +598,10 @@ export async function executeSingleCaseInLane(
           if (idx !== -1) afterAllPending.splice(idx, 1);
         }
       }
-      const remainingIndices: number[] = [];
-      for (let i = 0; i < t.suiteChain.length; i++) {
-        const s = t.suiteChain[i]!;
-        if (afterAllPending.includes(s) && s.afterAll.length > 0) {
-          remainingIndices.push(i);
-        }
-      }
       onLifecycleUpdate?.({
-        enteredTestLifecycle: false,
-        pendingAfterAllIndices: remainingIndices,
+        pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
+        pendingAfterEachKeys: [],
+        indeterminateHook: null,
       });
     }
 
@@ -603,14 +618,22 @@ export async function executeSingleCaseInLane(
     // the coordinator terminates this Worker immediately and runs `afterEach` on a clean isolate!
     if (deadlineCtrl.timedOut && !bodySettled) {
       slot.quarantined = true;
-      if (enteredTestLifecycle && t.suiteChain.some((s) => s.afterEach.length > 0)) {
+      if (enteredTestLifecycle && remainingAfterEachKeys.length > 0) {
         onNeedsExternalAfterEach?.();
       }
     } else {
-      // Cooperative completion or failure: run `afterEach` & fixture teardowns with bounded deadlines (`P1-12`).
+      // Cooperative completion or failure: run `afterEach` & fixture teardowns with bounded deadlines (`P1-12`)
+      // and emit per-hook checkpoints (`R6-P1-03`) so hard termination never replays completed hooks.
       if (enteredTestLifecycle) {
         for (const s of [...t.suiteChain].reverse()) {
-          for (const hook of s.afterEach) {
+          for (let j = 0; j < s.afterEach.length; j++) {
+            const hook = s.afterEach[j]!;
+            const hookKey = `${s.suiteId}:${j}`;
+            onLifecycleUpdate?.({
+              pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
+              pendingAfterEachKeys: [...remainingAfterEachKeys],
+              indeterminateHook: hookKey,
+            });
             try {
               await withBoundedTeardown(
                 (async () => {
@@ -625,6 +648,13 @@ export async function executeSingleCaseInLane(
               if (aeErr instanceof Error && aeErr.message.includes("timed out after")) {
                 slot.quarantined = true;
               }
+            } finally {
+              remainingAfterEachKeys = remainingAfterEachKeys.filter((k) => k !== hookKey);
+              onLifecycleUpdate?.({
+                pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
+                pendingAfterEachKeys: [...remainingAfterEachKeys],
+                indeterminateHook: null,
+              });
             }
           }
         }
@@ -738,6 +768,7 @@ export async function runCaseAfterEachOnCleanLane(
   unit: WorkUnitMeta,
   attempt: number,
   expectTimeout: number,
+  onlyHookKeys?: string[],
 ): Promise<unknown | null> {
   setDefaultExpectTimeout(expectTimeout);
   let firstErr: unknown | null = null;
@@ -747,6 +778,7 @@ export async function runCaseAfterEachOnCleanLane(
       mergedUse = { ...mergedUse, ...u };
     }
   }
+  const allowedKeys = onlyHookKeys ? new Set(onlyHookKeys) : null;
   const testInfo: TestInfo = {
     title: t.title,
     titlePath: t.titlePath,
@@ -762,7 +794,12 @@ export async function runCaseAfterEachOnCleanLane(
   let apiReq: APIRequestContext | null = null;
   try {
     for (const s of [...t.suiteChain].reverse()) {
-      for (const hook of s.afterEach) {
+      for (let j = 0; j < s.afterEach.length; j++) {
+        const hookKey = `${s.suiteId}:${j}`;
+        if (allowedKeys && !allowedKeys.has(hookKey)) {
+          continue;
+        }
+        const hook = s.afterEach[j]!;
         try {
           const needed = extractFixtureNames(hook);
           const bag: Record<string, any> = {};

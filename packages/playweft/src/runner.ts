@@ -13,7 +13,7 @@ import {
   resolveWatchdogBinPath,
 } from "./ffi-client";
 import { globToRegExp } from "./glob";
-import { TEARDOWN_TIMEOUT_MS, type WorkUnitMeta } from "./lane-exec";
+import { type LifecycleCheckpoint, TEARDOWN_TIMEOUT_MS, type WorkUnitMeta } from "./lane-exec";
 import { type CollectedTest, collectTestsFromFile, type SuiteNode } from "./test-api";
 import type {
   PlaywrightProjectConfig,
@@ -105,11 +105,11 @@ class TerminableWorkerLane {
       resetWatchdog?: (caseTimeoutMs: number) => void;
     }
   >();
-  private readonly lifecycleByReq = new Map<
-    number,
-    { enteredTestLifecycle: boolean; pendingAfterAllIndices: number[] }
-  >();
+  private readonly lifecycleByReq = new Map<number, LifecycleCheckpoint>();
   private readonly readyPromise: Promise<void>;
+  private readonly exitPromise: Promise<void>;
+  private abortReady!: (err: Error) => void;
+  private resolveExit!: () => void;
 
   constructor(
     engineId: bigint,
@@ -122,6 +122,16 @@ class TerminableWorkerLane {
     this.registry = registry;
     this.registry.add(this);
     this.worker = new Worker(new URL("./worker-lane.ts", import.meta.url).href, { smol: true });
+
+    let exitSettled = false;
+    this.exitPromise = new Promise<void>((res) => {
+      this.resolveExit = () => {
+        if (exitSettled) return;
+        exitSettled = true;
+        this.registry.delete(this);
+        res();
+      };
+    });
 
     let resolveReady!: () => void;
     let rejectReady!: (err: Error) => void;
@@ -141,6 +151,9 @@ class TerminableWorkerLane {
         rej(err);
       };
     });
+    // Suppress unhandled rejection if `readyPromise` is aborted before `waitReady()` attaches.
+    void this.readyPromise.catch(() => {});
+    this.abortReady = rejectReady;
     readyTimer = setTimeout(() => {
       this.quarantined = true;
       this.terminateHard();
@@ -170,8 +183,9 @@ class TerminableWorkerLane {
       }
       if (msg.type === "lifecycle_update") {
         this.lifecycleByReq.set(msg.reqId, {
-          enteredTestLifecycle: msg.enteredTestLifecycle,
-          pendingAfterAllIndices: msg.pendingAfterAllIndices,
+          pendingAfterAllSuiteIds: msg.pendingAfterAllSuiteIds,
+          pendingAfterEachKeys: msg.pendingAfterEachKeys,
+          indeterminateHook: msg.indeterminateHook,
         });
         return;
       }
@@ -200,6 +214,7 @@ class TerminableWorkerLane {
       if (!this.terminated) {
         failAllPending(new Error("Worker lane exited unexpectedly"));
       }
+      this.resolveExit();
     });
 
     const initMsg: LaneRequest = {
@@ -213,6 +228,10 @@ class TerminableWorkerLane {
 
   async waitReady(): Promise<void> {
     await this.readyPromise;
+  }
+
+  waitExited(): Promise<void> {
+    return this.exitPromise;
   }
 
   private async rpc(
@@ -282,11 +301,16 @@ class TerminableWorkerLane {
     outcome: "passed" | "failed" | "skipped";
     quarantined: boolean;
     needsAfterEach: boolean;
-    pendingAfterAllIndices: number[];
+    pendingAfterAllSuiteIds: number[];
+    pendingAfterEachKeys: string[];
     diagnostics: Array<Record<string, unknown>>;
   }> {
     const reqId = this.nextReqId++;
-    this.lifecycleByReq.set(reqId, { enteredTestLifecycle: false, pendingAfterAllIndices: [] });
+    this.lifecycleByReq.set(reqId, {
+      pendingAfterAllSuiteIds: [],
+      pendingAfterEachKeys: [],
+      indeterminateHook: null,
+    });
     const watchdogMs =
       params.caseTimeoutMs > 0 ? params.caseTimeoutMs + TEARDOWN_TIMEOUT_MS + 4_000 : undefined;
     try {
@@ -320,19 +344,16 @@ class TerminableWorkerLane {
         outcome: res.outcome,
         quarantined: res.quarantined,
         needsAfterEach: Boolean(res.needsAfterEach),
-        pendingAfterAllIndices: res.pendingAfterAllIndices ?? lc?.pendingAfterAllIndices ?? [],
+        pendingAfterAllSuiteIds: res.pendingAfterAllSuiteIds ?? lc?.pendingAfterAllSuiteIds ?? [],
+        pendingAfterEachKeys: res.pendingAfterEachKeys ?? lc?.pendingAfterEachKeys ?? [],
         diagnostics: res.diagnostics,
       };
     } catch (err) {
-      // Preserve incrementally reported cleanup obligations even when hard watchdog kills the Worker (`R5-P1-04`)!
+      // Preserve incrementally reported cleanup obligations even when hard watchdog kills the Worker (`R5-P1-04` & `R6-P1-03`)!
       const lc = this.lifecycleByReq.get(reqId);
       this.lifecycleByReq.delete(reqId);
       const wrapped = err instanceof Error ? err : new Error(String(err));
-      (
-        wrapped as Error & {
-          lifecycle?: { enteredTestLifecycle: boolean; pendingAfterAllIndices: number[] };
-        }
-      ).lifecycle = lc;
+      (wrapped as Error & { lifecycle?: LifecycleCheckpoint }).lifecycle = lc;
       throw wrapped;
     }
   }
@@ -343,6 +364,7 @@ class TerminableWorkerLane {
     testId: string;
     attempt: number;
     expectTimeout: number;
+    hookKeys?: string[];
   }): Promise<string | null> {
     if (this.terminated || this.quarantined) return null;
     const reqId = this.nextReqId++;
@@ -355,6 +377,7 @@ class TerminableWorkerLane {
         testId: params.testId,
         attempt: params.attempt,
         expectTimeout: params.expectTimeout,
+        hookKeys: params.hookKeys,
       },
       TEARDOWN_TIMEOUT_MS + 2_000,
     );
@@ -362,22 +385,20 @@ class TerminableWorkerLane {
     return null;
   }
 
-  async runAfterAllForTest(
+  async runAfterAllForSuites(
     file: string,
-    testId: string,
-    suiteIndices: number[],
+    suiteIds: number[],
     projectName: string,
     projectTimeout: number,
   ): Promise<string | null> {
-    if (this.terminated || this.quarantined || suiteIndices.length === 0) return null;
+    if (this.terminated || this.quarantined || suiteIds.length === 0) return null;
     const reqId = this.nextReqId++;
     const res = await this.rpc(
       {
-        type: "run_after_all_for_test",
+        type: "run_after_all_for_suites",
         reqId,
         file,
-        testId,
-        suiteIndices,
+        suiteIds,
         projectName,
         projectTimeout,
       },
@@ -450,11 +471,12 @@ class TerminableWorkerLane {
 
   terminateHard(): void {
     if (this.terminated) {
-      this.registry.delete(this);
       return;
     }
     this.terminated = true;
     const err = new Error("Worker lane terminated");
+    // Immediately abort any pending init waiter and clear its 10s timer (`R6-P1-05`).
+    this.abortReady(err);
     for (const entry of this.pending.values()) {
       entry.reject(err);
     }
@@ -462,7 +484,7 @@ class TerminableWorkerLane {
     try {
       this.worker.terminate();
     } catch {
-      // ignore
+      this.resolveExit();
     }
     if (this.portHandle !== 0n) {
       const ph = this.portHandle;
@@ -473,7 +495,6 @@ class TerminableWorkerLane {
         // ignore if already closed
       }
     }
-    this.registry.delete(this);
   }
 }
 
@@ -1037,6 +1058,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
   let runId = "run_init";
   let failureFramesPath: string | null = null;
   let failureYamlPath: string | null = null;
+  let shutdownTimeoutErr: Error | null = null;
 
   try {
     const unitsByProject = new Map<number, WorkUnit[]>();
@@ -1366,13 +1388,28 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     if (engine) {
       peakActiveLeases = Math.max(peakActiveLeases, engine.peakActiveLeases());
     }
-    for (const lane of [...allLanes]) {
+    const lanesToExit = [...allLanes];
+    for (const lane of lanesToExit) {
       lane.terminateHard();
     }
     idleLanes.length = 0;
-    // Join all dispatched unit closures before dropping engine & webServer ownership (`R5-P1-01`).
-    if (activeUnitTasks.size > 0) {
-      await Promise.race([Promise.allSettled([...activeUnitTasks]), Bun.sleep(2_000)]);
+    // Join BOTH dispatched unit closures AND confirmed Worker `close` exit events BEFORE `engine.shutdown()` (`R6-P1-05`).
+    const pendingJoins: Array<Promise<unknown>> = [
+      ...activeUnitTasks,
+      ...lanesToExit.map((l) => l.waitExited()),
+    ];
+    if (pendingJoins.length > 0) {
+      const TIMED_OUT = Symbol("shutdown_join_timeout");
+      const joinRes = await Promise.race([
+        Promise.allSettled(pendingJoins).then(() => "ok" as const),
+        Bun.sleep(3_000).then(() => TIMED_OUT),
+      ]);
+      if (joinRes === TIMED_OUT) {
+        shutdownTimeoutErr = new Error(
+          `WorkerShutdownTimeoutError: ${activeUnitTasks.size} unit task(s) and ${allLanes.size} Worker lane(s) did not exit within 3000ms`,
+        );
+        console.error(`  ✗ [shutdown] ${shutdownTimeoutErr.message}`);
+      }
     }
     for (const lane of [...allLanes]) {
       lane.terminateHard();
@@ -1381,6 +1418,9 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     if (stopWebServers) {
       await stopWebServers();
     }
+  }
+  if (shutdownTimeoutErr) {
+    throw shutdownTimeoutErr;
   }
 
   const durationMs = performance.now() - startedAt;
@@ -1480,7 +1520,46 @@ async function executeWorkUnitInLanes(
     lockKey: unit.lockKey,
   };
 
+  const reportCleanupFailure = (t: CollectedTest, attempt: number, rawErr: string) => {
+    const safeMsg = redactSensitiveNative(rawErr);
+    console.error(
+      `  ✗ [${unit.projectName}] cleanup failed for ${relative(cwd, t.file)} › ${t.titlePath.join(" › ")}:\n    ${safeMsg}`,
+    );
+    writeDiagnostic({
+      schema_version: 1,
+      run_id: runId,
+      project_idx: unit.projectIdx,
+      project_name: unit.projectName,
+      shard: shardStr,
+      test_uid: t.id,
+      attempt,
+      is_final_attempt: true,
+      status: "failed",
+      truncated: false,
+      location: relative(cwd, t.file),
+      test_title: t.titlePath.join(" > "),
+      failed_op: "cleanup",
+      error_code: "CLEANUP_INFRASTRUCTURE_ERROR",
+      untrusted_evidence: {
+        correlated_events: [
+          {
+            dt_ms: 0,
+            kind: "cleanup_error",
+            summary: safeMsg,
+          },
+        ],
+        aria_snapshot: {
+          state: "unavailable",
+          scope: "none",
+          reason: "page_closed",
+          nodes: [],
+        },
+      },
+    });
+  };
+
   if (unit.serialGroup) {
+    let hadGroupCleanupFailure = false;
     for (let attempt = 1; attempt <= unit.projectRetries + 1; attempt++) {
       const isFinalAttempt = attempt === unit.projectRetries + 1;
       let groupFailed = false;
@@ -1488,6 +1567,7 @@ async function executeWorkUnitInLanes(
       let attemptSkipped = 0;
       let lastExecutedTest = unit.tests[0]!;
       const scopeKey = `scope_${nextSuiteScopeSeq++}`;
+      const scopePendingAfterAllSuiteIds: number[] = [];
 
       for (const t of unit.tests) {
         if (groupFailed) {
@@ -1498,7 +1578,7 @@ async function executeWorkUnitInLanes(
         const curLane = getLane();
         let outcome: "passed" | "failed" | "skipped";
         let needsAfterEach = false;
-        let pendingAfterAllIndices: number[] = [];
+        let pendingAfterEachKeys: string[] = [];
         try {
           if (isCancelled()) throw new RunCancelledError();
           const res = await curLane.runCase({
@@ -1519,22 +1599,39 @@ async function executeWorkUnitInLanes(
           }
           outcome = res.outcome;
           needsAfterEach = res.needsAfterEach;
-          pendingAfterAllIndices = res.pendingAfterAllIndices;
+          pendingAfterEachKeys = res.pendingAfterEachKeys;
+          for (const sid of res.pendingAfterAllSuiteIds) {
+            if (!scopePendingAfterAllSuiteIds.includes(sid)) {
+              scopePendingAfterAllSuiteIds.push(sid);
+            }
+          }
         } catch (err) {
           if (isCancelled() || err instanceof RunCancelledError) {
             throw new RunCancelledError();
           }
           curLane.quarantined = true;
           outcome = "failed";
-          const lc = (
-            err as Error & {
-              lifecycle?: { enteredTestLifecycle: boolean; pendingAfterAllIndices: number[] };
-            }
-          ).lifecycle;
+          const lc = (err as Error & { lifecycle?: LifecycleCheckpoint }).lifecycle;
           if (lc) {
-            needsAfterEach =
-              lc.enteredTestLifecycle && t.suiteChain.some((s) => s.afterEach.length > 0);
-            pendingAfterAllIndices = lc.pendingAfterAllIndices;
+            for (const sid of lc.pendingAfterAllSuiteIds) {
+              if (!scopePendingAfterAllSuiteIds.includes(sid)) {
+                scopePendingAfterAllSuiteIds.push(sid);
+              }
+            }
+            if (lc.indeterminateHook) {
+              hadGroupCleanupFailure = true;
+              reportCleanupFailure(
+                t,
+                attempt,
+                `Indeterminate afterEach hook '${lc.indeterminateHook}' interrupted by hard Worker termination`,
+              );
+              pendingAfterEachKeys = lc.pendingAfterEachKeys.filter(
+                (k) => k !== lc.indeterminateHook,
+              );
+            } else {
+              pendingAfterEachKeys = lc.pendingAfterEachKeys;
+            }
+            needsAfterEach = pendingAfterEachKeys.length > 0;
           }
         }
         if (outcome === "passed") {
@@ -1546,7 +1643,7 @@ async function executeWorkUnitInLanes(
         }
         if (curLane.quarantined) {
           if (isCancelled()) throw new RunCancelledError();
-          // Immediately terminate poisoned Worker BEFORE running external afterEach/afterAll (`R4-P1-06` & `R5-P1-02`).
+          // Immediately terminate poisoned Worker BEFORE running external afterEach/afterAll (`R4-P1-06` & `R6-P1-02`).
           const freshLane = await replaceQuarantinedLane();
           if (needsAfterEach) {
             const aeErr = await freshLane.runAfterEach({
@@ -1555,21 +1652,26 @@ async function executeWorkUnitInLanes(
               testId: t.id,
               attempt,
               expectTimeout,
+              hookKeys: pendingAfterEachKeys,
             });
             if (aeErr) {
               groupFailed = true;
+              hadGroupCleanupFailure = true;
+              reportCleanupFailure(t, attempt, aeErr);
             }
           }
-          if (pendingAfterAllIndices.length > 0) {
-            const aaErr = await freshLane.runAfterAllForTest(
+          if (scopePendingAfterAllSuiteIds.length > 0) {
+            const toRun = scopePendingAfterAllSuiteIds.splice(0);
+            const aaErr = await freshLane.runAfterAllForSuites(
               t.file,
-              t.id,
-              pendingAfterAllIndices,
+              toRun,
               unit.projectName,
               unit.projectTimeout,
             );
             if (aaErr) {
               groupFailed = true;
+              hadGroupCleanupFailure = true;
+              reportCleanupFailure(t, attempt, aaErr);
             }
           }
         }
@@ -1580,11 +1682,14 @@ async function executeWorkUnitInLanes(
         unit.projectName,
         unit.projectTimeout,
       );
+      scopePendingAfterAllSuiteIds.length = 0;
       if (afterAllErr) {
         groupFailed = true;
+        hadGroupCleanupFailure = true;
+        reportCleanupFailure(lastExecutedTest, attempt, afterAllErr);
       }
 
-      if (!groupFailed) {
+      if (!groupFailed && !hadGroupCleanupFailure) {
         if (attempt > 1) {
           if (failOnFlaky) {
             emitFlakyRejectedDiagnostic(
@@ -1617,6 +1722,7 @@ async function executeWorkUnitInLanes(
   let flaky = 0;
   let skipped = 0;
   let scopeKey = `scope_${nextSuiteScopeSeq++}`;
+  const scopePendingAfterAllSuiteIds: number[] = [];
 
   for (let tIdx = 0; tIdx < unit.tests.length; tIdx++) {
     const t = unit.tests[tIdx]!;
@@ -1628,6 +1734,7 @@ async function executeWorkUnitInLanes(
       [...t.suiteChain].reverse().find((s) => s.retries !== undefined)?.retries ??
       unit.projectRetries;
 
+    let hadTestCleanupFailure = false;
     for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
       const isFinal = attempt === maxRetries + 1;
       if (getLane().quarantined) {
@@ -1637,7 +1744,7 @@ async function executeWorkUnitInLanes(
       const curLane = getLane();
       let outcome: "passed" | "failed" | "skipped";
       let needsAfterEach = false;
-      let pendingAfterAllIndices: number[] = [];
+      let pendingAfterEachKeys: string[] = [];
       try {
         if (isCancelled()) throw new RunCancelledError();
         const res = await curLane.runCase({
@@ -1658,30 +1765,47 @@ async function executeWorkUnitInLanes(
         }
         outcome = res.outcome;
         needsAfterEach = res.needsAfterEach;
-        pendingAfterAllIndices = res.pendingAfterAllIndices;
+        pendingAfterEachKeys = res.pendingAfterEachKeys;
+        for (const sid of res.pendingAfterAllSuiteIds) {
+          if (!scopePendingAfterAllSuiteIds.includes(sid)) {
+            scopePendingAfterAllSuiteIds.push(sid);
+          }
+        }
       } catch (err) {
         if (isCancelled() || err instanceof RunCancelledError) {
           throw new RunCancelledError();
         }
         curLane.quarantined = true;
         outcome = "failed";
-        const lc = (
-          err as Error & {
-            lifecycle?: { enteredTestLifecycle: boolean; pendingAfterAllIndices: number[] };
-          }
-        ).lifecycle;
+        const lc = (err as Error & { lifecycle?: LifecycleCheckpoint }).lifecycle;
         if (lc) {
-          needsAfterEach =
-            lc.enteredTestLifecycle && t.suiteChain.some((s) => s.afterEach.length > 0);
-          pendingAfterAllIndices = lc.pendingAfterAllIndices;
+          for (const sid of lc.pendingAfterAllSuiteIds) {
+            if (!scopePendingAfterAllSuiteIds.includes(sid)) {
+              scopePendingAfterAllSuiteIds.push(sid);
+            }
+          }
+          if (lc.indeterminateHook) {
+            hadTestCleanupFailure = true;
+            reportCleanupFailure(
+              t,
+              attempt,
+              `Indeterminate afterEach hook '${lc.indeterminateHook}' interrupted by hard Worker termination`,
+            );
+            pendingAfterEachKeys = lc.pendingAfterEachKeys.filter(
+              (k) => k !== lc.indeterminateHook,
+            );
+          } else {
+            pendingAfterEachKeys = lc.pendingAfterEachKeys;
+          }
+          needsAfterEach = pendingAfterEachKeys.length > 0;
         }
       }
       if (curLane.quarantined) {
         if (isCancelled()) throw new RunCancelledError();
-        // Immediately kill poisoned Worker BEFORE running external afterEach/afterAll (`R4-P1-06` & `R5-P1-02`).
+        // Immediately kill poisoned Worker BEFORE running external afterEach/afterAll (`R4-P1-06` & `R6-P1-02`).
         if (
           needsAfterEach ||
-          pendingAfterAllIndices.length > 0 ||
+          scopePendingAfterAllSuiteIds.length > 0 ||
           !isFinal ||
           tIdx + 1 < unit.tests.length
         ) {
@@ -1694,21 +1818,25 @@ async function executeWorkUnitInLanes(
               testId: t.id,
               attempt,
               expectTimeout,
+              hookKeys: pendingAfterEachKeys,
             });
             if (aeErr) {
               outcome = "failed";
+              hadTestCleanupFailure = true;
+              reportCleanupFailure(t, attempt, aeErr);
             }
           }
-          if (pendingAfterAllIndices.length > 0) {
-            const aaErr = await freshLane.runAfterAllForTest(
+          if (scopePendingAfterAllSuiteIds.length > 0) {
+            const toRun = scopePendingAfterAllSuiteIds.splice(0);
+            const aaErr = await freshLane.runAfterAllForSuites(
               t.file,
-              t.id,
-              pendingAfterAllIndices,
+              toRun,
               unit.projectName,
               unit.projectTimeout,
             );
             if (aaErr) {
-              failed += 1;
+              hadTestCleanupFailure = true;
+              reportCleanupFailure(t, attempt, aaErr);
             }
           }
         } else {
@@ -1720,6 +1848,11 @@ async function executeWorkUnitInLanes(
         break;
       }
       if (outcome === "passed") {
+        // Never allow a passing retry to silently swallow an unresolved cleanup failure (`R6-P1-04`)!
+        if (hadTestCleanupFailure) {
+          failed += 1;
+          break;
+        }
         if (attempt > 1) {
           flaky += 1;
           if (failOnFlaky) {
@@ -1745,6 +1878,7 @@ async function executeWorkUnitInLanes(
     unit.projectName,
     unit.projectTimeout,
   );
+  scopePendingAfterAllSuiteIds.length = 0;
   if (afterAllErr) {
     failed += 1;
     const redacted = redactSensitiveNative(afterAllErr);

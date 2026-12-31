@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 #[derive(Debug, Clone)]
 pub enum CdpError {
@@ -210,16 +210,89 @@ fn set_cloexec(fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
+const MAX_SINGLE_COMMAND_BYTES: usize = 256 * 1024 * 1024;
 const MAX_WRITER_QUEUED_BYTES: usize = 128 * 1024 * 1024;
+
+struct WriterByteBudget {
+    queued: Mutex<usize>,
+    notify: Notify,
+}
+
+impl WriterByteBudget {
+    fn new() -> Self {
+        Self {
+            queued: Mutex::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        frame_bytes: usize,
+        closed_flag: &AtomicBool,
+        method: &str,
+        deadline: Option<(Duration, Instant)>,
+    ) -> Result<WriterBytePermit, CdpError> {
+        if frame_bytes > MAX_SINGLE_COMMAND_BYTES {
+            return Err(CdpError::InvalidInput(format!(
+                "CDP command size ({frame_bytes} B) exceeds single-command ceiling ({MAX_SINGLE_COMMAND_BYTES} B)"
+            )));
+        }
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut q = self.queued.lock();
+                if closed_flag.load(Ordering::Acquire) {
+                    return Err(CdpError::ConnectionClosed);
+                }
+                // Exclusive large-frame pass-through (`R6-P1-01`): when the writer queue is empty,
+                // any single valid command up to `MAX_SINGLE_COMMAND_BYTES` (256 MiB) is admitted
+                // immediately; otherwise wait with deadline-aware backpressure until queued + frame_bytes <= 128 MiB.
+                if *q == 0 || q.saturating_add(frame_bytes) <= MAX_WRITER_QUEUED_BYTES {
+                    *q = q.saturating_add(frame_bytes);
+                    return Ok(WriterBytePermit {
+                        bytes: frame_bytes,
+                        budget: Arc::clone(self),
+                    });
+                }
+            }
+            if let Some((dur, dl)) = deadline {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    return Err(CdpError::CommandTimeout {
+                        method: method.to_string(),
+                        timeout_ms: dur.as_millis() as u64,
+                    });
+                };
+                if tokio::time::timeout(rem, notified).await.is_err() {
+                    return Err(CdpError::CommandTimeout {
+                        method: method.to_string(),
+                        timeout_ms: dur.as_millis() as u64,
+                    });
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn current_queued(&self) -> usize {
+        *self.queued.lock()
+    }
+}
 
 struct WriterBytePermit {
     bytes: usize,
-    queued: Arc<std::sync::atomic::AtomicUsize>,
+    budget: Arc<WriterByteBudget>,
 }
 
 impl Drop for WriterBytePermit {
     fn drop(&mut self) {
-        self.queued.fetch_sub(self.bytes, Ordering::AcqRel);
+        {
+            let mut q = self.budget.queued.lock();
+            *q = q.saturating_sub(self.bytes);
+        }
+        self.budget.notify.notify_waiters();
     }
 }
 
@@ -240,7 +313,7 @@ pub struct CdpPipeTransport {
     closed_flag: Arc<AtomicBool>,
     in_flight: Arc<Mutex<InFlightMap>>,
     write_tx: Mutex<Option<mpsc::Sender<WriterMsg>>>,
-    writer_queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    writer_budget: Arc<WriterByteBudget>,
     child_pid_atomic: AtomicU32,
     child: Mutex<Option<Child>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
@@ -336,7 +409,7 @@ impl CdpPipeTransport {
         }));
 
         let (write_tx, mut write_rx) = mpsc::channel::<WriterMsg>(2048);
-        let writer_queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer_budget = Arc::new(WriterByteBudget::new());
 
         let writer_in_flight = Arc::clone(&in_flight);
         let writer_closed = Arc::clone(&closed_flag);
@@ -451,7 +524,7 @@ impl CdpPipeTransport {
             closed_flag,
             in_flight,
             write_tx: Mutex::new(Some(write_tx)),
-            writer_queued_bytes,
+            writer_budget,
             child_pid_atomic: AtomicU32::new(spawned_pid),
             child: Mutex::new(Some(child)),
             writer_thread: Mutex::new(Some(writer_handle)),
@@ -545,29 +618,12 @@ impl CdpPipeTransport {
         let encoded =
             serde_json::to_vec(&msg).map_err(|e| CdpError::InvalidInput(e.to_string()))?;
         let frame_bytes = encoded.len().saturating_add(1);
-        // Reserve aggregate CDP writer byte budget (`R5-P1-03`) before enqueueing!
-        let mut cur_q = self.writer_queued_bytes.load(Ordering::Acquire);
-        loop {
-            if cur_q.saturating_add(frame_bytes) > MAX_WRITER_QUEUED_BYTES {
-                return Err(CdpError::InvalidInput(format!(
-                    "CDP writer byte budget exceeded ({} + {} > {})",
-                    cur_q, frame_bytes, MAX_WRITER_QUEUED_BYTES
-                )));
-            }
-            match self.writer_queued_bytes.compare_exchange_weak(
-                cur_q,
-                cur_q + frame_bytes,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur_q = actual,
-            }
-        }
-        let byte_permit = WriterBytePermit {
-            bytes: frame_bytes,
-            queued: Arc::clone(&self.writer_queued_bytes),
-        };
+        // Deadline-aware aggregate CDP writer byte budget (`R6-P1-01`) with exclusive pass-through
+        // for valid single commands up to 256 MiB when the writer queue is empty.
+        let byte_permit = self
+            .writer_budget
+            .acquire(frame_bytes, &self.closed_flag, method, deadline)
+            .await?;
 
         let (tx, rx) = oneshot::channel();
         {
@@ -641,6 +697,7 @@ impl CdpPipeTransport {
     pub fn shutdown(&self) {
         let taken_tx = { self.write_tx.lock().take() };
         settle_all_closed(&self.in_flight, &self.closed_flag, &self.browser_epoch);
+        self.writer_budget.notify.notify_waiters();
         if let Some(tx) = taken_tx {
             let _ = tx.try_send(WriterMsg::Shutdown);
             drop(tx);
@@ -775,5 +832,88 @@ mod tests {
         let product = ver.get("product").and_then(Value::as_str).unwrap_or("");
         assert!(!product.is_empty(), "expected non-empty product, got {ver}");
         transport.shutdown();
+    }
+
+    #[tokio::test]
+    async fn writer_byte_budget_allows_exclusive_large_frame_and_waits_for_backpressure() {
+        // R6-P1-01: Single valid commands > 128 MiB (up to 256 MiB) pass through exclusively
+        // when the writer queue is empty, concurrent commands wait with deadline-aware backpressure,
+        // and permits reclaim byte capacity deterministically on drop.
+        let budget = Arc::new(WriterByteBudget::new());
+        let closed = Arc::new(AtomicBool::new(false));
+        let large_140m = 140 * 1024 * 1024;
+        let small_10m = 10 * 1024 * 1024;
+
+        // 1. Oversized (> 256 MiB) is rejected as InvalidInput immediately
+        let over_err = budget
+            .acquire(
+                MAX_SINGLE_COMMAND_BYTES + 1,
+                &closed,
+                "Runtime.evaluate",
+                Some((
+                    Duration::from_secs(1),
+                    Instant::now() + Duration::from_secs(1),
+                )),
+            )
+            .await
+            .err()
+            .expect("oversized frame must fail");
+        assert!(matches!(over_err, CdpError::InvalidInput(_)));
+
+        // 2. Exclusive 140 MiB command succeeds when queue is empty
+        let large_permit = budget
+            .acquire(
+                large_140m,
+                &closed,
+                "Runtime.evaluate",
+                Some((
+                    Duration::from_secs(1),
+                    Instant::now() + Duration::from_secs(1),
+                )),
+            )
+            .await
+            .expect("140 MiB command must pass when queue is empty");
+        assert_eq!(budget.current_queued(), large_140m);
+
+        // 3. Concurrent 10 MiB command waits under backpressure and times out cleanly if deadline expires
+        let timeout_err = budget
+            .acquire(
+                small_10m,
+                &closed,
+                "Page.navigate",
+                Some((
+                    Duration::from_millis(40),
+                    Instant::now() + Duration::from_millis(40),
+                )),
+            )
+            .await
+            .err()
+            .expect("contended acquire must time out");
+        assert!(matches!(timeout_err, CdpError::CommandTimeout { .. }));
+
+        // 4. Releasing the 140 MiB permit wakes a waiting concurrent command immediately
+        let b2 = Arc::clone(&budget);
+        let c2 = Arc::clone(&closed);
+        let waiter = tokio::spawn(async move {
+            b2.acquire(
+                small_10m,
+                &c2,
+                "Runtime.evaluate",
+                Some((
+                    Duration::from_secs(2),
+                    Instant::now() + Duration::from_secs(2),
+                )),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(large_permit);
+        let small_permit = waiter
+            .await
+            .expect("join")
+            .expect("woken after large permit drop");
+        assert_eq!(budget.current_queued(), small_10m);
+        drop(small_permit);
+        assert_eq!(budget.current_queued(), 0);
     }
 }

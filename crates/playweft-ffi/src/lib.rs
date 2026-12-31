@@ -1038,14 +1038,15 @@ impl Engine {
                 if eng.shutdown_flag.load(Ordering::Acquire) {
                     break;
                 }
-                let elapsed_ms = { eng.scheduler.lock().started_at.elapsed().as_millis() as u64 };
                 match tokio::task::spawn_blocking(move || sample_process_tree_rss_kb(self_pid))
                     .await
                 {
                     Ok(Some(kb)) => {
+                        let after_rss_ms =
+                            { eng.scheduler.lock().started_at.elapsed().as_millis() as u64 };
                         eng.live_tree_rss_kb.store(kb, Ordering::Release);
                         eng.live_telemetry_ms
-                            .store(elapsed_ms.max(1), Ordering::Release);
+                            .store(after_rss_ms.max(1), Ordering::Release);
                     }
                     _ => {
                         eng.live_tree_rss_kb.store(0, Ordering::Release);
@@ -1057,10 +1058,12 @@ impl Engine {
                     let ok = m.ping_heartbeat(Duration::from_millis(500)).await;
                     eng.live_heartbeat_failed.store(!ok, Ordering::Release);
                     if ok {
+                        let after_hb_ms =
+                            { eng.scheduler.lock().started_at.elapsed().as_millis() as u64 };
                         eng.live_control_rtt_us
                             .store(t0.elapsed().as_micros() as u64, Ordering::Release);
                         eng.live_heartbeat_ms
-                            .store(elapsed_ms.max(1), Ordering::Release);
+                            .store(after_hb_ms.max(1), Ordering::Release);
                     }
                 }
             }
@@ -1085,7 +1088,7 @@ impl Engine {
         completed_delta: usize,
         bun_lag_us: u32,
     ) -> i32 {
-        let (browser_dead, a_max_ms) = self
+        let (has_browser, browser_dead, a_max_ms) = self
             .mux
             .try_lock()
             .ok()
@@ -1093,10 +1096,10 @@ impl Engine {
                 g.as_ref().map(|m| {
                     let peak = m.peak_active_leases();
                     self.record_peak_leases(peak);
-                    (!m.is_healthy(), m.max_inflight_req_age_ms())
+                    (true, !m.is_healthy(), m.max_inflight_req_age_ms())
                 })
             })
-            .unwrap_or((false, 0));
+            .unwrap_or((false, false, 0));
 
         let rlimit_now = query_rlimit_nofile();
         let fd_used = count_open_fds();
@@ -1123,9 +1126,9 @@ impl Engine {
         let real_elapsed_ms = st.started_at.elapsed().as_millis() as u64;
         let telemetry_stale = real_elapsed_ms > 2_000
             && (live_tree_rss_kb == 0 || real_elapsed_ms.saturating_sub(last_tel_ms) > 5_000);
-        if real_elapsed_ms > 5_000
-            && last_hb_ms > 0
-            && real_elapsed_ms.saturating_sub(last_hb_ms) > 5_000
+        if has_browser
+            && real_elapsed_ms > 5_000
+            && (last_hb_ms == 0 || real_elapsed_ms.saturating_sub(last_hb_ms) > 5_000)
         {
             heartbeat_failed = true;
         }

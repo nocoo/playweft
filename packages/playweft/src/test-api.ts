@@ -126,6 +126,7 @@ export interface CollectedTest {
 }
 
 export interface SuiteNode {
+  suiteId: number;
   title: string;
   mode: "default" | "parallel" | "serial";
   retries?: number;
@@ -144,6 +145,7 @@ interface CollectorState {
   stack: SuiteNode[];
   tests: CollectedTest[];
   seq: number;
+  suiteSeq: number;
 }
 
 const GLOBAL_STATE_KEY = Symbol.for("playweft.runtime_state");
@@ -175,8 +177,9 @@ export async function runWithRuntimeTestInfo<T>(info: TestInfo, fn: () => Promis
   }
 }
 
-function createEmptySuite(title: string): SuiteNode {
+function createEmptySuite(title: string, suiteId: number): SuiteNode {
   return {
+    suiteId,
     title,
     mode: "default",
     useOverrides: [],
@@ -192,13 +195,14 @@ export async function collectTestsFromFile(filePath: string): Promise<{
   root: SuiteNode;
   tests: CollectedTest[];
 }> {
-  const root = createEmptySuite("");
+  const root = createEmptySuite("", 0);
   const state: CollectorState = {
     file: filePath,
     root,
     stack: [root],
     tests: [],
     seq: 1,
+    suiteSeq: 1,
   };
   const gs = globalState();
   const prev = gs.collector;
@@ -353,7 +357,7 @@ function makeTestObject(inheritedFixtures: FixtureMap, registryId = nextFixtureR
       throw new Error(`test.describe('${title}') called outside spec collection phase`);
     }
     const parent = col.stack[col.stack.length - 1]!;
-    const node = createEmptySuite(title);
+    const node = createEmptySuite(title, col.suiteSeq++);
     node.mode = parent.mode;
     parent.children.push(node);
     col.stack.push(node);
