@@ -1,78 +1,103 @@
-# 04 · Drop-in 兼容契约、80% 激进裁剪与网络加速规范
+# 04 · Drop-in 兼容契约、Runner 隔离语义与网络规范
 
-> 状态：v1.0-draft（2026-12-31）
-> 适用范围：`@nocoo/playweft` 公开 API 面、53 仓迁移兼容度、Rust 原生网络层与不可变资源缓存
+> 状态：v1.1-draft（2026-12-31 · R1 审查修订）
+> 适用范围：`@nocoo/playweft` 公开符号清单、Runner 隔离/串行/Fixture 契约、Strict/Not 断言规则、事件流与网络/缓存安全边界
 
-## 1. 零改代码（Drop-in）接入机制
+## 1. 零改代码接入与 Runner 隔离语义（严禁篡改执行契约）
 
-消费仓库（如 `pew`、`zhe`、`otter`、`xray`）**不需要改动任何一行 `.spec.ts` 文件**，仅需在 `package.json` 中做依赖别名替换：
+消费仓库仅需将 `package.json` 中的 `"@playwright/test"` 指向 `"npm:@nocoo/playweft@^0.1.0"`，即可通过 `playwright test` 或 `playweft test` 直接运行现有套件。
 
-```json
-{
-  "devDependencies": {
-    "@playwright/test": "npm:@nocoo/playweft@^0.1.0"
-  }
-}
-```
+### 1.1 绝不因自适应并发破坏原有用例隔离与顺序
 
-同时，包内提供同名二进制入口 `playwright` 与 `playweft`：
+Playweft 严格区分**执行语义契约**与**物理资源并发调度**：
 
-- 原有脚本 `"test:e2e": "playwright test"` 或 `"bunx playwright test --shard=1/2"` **原样直接生效**，自动由 Bun 1.5 宿主接管执行（不再回退到 Node.js）。
-- 原有 `playwright.config.ts` 中的 `import { defineConfig, devices } from "@playwright/test"` 原样解析；对已被 Playweft 废弃或由自适应引擎接管的配置字段（如固定 `workers: 2`、`video: 'on'`），Playweft 优雅忽略或按自适应策略升级，绝不因多传旧配置字段报错崩溃。
-
----
-
-## 2. 基于 53 仓 264 文件实测的 API 裁剪与支持矩阵
-
-我们对个人全盘 53 个 Playwright 仓库的 264 个测试文件进行了静态调用频次普查，制定出**“保留 20% 高频核心 + 增强 5% AI 刚需 + 砍掉 75% 历史冗余”**的精确边界。
-
-### 2.1 一等公民支持集（Tier-1 Supported Contract，约 85 个 API）
-
-| 命名空间 | 完整支持的 API 清单（括注全盘实测调用频次） | 底层实现优化 |
-| --- | --- | --- |
-| `test` 顶层与钩子 | `test()`, `test.describe()`, `test.describe.configure()`, `test.beforeEach()`, `test.afterEach()`, `test.beforeAll()`, `test.afterAll()`, `test.skip()`, `test.only()` (CI 阻断), `test.fixme()`, `test.slow()`, `test.use()`, `test.setTimeout()`, `test.step()`, `test.info()` | 单进程 Bun 协程调度器；支持 v1.63+ 命名资源锁 `{ lock: 'name' }` 与 `-exclusive-` |
-| `Page` 核心 | `goto`(662), `reload`(159), `goBack`(26), `goForward`(11), `url`(47), `title`, `content`, `setContent`, `locator`(1345), `getByRole`(2503), `getByText`(685), `getByTestId`(458), `getByLabel`(149), `getByPlaceholder`(28), `getByAltText`, `getByTitle`(4), `evaluate`(220), `addInitScript`(29), `setViewportSize`(124), `viewportSize`(6), `emulateMedia`(46), `setExtraHTTPHeaders`(5), `route`(188), `unroute`(26), `routeWebSocket`(6), `waitForURL`(25), `waitForResponse`(35), `waitForRequest`(8), `waitForLoadState`(28), `waitForEvent`(8), `waitForFunction`, `waitForTimeout`(13, 记性能警告), `screenshot`(82), `keyboard.*`(201), `mouse.*`(81), `clock.*`(27), `request`(158), `context()`, `on('console'\|'pageerror'\|'request'\|'response'\|'dialog')`(136), `consoleMessages()`, `pageErrors()` | 导航与 DOM 监听在 Rust 状态机闭环；`waitForLoadState('networkidle')` 由 Rust 网络活跃计数器精确驱动 |
-| `Locator` 核心 | `click`(1921), `dblclick`, `fill`(287), `clear`, `press`(9), `type`, `check`(18), `uncheck`(5), `selectOption`(21), `hover`(12), `focus`(13), `blur`, `setInputFiles`(11), `tap`(6), `dragTo`(2), `drop`, `scrollIntoViewIfNeeded`(9), `dispatchEvent`, `waitFor`(12), `first`(498), `last`(41), `nth`(24), `filter({ hasText, hasNotText, has, hasNot, visible })`(131), `.visible()`, 链式 `locator`/`getBy*`(325), `count`(23), `all`(11), `innerText`, `textContent`(15), `allTextContents`, `allInnerTexts`, `inputValue`(5), `getAttribute`(25), `boundingBox`(58), `isVisible`(2), `isEnabled`, `isDisabled`, `isChecked`, `evaluate`(86), `evaluateAll`(27), `screenshot`(4) | 惰性 AST 构造，仅在动作或读取终点触发单次 FFI 融合调用 |
-| `expect` 断言 | **19 个异步 Web-First 断言**：`toBeVisible`(323), `toBeHidden`(41), `toHaveURL`(262), `toHaveTitle`(26), `toHaveAttribute`(214), `toContainText`(165), `toHaveText`(32), `toHaveCount`(98), `toHaveCSS`(89), `toBeFocused`(69), `toBeEnabled`(32), `toBeDisabled`(20), `toHaveValue`(32), `toBeChecked`(23), `toBeInViewport`(21), `toHaveClass`, `toContainClass`, **`toMatchAriaSnapshot`**（AI 一等推荐）, `toBeOK`（APIResponse）；外加 `expect.poll`、`expect.soft`、`toPass()` 以及 **全部 `bun:test` 同步匹配器透传** | 异步 DOM 断言走微内核 `MutationObserver` 零睡眠推送唤醒；同步断言走 Bun Zig 原生引擎 |
-| `BrowserContext` | `newPage`(13), `pages()`, `close`(10), `route`(10), `cookies()`/`addCookies()`/`clearCookies()`, `storageState()`, `grantPermissions`(4), `setOffline`(2), `addInitScript`, `newCDPSession`(3, 原生直通 Rust CDP 通道) | 全部映射至单 Chromium 内的独立 `BrowserContextId` |
-| `APIRequestContext` | `get`(190), `post`(90), `delete`(47), `patch`(25), `put`(19), `head`(5), `fetch`(3), `storageState()` | **不经过浏览器进程**！直接由 Rust `reqwest` 连接池并发执行，但与当前 `BrowserContext` 双向实时共享内存 Cookie 罐 |
-| 无障碍生态兼容 | 内置 `@axe-core/playwright` 零成本兼容适配器（覆盖 `archy`、`coffee`、`geekhub`、`life.ai`、`linie`、`lizheng.dev`、`ocelot`、`sleepy` 8 仓 65 处调用） | 当检测到 `AxeBuilder({ page })` 时，Rust 直接将缓存好的 `axe.min.js` 字节码注入隔离世界求值，省去每次从磁盘读取拼接 550 KB 脚本的开销 |
-
-### 2.2 明确裁剪清单（Tier-X Dropped Features）
-
-以下特性在 Playweft 中**不予实现**；若配置或代码中触碰，迁移检查器（`playweft doctor`）会给出明确的现代替代方案：
-
-| 裁剪特性 | 个人 53 仓现状 | 裁剪理由与替代指引 |
-| --- | --- | --- |
-| Firefox / WebKit 浏览器内核 | Firefox 0 仓；WebKit 仅 `sleepy` 1 份配置启用 `webkit-mobile` | **核心原则：绝不让有兼容性风险的代码以拖慢全盘性能为代价去跑多内核测试**。运行时仅跑 Chrome（Edge 天然同源，移动端走 Chromium DPR/Touch/Safe-Area 模拟）；Safari / Edge 差异由 `playweft-safari-edge-guard` Skill 静态扫描源码与样式，指导 Agent 从源头改写为跨端安全实现 |
-| `toHaveScreenshot()` 像素对比 | 0 / 53 仓使用 | 跨 macOS 与 Linux 字体光栅化差异大、极易误报且需存二进制基准图；统一改用抗抖动的 `toMatchAriaSnapshot()` + 关键 `toHaveCSS` / `boundingBox` 几何断言 |
-| HAR 录制与回放（`routeFromHAR`） | 0 / 53 仓使用 | 直接用类型安全的 `page.route()` 静态 JSON 短路替代 |
-| 视频录制（`recordVideo` / `screencast`）与 `page.pdf()` | 视频仅 5 仓旧配置挂名，实际排障全看日志；PDF 0 仓使用 | 产品大片由原生 `showtime` 负责；CI 排障由 Rust 环形黑匣子输出 `<2KB` AI 诊断帧 + 失败单帧 WebP 截图 |
-| Component Testing (`@playwright/experimental-ct-*`) | 0 / 53 仓使用 | 免去内置 Vite/Webpack 捆绑器依赖；组件库（如 `basalt`）直接对预构建 Gallery 页面跑极速 Context 测试 |
-| Electron / Android / `_react` / `_vue` 选择器 | 0 / 53 仓使用 | 彻底清理非标准私有协议 |
+1. **尊重显式串行与并发上限**：
+   - 默认与 Playwright 完全一致：**不同测试文件之间可并行，但同一文件内的测试默认按声明顺序串行执行**；仅当配置、Project 或 `test.describe.configure({ mode: 'parallel' })` 显式开启 `fullyParallel: true` 时，才并行调度同文件内相互独立的测试。
+   - 若用户配置显式指定 `workers: 1`（常见于共享本地单库且未做租户隔离的套件），Playweft **严格将其作为逻辑并发硬上限 `user_max_workers = 1` 遵守**，绝不擅自放大并发破坏数据正确性！
+   - `test.describe.configure({ mode: 'serial' })` 组内的测试严格按序在同一逻辑 Worker 上执行：一旦组内某用例失败，后续同组用例自动标为 `skipped`；若触发重试，**整个 `serial` 组作为原子单元从头重跑**，绝不把其中单个失败用例拆入 `deferred` 队列孤立重跑。
+2. **`test.use` 词法作用域栈与 `test.extend` Fixture 图**：
+   - 运行前先完成静态收集阶段，构建不可变 Suite 树与 Fixture 依赖有向无环图（支持 `test`-scoped 与 `worker`-scoped 自定义 `test.extend` fixtures，含自动 `auto: true` 与逆序 `teardown` 销毁）。
+   - `test.use({ viewport, locale, timezoneId, colorScheme, storageState, extraHTTPHeaders, baseURL, ... })` 严格按 `全局 config → project → 文件顶层 → 嵌套 describe` 词法栈逐层合并与退出恢复，兄弟 `describe` 块之间零泄漏。
+3. **模块单例与 `process.env` 隔离（轻量 Bun `Worker` 车道）**：
+   - 若把多个测试文件放在同一个 JS 全局 Realm 的协程里并发跑，多文件对同名模块级可变变量或 `process.env` 的写入会互相覆盖。
+   - Playweft 采用**“单进程内多 Bun `Worker` 隔离车道 + 共享单一 Rust `libplayweft` 原生状态机”**架构：每个活跃逻辑 Worker 运行在独立的轻量 Bun `Worker` Isolate 中（单 Isolate 仅 ~3–5 MB，拥有独立的 ESM 模块实例缓存与环境视图），但所有 Bun Worker 通过进程内共享句柄直连同一个 Rust `libplayweft` 实例与同一个 `chromium_headless_shell` 池——既 100% 保全了 Playwright 的多文件模块隔离与失败后重建干净 Worker 语义，又比拉起 6 套独立 Node 进程 + 6 套浏览器节省 90%+ 内存！
 
 ---
 
-## 3. Rust 原生网络层与不可变资源 RAM 缓存（3× 水合加速器）
+## 2. 可追踪的 Tier-1 公开符号矩阵、Opcode 映射与断言/事件语义
 
-### 3.1 `page.route` 双路径分流（Static Fast-Path vs Dynamic Callback）
+Playweft 以机器可读的 `api-manifest.json` 维护公开符号、底层 Opcode+Subcode 映射与双引擎差分测试编号，约裁剪原库 **75%–80% 的非核心代码体量**，`playweft doctor` 分别独立汇报：**已调用 API 符号支持率**、**目标仓库零改接入率**与**实跑用例通过率**（未支持 API 调用时立即抛出明确 `UnsupportedApiError` 指引，绝不静默空操作伪装成功）。
 
-在 Playwright 中，只要注册了 `await page.route('https://favicon.im/**', route => route.fulfill({ ... }))`，浏览器每发起一次匹配请求，都要暂停网络线程 → 发 CDP `Fetch.requestPaused` → 跨管道进 Node → 跑 JS 回调 → 序列化响应体回传浏览器。
+### 2.1 一等公民 API 清单与底层 28 个 Opcode 完整映射
 
-Playweft 提供**双路径优化**：
+全部跨界交互收敛为以下**精确列举的 28 个主请求 Opcode**（细分子操作通过请求头 `subcode: u16` 编码，纯 JS 组合器走宿主本地 0-FFI 路径）：
 
-1. **声明式 / 静态识别短路（`< 50 µs` Rust 直回）**：
-   - 支持直接传静态响应对象：`await page.route('**/favicon/**', { status: 200, contentType: 'image/svg+xml', body: '...' })`；
-   - 即便原用例写的是箭头函数 `route => route.fulfill({ status: 200, json: MOCK })`（无闭包外部可变状态或支持首次录制提升），甚至常规动态回调，Rust 先用编译好的 Glob / Aho-Corasick 自动机在 CDP 层仅拦截真正匹配 URL 模式的请求（未匹配请求根本不触发 `Fetch.requestPaused`！）。静态规则直接在 Rust `tokio` 内存表内拼装 `Fetch.fulfillRequest` 回包，**完全不跨 FFI 唤醒 Bun**。
-2. **动态 JS 回调通道**：仅当回调读取 `route.request().postDataJSON()` 或依赖 JS 闭包状态时，才通过 FFI 回调 Bun 执行。
+- 控制与生命周期（5）：`OP_CANCEL`, `OP_CLOSE`, `OP_CTX_LEASE`, `OP_CTX_RELEASE`, `OP_CDP_PASSTHROUGH`
+- 上下文配置（5）：`OP_CTX_COOKIES`, `OP_CTX_STORAGE_STATE`, `OP_CTX_PERMISSIONS`, `OP_CTX_INIT_SCRIPT`, `OP_CTX_OFFLINE`
+- 页面导航与环境（6）：`OP_NAV`, `OP_WAIT_LOAD`, `OP_EMULATE`, `OP_EVAL`, `OP_SCREENSHOT`, `OP_CLOCK`
+- 交互、查询与断言（5）：`OP_LOCATOR_ACTION`, `OP_LOCATOR_QUERY`, `OP_LOCATOR_ASSERT`, `OP_PAGE_ASSERT`, `OP_INPUT_RAW`
+- 事件订阅与网络路由（7）：`OP_SUBSCRIBE`, `OP_UNSUBSCRIBE`, `OP_ROUTE_REGISTER`, `OP_ROUTE_UNREGISTER`, `OP_ROUTE_DECISION`, `OP_WS_ROUTE`, `OP_API_FETCH`
 
-### 3.2 跨无痕 Context 的不可变静态资源 RAM 缓存（Immutable Asset Cache）
+| 命名空间 | 支持的公开 API 清单 | 底层 Opcode / 执行通道映射 |
+| --- | --- | --- |
+| `test` 与配置（19 项） | `defineConfig`, `devices`, `test`, `test.describe`, `test.describe.configure`, `test.extend`, `test.beforeEach`, `test.afterEach`, `test.beforeAll`, `test.afterAll`, `test.skip`, `test.only`, `test.fixme`, `test.slow`, `test.use`, `test.setTimeout`, `test.step`, `test.info`, `{ lock }` | 纯 Bun 宿主 Suite/Fixture DAG 调度器本地闭环（0 FFI） |
+| `Page` & `Frame`（49 项） | `goto`, `reload`, `goBack`, `goForward`, `url`, `title`, `content`, `setContent`, `locator`, `getByRole`, `getByText`, `getByTestId`, `getByLabel`, `getByPlaceholder`, `getByAltText`, `getByTitle`, `frameLocator`, `frames`, `mainFrame`, `evaluate`, `evaluateHandle`, `addInitScript`, `setViewportSize`, `viewportSize`, `emulateMedia`, `setExtraHTTPHeaders`, `route`, `unroute`, `routeWebSocket`, `waitForURL`, `waitForResponse`, `waitForRequest`, `waitForLoadState`, `waitForEvent`, `waitForFunction`, `waitForTimeout`, `screenshot`, `keyboard.*`, `mouse.*`, `clock.*`, `request`, `context`, `close`, `isClosed`, `on`, `off`, `once`, `consoleMessages`, `pageErrors` | `OP_NAV`, `OP_WAIT_LOAD`, `OP_EMULATE`, `OP_EVAL`, `OP_SCREENSHOT`, `OP_INPUT_RAW`, `OP_CLOCK`, `OP_SUBSCRIBE`, `OP_UNSUBSCRIBE`, `OP_ROUTE_REGISTER`, `OP_ROUTE_UNREGISTER`, `OP_ROUTE_DECISION`, `OP_WS_ROUTE` |
+| `Locator`（44 项） | `click`, `dblclick`, `fill`, `clear`, `press`, `type`, `check`, `uncheck`, `selectOption`, `hover`, `focus`, `blur`, `setInputFiles`, `tap`, `dragTo`, `drop`, `scrollIntoViewIfNeeded`, `dispatchEvent`, `waitFor`, `first`, `last`, `nth`, `filter`, `visible`, `and`, `or`, 链式 `locator`/`getBy*`, `count`, `all`, `innerText`, `textContent`, `allTextContents`, `allInnerTexts`, `inputValue`, `getAttribute`, `boundingBox`, `isVisible`, `isEnabled`, `isDisabled`, `isChecked`, `isEditable`, `evaluate`, `evaluateAll`, `screenshot` | 链式构造在 JS 侧纯内存拼装 AST；终点汇入 `OP_LOCATOR_ACTION`、`OP_LOCATOR_QUERY`、`OP_EVAL`、`OP_SCREENSHOT` |
+| `expect` 断言（22 异步 + 同步集） | **18 个异步 DOM/Page 断言**：`toBeVisible`, `toBeHidden`, `toHaveURL`, `toHaveTitle`, `toHaveAttribute`, `toContainText`, `toHaveText`, `toHaveCount`, `toHaveCSS`, `toBeFocused`, `toBeEnabled`, `toBeDisabled`, `toBeEditable`, `toHaveValue`, `toBeChecked`, `toBeInViewport`, `toHaveClass`, `toContainClass`, `toMatchAriaSnapshot`；**1 个异步响应断言**：`toBeOK`；**3 个异步组合器**：`expect.poll`, `expect.soft`, `toPass`；**同步值匹配器**：委托 `bun:test` 并经兼容垫片对齐边缘差异 | `OP_LOCATOR_ASSERT`, `OP_PAGE_ASSERT`（携带 `subcode`、`strict`、`negate` 与 deadline）；组合器与同步断言在 Bun 宿主闭环 |
+| `BrowserContext`（17 项） | `newPage`, `pages`, `close`, `route`, `unroute`, `cookies`, `addCookies`, `clearCookies`, `storageState`, `grantPermissions`, `clearPermissions`, `setOffline`, `addInitScript`, `newCDPSession`, `request`, `on`, `off` | `OP_CTX_LEASE`, `OP_CTX_RELEASE`, `OP_CTX_COOKIES`, `OP_CTX_STORAGE_STATE`, `OP_CTX_PERMISSIONS`, `OP_CTX_INIT_SCRIPT`, `OP_CTX_OFFLINE`, `OP_CDP_PASSTHROUGH` |
+| `APIRequestContext` & `APIResponse`（16 项） | 请求方法：`get`, `post`, `delete`, `patch`, `put`, `head`, `fetch`, `storageState`, `dispose`；响应对象：`status`, `ok`, `headers`, `headersArray`, `body`, `text`, `json` | `OP_API_FETCH`（Rust `reqwest` 执行，见 §3.1 双轨 Cookie 边界） |
 
-这是 Playweft 在全栈 Next.js / Vite 项目（如 `pew`、`zhe`、`ai-arsenal`）上逼近 **10× 极速**的杀手锏之一：
+### 2.2 Strict Mode 与 `.not` 反转等待的精确判定规则
 
-- **痛点**：为保证测试隔离，45 个用例运行在 45 个全新无痕 `BrowserContext` 中。无痕 Context 默认没有任何 HTTP 磁盘缓存——这意味着 `/_next/static/chunks/*.js`、`/assets/index-*.js`、Tailwind CSS 与字体文件（动辄 1.5–4 MB）会被浏览器在 15 秒内**向本地服务器重复请求、传输 45 遍**！
-- **Playweft 安全加速机制**：
-  - Rust `playweft-network` 自动识别满足**严格不可变条件**的同源静态子资源（仅限 `GET` 请求，且路径匹配 `/_next/static/**`、`/assets/*.[hash].*` 或响应头携带 `Cache-Control: public, max-age=31536000, immutable`，且请求不携带 `Authorization`、响应不携带 `Set-Cookie`）；
-  - 首个 Context 加载该 chunk 时，Rust 将响应字节块存入进程内只读 `DashMap<AssetKey, Bytes>`（上限 128 MB LRU）；
-  - 后续 44 个无痕 Context 请求同一静态 chunk 时，Rust 直接从内存零拷贝秒回，耗时 **< 0.08 ms**，同时大幅减轻被测 Node/Next 服务器的 I/O 压力；
-  - **绝对安全红线**：HTML 文档导航请求、任何 `/api/**` 请求、带鉴权头或 `Set-Cookie` 的请求、以及被用户 `page.route` 显式拦截的 URL **永远不进入此缓存**，确保测试隔离性与有效性 100% 不受影响。
+1. **Strict Mode 单目标约束**：所有面向单元素的动作（`click`、`fill`）与单元素断言（`toBeVisible`、`toHaveText`、`toHaveAttribute` 等）默认强制 `strict = true`。若选择器在同一时刻匹配到 $N > 1$ 个元素，**立即以 `StrictModeViolationError` 失败并附带前 5 个候选节点的标签/角色/文本摘要**，绝不静默取首元素（集合操作 `count`、`toHaveCount`、`toHaveText(string[])`、`all*` 除外）。
+2. **`.not` 逐次观测求反规则（绝非“正断言超时即算过”）**：
+   每次事件唤醒或采样得到观测态后，按 `satisfied = (raw_match != is_negated)` 逐次判定：
+   - 对存在性断言 `expect(loc).not.toBeVisible()`：$0$ 个匹配元素或单元素不可见时立即 `satisfied = true` 通过；若匹配 $> 1$ 个元素则报 `StrictModeViolationError`；
+   - 对值断言 `expect(loc).not.toHaveText('Loading')`：**当 $0$ 个匹配元素时 `satisfied = false`（必须继续等待该唯一元素出现且其文本不等于 `'Loading'`；若超时仍无元素，以元素未找到失败，绝不能因元素缺失而让 `.not.toHaveText` 假绿通过！）**；
+   - 非法选择器语法错误、`TargetClosed` 或主动取消在任何 `is_negated` 下均直接报错失败，绝不反转为成功。
+
+### 2.3 单调事件序列与 `waitForResponse` 同步订阅屏障
+
+针对高频并发模式 `const respPromise = page.waitForResponse(pred); await btn.click(); const resp = await respPromise;`：
+
+1. 调用 `page.waitForResponse` / `waitForRequest` / `waitForEvent` 的**同步 JS 栈帧内**，宿主立即递增本地单调序列并同步调 `pw_submit(OP_SUBSCRIBE)` 在 Rust 引擎挂好订阅槽（获得起始水位 `sub_seq`），**严格早于随后 `btn.click()` 提交的 `OP_LOCATOR_ACTION`**。
+2. Rust 为每个 Page/Context 维护单调递增 `target_seq` 事件流（通过 `CompletionOrEventHeader` 的 `frame_kind = SubscriptionEvent` 推送至 Bun）：
+   - 严格过滤 `event.target_seq > sub_seq`，既不会漏掉点击瞬间同步返回的极速 Mock 响应，也绝不会误命中调用 `waitForResponse` 之前的历史旧响应；
+   - 支持同一事件源挂载多个独立并发 waiter，支持同步与异步 `predicate` 函数（若用户 `predicate` 抛异常则立即 reject 该 waiter 并自动退订），并在超时或 `page.close()` 时确定性清理所有监听器。
+
+---
+
+## 3. 网络双轨 Cookie、精确路由语义与受控构建清单缓存
+
+### 3.1 `{ request }` Fixture 与 `page.request` 的严格 Cookie 隔离
+
+遵循 Playwright 官方契约（`test.d.ts` vs `types.d.ts`）：
+
+- **测试级 `{ request }` Fixture**：每个测试用例拥有**独立的 Rust `CookieStore`**（若配置了 `storageState` 则仅拷贝初始种子），测试过程中 `{ request }.post('/api/login')` 写入的 `Set-Cookie` **不会**自动注入 `page` 的浏览器上下文，反之亦然。
+- **上下文绑定的 `page.request` / `context.request`**：与对应 `BrowserContext` **实时双向同步**——发起每次 `reqwest` 请求（及每跳 `30x` 重定向）前，从该 `browserContextId` 的最新 Cookie 视图读取匹配 Domain/Path/Secure/SameSite/Expiry（及 `partitionKey`）的 Cookie，收到响应 `Set-Cookie` 后立即同步写回 CDP `Storage.setCookies({ browserContextId })` 再返回给调用方，确保 `page.request` 登录后 `page.goto()` 立即可见，页面 JS 改写 `document.cookie` 后 `page.request` 也立即可见。
+
+### 3.2 `page.route` 与 `routeWebSocket` 无损语义
+
+1. **禁止篡改函数回调语义**：
+   - **所有传入 JS 函数的 `page.route(url, handler)` 每次命中均真实回调 JS**（绝不因首次返回固定 JSON 就擅自跳过后续调用，完整保留调用计数、动态时间戳、请求体断言、`times` 限次、`route.fallback()` 逆序责任链、`route.continue()` 改写、`route.fetch()` 代理修改以及 `page.route` 优先于 `context.route` 的 LIFO 优先级）。
+   - CDP `Fetch.enable` 使用覆盖所有已注册 Glob / RegExp / 谓词的保守超集拦截；未命中的请求在 Rust 层 `< 20 µs` 直接 `Fetch.continueRequest` 放行；回调抛异常、超时、`unroute` 或页面关闭时，Rust 兜底恢复或中止被挂起的 `fetch_request_id`，绝不卡死网络线程。
+   - **显式声明式静态快路径**：提供扩展重载 `await page.route('**/favicon/**', { status: 200, contentType: 'image/svg+xml', body: '...' })` 供纯静态 Mock 零跨界 `< 50 µs` 直回。
+2. **`routeWebSocket` 帧级拦截**：独立于 HTTP `Fetch`，基于隔离世界 WebSocket 构造代理 + CDP `Network.webSocket*` 双向帧桥接实现，完整支持拦截握手、`ws.onMessage`、`ws.send`、`ws.connectToServer` 透传改写与主动关闭码验证（覆盖 `eagle` / `mico` / `roso`）。
+
+### 3.3 跨 Context 静态资源缓存的严格安全边界（默认关闭，显式按构建清单启用）
+
+- **默认兼容模式（`immutableAssetCache: false`）**：**完全旁路框架级跨 Context 缓存**，100% 保持无痕 `BrowserContext` 原始网络请求次数、请求头与 `page.on('request')` 可观测行为。
+- **预构建加速模式（`immutableAssetCache: 'prebuilt-manifest'`，显式开启）**：
+  - 优先由 `playweft-server` 本地静态服/反向代理直接从已校验构建产物的内存映射表响应（规避 CDP JSON Base64 编码开销）；
+  - 缓存键强制包含 `(run_id, verified_build_id, full_origin, path, query, accept_encoding)`；
+  - **一票否决旁路清单**：凡非 `GET`/`200`、路径不在当前受信构建哈希清单内、请求含 `Cookie` / `Authorization` / `Range`、响应含 `Set-Cookie` / `Cache-Control: private|no-store|no-cache` / 未知 `Vary`、当前 Context 处于 `setOffline(true)`、受 Service Worker 接管、或当前 Context/Page 注册了任何可匹配该 URL 的 `route` / `request` 观测监听器时，**一律强制旁路，确保零跨租户/跨构建污染**。
+
+---
+
+## 4. 明确裁剪清单（Tier-X Dropped Features）
+
+| 裁剪项 | 裁剪决策与静态左移替代方案 |
+| --- | --- |
+| Firefox / WebKit / Safari / Edge 运行时保证 | **Chrome 唯一运行时承诺**；Safari / Edge 代码兼容性交由 `playweft-safari-edge-guard` Skill 静态扫描并给出带置信度的修复建议 |
+| `toHaveScreenshot()` 像素对比 | 改用 `toMatchAriaSnapshot()` 结构快照 + `boundingBox()` / `toHaveCSS()` 关键几何样式断言 |
+| HAR 归档、FFmpeg 录屏、`page.pdf()`、CT 捆绑器、Electron/Android | 产品演示录屏由原生 `showtime` 承担；CI 排障由 `< 2 KB` 诊断帧 + 失败单帧截图承担 |

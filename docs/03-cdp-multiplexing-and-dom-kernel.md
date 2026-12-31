@@ -1,133 +1,112 @@
-# 03 · 单浏览器 CDP 多路复用、预热池与事件驱动 DOM 微内核
+# 03 · 单浏览器 CDP 多路复用、层级 Session 与多信号 DOM 微内核
 
-> 状态：v1.0-draft（2026-12-31）
-> 适用范围：`playweft-cdp`、`playweft-engine`、`injected/` 页面微内核与 100% 有效性保障机制
+> 状态：v1.1-draft（2026-12-31 · R1 审查修订）
+> 适用范围：五级 Session 隔离树、硬限额预热池、隔离世界绑定安全、分动作可交互矩阵与混合事件唤醒
 
-## 1. 单浏览器多 Context 隔离的物理等价性
+## 1. 五级 CDP Session 索引与递归 Auto-Attach 隔离层
 
-Playwright 默认让每个 Worker 独占一套 Chromium 进程树，核心历史原因是早期跨内核（Firefox/WebKit）隔离语义不统一以及单线程 Node IPC 解析瓶颈。但在纯 Chromium 架构下，Blink 原生提供的 **`BrowserContext`（对应无痕窗口底层隔离域，`Target.createBrowserContext`）** 具备严格的内核级沙箱边界：
+在 CDP 协议中，`Fetch.enable`、`Runtime.addBinding`、`Emulation.*` 等核心域均作用于**具体 Target 的 `sessionId`**（`Fetch.enable` 并不接受 `browserContextId` 参数！），而测试运行中随时可能弹出新标签页（`window.open` / `target="_blank"`）、跨进程子帧（OOPIF）或 Web Worker / Service Worker。
 
-| 状态维度 | 同一 Chromium 内不同 `BrowserContext` 是否完全隔离？ | Playweft 额外加固措施 |
+为此，`playweft-cdp` 与 `playweft-engine` 建立**五级严格归属树**：
+
+```text
+BrowserEpoch (u32，浏览器进程每次重启自增)
+ └── ContextLease (browserContextId, run_id, slot_id, slot_gen)
+      └── TargetNode (targetId, kind: Page | Iframe | Worker | ServiceWorker)
+           └── FlattenedSession (sessionId, world_ctx_id, installed_routes_rev)
+                └── FrameState (frameId, loaderId, doc_gen, url, lifecycle_set)
+```
+
+1. **零漏包递归 Auto-Attach**：
+   在根连接与每个新附着的页面/Frame Session 上开启 `Target.setAutoAttach({ autoAttach: true, waitForDebuggerOnStart: true, flatten: true })`。
+   - 任何新弹出的 Popup 页、OOPIF 子进程帧或专用 Worker 在发出**第一个字节的网络请求或执行第一行脚本前**即处于暂停态；
+   - Rust 查 `targetInfo.browserContextId` 将其归入对应 `ContextLease`，流水线安装该 Context 当前生效的 `Fetch.enable`（含路由拦截）、隔离世界 `__pw_wake` 绑定、`Page.addScriptToEvaluateOnNewDocument` 与 `Emulation` 覆盖参数后，立即发送 `Runtime.runIfWaitingForDebugger` 放行，确保 **Popup 首包与跨进程 iframe 零漏拦、双 Context 零串扰**。
+2. **权限、剪贴板与用户 `newCDPSession` 边界**：
+   - 权限与剪贴板授权统一走支持上下文隔离的 `Browser.setPermission({ permission, setting, origin, browserContextId })`；
+   - `Fetch.requestPaused` 按 `(browser_epoch, session_id, fetch_request_id, stage)` 四元组做幂等精确一次分发，并关联 `networkId` 跟踪重定向链与鉴权挑战；
+   - 当用户测试代码（或 `@axe-core/playwright`）调用 `context.newCDPSession(page)` 时，Rust 调用 `Target.attachToTarget` 为其开辟**独立的二级 `sessionId`**，与内核自用 `sessionId` 的命令 ID 空间、域开关完全隔离，互不覆盖。
+
+---
+
+## 2. 双重硬限额预热池与故障半径隔离
+
+`--renderer-process-limit` 在 Chromium 中只是启动期软策略提示（跨站 OOPIF、不同隔离域仍可能额外派生渲染进程），且后台异步 `disposeBrowserContext` 在收到 ACK 前物理内存尚未真正释放。
+
+### 2.1 物理槽位与 RSS 双重硬闸门
+
+`WarmContextPool` 不做无界预热，而是对全生命周期的四种状态实施**总量守恒硬限额**：
+
+$$N_{\text{creating}} + N_{\text{warm\_ready}} + N_{\text{leased}} + N_{\text{disposing}} \le S_{\text{hard\_cap}}$$
+
+- 例如当自适应并发度为 $C$ 时，空闲预热目标仅设为 $\min(\lceil 0.5 \times C \rceil, 4)$，且总量 $S_{\text{hard\_cap}}$ 受当前档位的物理内存水位与 FD 预算硬约束；
+- **背压与缩池**：一旦 `disposing` 队列积压超过 4 个、单次 `disposeBrowserContext` 超过 `2 s` 未回 ACK、或全树 RSS 触及警戒水位，立即暂停后台补池（Filler 休眠），`OP_ACQUIRE_CONTEXT` 改为等待在途 `disposeBrowserContext` 收到真实 CDP ACK 释放物理配额后再放行；
+- **端到端租赁指标口径**：内部遥测同时记录 `pool_hit_acquire_us`（队列命中弹栈耗时）与包含池未命中创建/背压等待在内的 `end_to_end_lease_p95_ms`，拒绝只报理想弹栈微秒数。
+
+### 2.2 `projects.dependencies` 与 `storageState` 同步屏障
+
+1. **有向无环图（DAG）项目编排**：运行前解析全部选中 `projects` 的 `dependencies`（无环校验，支持 `--project`、`--grep`、`--shard` 正确推导前置 `setup` 依赖；若上游 `setup` 失败，下游依赖项目全部标记为 `skipped` 阻断派发，Teardown 项目按逆拓扑序在最后执行）。
+2. **空壳预热，按需后置装载状态**：`WarmContextPool` 中预热的仅是**无业务状态的干净空壳**。当某个依赖 `setup` 产物的用例租赁空壳时，严格在**上游 `setup` 已成功落盘认证文件之后、首个业务 `addInitScript` 与首次导航之前**，按该用例最终合并后的 `test.use` 配置同步注入：
+   - Cookies：通过 `Storage.setCookies`（绑定 `browserContextId`）一次性批量写入；
+   - 各 Origin 的 `localStorage`（及可选 `indexedDB`）：通过预导航初始化脚本按精确 `securityOrigin` 还原；当用例显式声明 `storageState: { cookies: [], origins: [] }` 时，租赁空白壳不注入任何全局认证态（确保 `zhe` `auth-guard.spec.ts` 类未登录守卫测试零改跑通）。
+
+### 2.3 五级故障域判定与不透明副作用保护
+
+| 故障级别 | 触发信号 | 失效半径与恢复规约 |
 | --- | --- | --- |
-| Cookies / LocalStorage / SessionStorage / IndexedDB | **100% 隔离**（独立内存 StoragePartition，销毁即清零） | `disposeBrowserContext` 自动瞬时抹除，无需落盘 |
-| Service Worker / Cache Storage | **100% 隔离** | 支持测试结束随 Context 原子注销 |
-| HTTP 连接池与 DNS / TLS 会话 | **100% 隔离**（独立 NetworkIsolationKey） | `Fetch.enable` 按 Context Session 独立挂载 |
-| 权限、剪贴板、地理位置、时区、语言、配色（Dark/Light） | **按 Target Session 独立覆盖**（`Emulation.set*`） | 预热 Context 出池时单批次流水线注入 `Emulation` 参数 |
-| 渲染进程崩溃半径 | 受 `--renderer-process-limit=K` 站点隔离池调度 | Rust 捕获 `Inspector.targetCrashed` 仅标记受影响用例做条件重试，其余 Context 不中断 |
-
-### 1.1 精选 Chromium 极速无头启动参数
-
-Playweft 默认驱动 `chromium_headless_shell`（纯无头 C++ 裁剪壳，不含完整 Chrome 浏览器 UI 外壳层），并锁定以下经过实测验证的低内存启动标志：
-
-```text
---headless
---remote-debugging-pipe
---no-first-run
---no-default-browser-check
---disable-background-networking
---disable-background-timer-throttling
---disable-backgrounding-occluded-windows
---disable-renderer-backgrounding
---disable-breakpad
---disable-client-side-phishing-detection
---disable-component-extensions-with-background-pages
---disable-default-apps
---disable-dev-shm-usage
---disable-extensions
---disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints
---disable-gpu                  # GHA Linux 默认开启；macOS M5 Max 可按需开启 Metal 硬件光栅化
---disable-hang-monitor
---disable-ipc-flooding-protection
---disable-popup-blocking
---disable-prompt-on-repost
---disable-sync
---force-color-profile=srgb
---metrics-recording-only
---mute-audio
---password-store=basic
---use-mock-keychain
---renderer-process-limit=<K>   # 由双极端自适应调度器动态计算（GHA: 2..3，M5 Max: 6..8）
-```
-
-> 关键细节：`--disable-background-timer-throttling` 与 `--disable-renderer-backgrounding` 必不可少——否则当单个浏览器内并发打开 12 个标签页时，Chromium 会将非激活标签页的 `setTimeout` / `requestAnimationFrame` 节流到 1Hz，导致 React 动画与轮询变慢！Playweft 强制所有并发 Target 均处于前台全速调度态。
+| 子帧崩溃 | 子帧 `Inspector.targetCrashed` | 仅当前 `ContextLease` 标记异常；同浏览器其余 Context 正常继续 |
+| 页面/渲染进程崩溃 | 主 Target `targetCrashed` / `targetDestroyed` | 关联同一渲染进程的受影响 Context 立即以 `TargetClosed` 终止当前步，撤销全部旧等待代际 |
+| 浏览器管道断开 | FD3/FD4 `EOF` 或写入 `EPIPE` | 自增 `BrowserEpoch`，原子作废该浏览器实例名下所有 `ContextLease` 并拉起新实例 |
+| 重试安全红线 | 上述任一崩溃发生于测试执行中途 | **严禁在单次测试中途暗自重放失败动作**（因点击/POST 可能已写库产生副作用）；必须结束当前 `attempt`，交由 Runner 层按智能重试策略在全新 `ContextLease` 中完整重跑整条用例 |
 
 ---
 
-## 2. 预热 Context 环形池（Zero-Latency Context Acquisition）
+## 3. 隔离世界安全绑定与多信号事件唤醒微内核
 
-在传统实现中，每个测试用例开始时需串行执行 5 步 CDP 往返：
-`Target.createBrowserContext` → `Target.createTarget("about:blank")` → `Target.attachToTarget(flatten: true)` → `Page.enable & Runtime.enable & Network.enable` → `Page.addScriptToEvaluateOnNewDocument(injectedKernel)`（累计耗时 12–25 ms/用例）。
+### 3.1 严防主世界污染的隔离世界绑定顺序
 
-Playweft 在 `playweft-engine` 内维护一个**无锁预热环形池（`WarmContextPool`）**：
+在 CDP 中，若裸调 `Runtime.addBinding({ name: "__pw_wake" })` 不传 `executionContextName`，Chromium 会将该函数挂载到被测页面的**主世界 `window.__pw_wake`** 上，既污染业务全局命名空间又可被页面脚本伪造调用；同理，不传 `worldName` 的 `Page.addScriptToEvaluateOnNewDocument` 默认跑在主世界！
 
-```text
-Background Filler Task (tokio)                  Test Execution Fiber (Bun)
-──────────────────────────────                  ──────────────────────────
-Maintain watermark = 1.5 × Concurrency
-  1. Pipeline CDP batch:
-     createBrowserContext + createTarget
-     + attachToTarget + enable domains
-     + bind __pw_wake + inject microkernel
-  2. Push WarmSlot into ArrayQueue  ──────────▶ OP_ACQUIRE_CONTEXT: pop() in <5 µs!
-                                                (Apply test-specific viewport/locale/storageState
-                                                 only if non-default, then immediately Page.navigate)
-                                                      │
-Background Reaper Task (tokio)                        ▼
-──────────────────────────────                  Test finishes!
-  Pop DirtySlot from ReaperQueue    ◀────────── OP_RELEASE_CONTEXT: non-blocking push (<2 µs)!
-  Send Target.disposeBrowserContext             Next test starts immediately without waiting!
-```
+Playweft 在每个附着的 `FlattenedSession` 上严格按以下两步顺序初始化：
 
-- **获取耗时**：从 `18 ms` 降至 **`< 0.05 ms`**。
-- **销毁耗时**：从测试关键路径彻底剥离（`0 ms` 阻塞），由后台异步 Reaper 批量发送 `Target.disposeBrowserContext`。
+1. `Runtime.addBinding({ name: "__pw_wake", executionContextName: "__playweft_world__" })` —— **精确限定仅对名为 `__playweft_world__` 的隔离执行上下文暴露**，主世界 `typeof window.__pw_wake === "undefined"` 恒成立！
+2. `Page.addScriptToEvaluateOnNewDocument({ source: MICROKERNEL_IIFE, worldName: "__playweft_world__" })` —— 指定相同 `worldName`，使 Chromium 在每个新文档创建时自动建立该同名隔离世界并注入 `< 30 KB` 微内核（对 attach 时已存在的 `about:blank` 或活动帧，补调一次 `Page.createIsolatedWorld({ frameId, worldName: "__playweft_world__" })` 显式激活）。
+
+每次 `__pw_wake(payload_str)` 调用必须携带单帧 `< 4 KiB` 的结构化前缀 `epoch:session_id:frame_id:doc_gen:context_id:wait_id:kind:body`。一旦收到 `Runtime.executionContextsCleared`、`Page.frameNavigated`（`loaderId` 变更）或 `Page.frameDetached`，Rust 立即递增 `doc_gen` 作废旧代际迟到帧；仅只读断言类等待在剩余超时预算内自动重挂到新文档上下文，**任何可能产生副作用的动作类等待绝不跨文档自动重发输入**。
+
+### 3.2 多信号混合唤醒（覆盖非 DOM Mutation 盲区）
+
+单一 Document `MutationObserver` 无法捕获 JS 直接改写 `input.value` 属性、焦点切换、滚动进入视口、CSSOM 样式规则更新、字体加载排版位移以及 Shadow DOM 内部变更。微内核采用**多信号订阅 + 有界低频兜底**：
+
+1. **按等待条件精准挂载原生监听**（仅当 `PendingWaits` 非空时激活，队列清空立即静默）：
+   - DOM 与开放 Shadow 树：`MutationObserver`（拦截 `Element.prototype.attachShadow` 对开放 `ShadowRoot` 自动级联观察）；
+   - 表单值与焦点：捕获阶段（`capture: true`）监听 `input`、`change`、`focusin`、`focusout`；
+   - 几何与可见性：`ResizeObserver` + `IntersectionObserver` + 捕获阶段 `scroll`、`transitionend`、`animationend`、`load`；
+   - 路由与历史：Rust 侧同步融合 `Page.frameNavigated`、`Page.navigatedWithinDocument`（SPA `pushState`/`replaceState`/hash 变更）与帧当前 `readyState`（若新文档已越过 `DOMContentLoaded`，挂载时立即首帧求值，绝不死等已发生的生命周期事件）。
+2. **50 ms 兜底采样节拍**：当且仅当存在活跃挂起等待时，微内核保留一个 **50 ms 兜底复验节拍**（绑定独立单调时钟截止期），确保诸如闭合 ShadowRoot、纯 CSS `:hover` / 媒体查询或 `document.fonts.ready` 引起的纯样式状态变化也绝不会漏检，同时相比 Playwright 后期 `500 ms` 退避阶梯缩短 10 倍尾延迟。
 
 ---
 
-## 3. 事件驱动 DOM 唤醒微内核（消灭退避睡眠税）
+## 4. 分动作可交互性矩阵与混合语义定位契约
 
-### 3.1 Playwright 隐性慢的元凶：指数退避轮询
+### 4.1 语义定位与 `toMatchAriaSnapshot` 双引擎边界
 
-在 Playwright 中，Web-First 断言（如 `await expect(locator).toBeVisible()`）与自动等待采用递增睡眠轮询：`[0, 20, 50, 100, 250, 500, 1000ms]`。
-一旦前端异步接口返回或 React 状态提交恰好落在 `100 ms` 探针之后的 `105 ms`，测试就会白白睡到 `350 ms`（单次浪费 **245 ms**）；若落在 `355 ms`，则白白睡到 `855 ms`（单次浪费 **500 ms**）。一个 45 用例套件含 ~180 次异步等待，累计空睡高达 **5–12 秒**。
+1. **选择器引擎（100% 对齐 Playwright）**：裁剪复用 Apache-2.0 `packages/injected` 中的 ARIA Role/Name 计算核与 Shadow DOM CSS/Text 选择器引擎，保障 `getByRole`、`getByLabel`、`getByText`、`filter({ has, hasNot, hasText, visible })` 与 Playwright 1.66.1 逐例对齐。
+2. **区分诊断 AX 与 `toMatchAriaSnapshot` 断言引擎**：
+   - 失败诊断包直接调 CDP `Accessibility.getFullAXTree` 快速提取上下文摘要；
+   - 而 `expect(locator).toMatchAriaSnapshot(yamlTemplate)` **不直接拿原始 Blink AX 节点硬比**，而是完整实现 Playwright 的 Scoped ARIA 快照生成与模板匹配语义（含隐式角色折叠、空白文本规范化、正则 `/pattern/`、属性 `[level=1]`、`/url` 以及 `/children: equal|contain|deep-equal`），通过双引擎 Golden Vectors 对账验收。
+3. **`@axe-core/playwright` 原包直跑支持**：不篡改外部 `AxeBuilder` 构造函数，而是在 `Page` / `Frame` / `BrowserContext` 上完整实现 `@axe-core/playwright`（锁定兼容 `4.10.x–4.13.x`）实际调用的 `evaluate`、子 Frame 枚举与 `context.newCDPSession` 接口，使**未经修改的上游 `@axe-core/playwright` 包直接运行**，产出完全一致的 `violations`、`incomplete` 与跨 iframe 聚合结果。
 
-### 3.2 Playweft 的 `< 0.3 ms` 事件推流唤醒机制
+### 4.2 严格分动作可交互性矩阵（禁止跳检刷分）
 
-Playweft 通过 `Page.addScriptToEvaluateOnNewDocument` 在隔离世界（`Page.createIsolatedWorld`，不污染被测页面 `window` 全局变量！）注入体积 **< 30 KB** 的微内核，并通过 `Runtime.addBinding({ name: "__pw_wake" })` 建立从 Blink C++ 直通 Rust `tokio` 的零轮询回调通道：
+**关键区别**：微内核发出的 `__pw_wake` 对**断言**表示“条件已成立”，但对**交互动作**仅表示“候选目标已通过前置检查并产出几何坐标”，**绝不直接将 `req_id` 标为成功**！Rust 必须继续完成物理事件发射、动作触发的导航屏障等待与后置状态核验后，才结算动作完成。
 
-1. 当 Rust 下发 `OP_ASSERT_TEXT` 或 `OP_LOCATOR_CLICK` 时，若首帧同步检查已满足条件，**当场同步返回结果（1 次 CDP 往返）**。
-2. 若首帧未满足（元素尚未挂载、正在过渡动画中或接口未返回）：
-   - 微内核将该等待任务挂入页面隔离世界内的 `PendingWaits` 队列；
-   - 由全局共享的单一 `MutationObserver({ subtree: true, childList: true, attributes: true, characterData: true })` 结合 `transitionend` / `animationend` / `requestAnimationFrame` 脏标记触发微批重验（同一渲染帧内最多合并求值 1 次，避免高频 DOM 变更压垮主线程）；
-   - 条件满足的**同一微秒**，微内核调用 `__pw_wake(JSON/compact payload)`，Blink 直接向 CDP 管道推送 `Runtime.bindingCalled` 事件；
-   - Rust `playweft-cdp` 收到帧后直接完成对应 `req_id`，唤醒 Bun `Promise`——全程延迟 **< 0.3 ms**，**零无效睡眠**！
-3. 若发生跨页面导航导致旧文档执行上下文销毁（`Runtime.executionContextDestroyed`），Rust 状态机自动感知并在新文档 `DOMContentLoaded` 隔离世界就绪后无缝重挂未超时的等待任务，彻底免疫导航竞态报错（`Execution context was destroyed`）。
+不同动作严格遵循各自独立的前置、事件与后置契约（支持 `force: true` 跳过前置检查直发事件，支持 `trial: true` 仅做完整检查不发事件；**严禁在默认模式下跳过真实双帧稳定性采样来虚增跑分**）：
 
----
-
-## 4. 100% 有效性保障：混合语义定位与六步物理交互
-
-为了严格兑现“**覆盖率、有效性一致**”，Playweft 绝不在定位精度和交互真实性上妥协。
-
-### 4.1 语义定位引擎（`getByRole` / `getByLabel` / `getByText`）
-
-全盘 53 仓中 `getByRole` 调用高达 **2,503 次**（排名第 1）。W3C WAI-ARIA 与 HTML-AAM 规范极其庞杂（如隐式角色映射、`aria-labelledby` 跨节点拼接、`<label>` 关联、伪元素文本、`inert` 与 `aria-hidden` 继承）。Playweft 采用**双轨精准策略**：
-
-- **路径 A（页面微内核裁剪复用）**：Playwright 的选择器与 ARIA 计算引擎（`packages/injected`）采用 **Apache-2.0 宽松开源协议**。Playweft 剔除其中已废弃的 `_react`、`_vue`、`:light`、录制高亮与历史兼容代码，仅提炼保留纯粹的 **ARIA Role/Name 计算核、Shadow DOM 穿透 CSS/Text 引擎与可见性几何判断**（Bun 打包压缩后 `< 30 KB`）。这保证了 `getByRole`、`getByLabel`、`filter({ has, hasText, visible })` 与 Playwright **100.0% 行为逐字节一致**。
-- **路径 B（Blink C++ 原生无障碍树直取）**：在生成 `toMatchAriaSnapshot()` 或测试失败 AI 诊断树时，直接调用 CDP `Accessibility.getFullAXTree` / `queryAXTree`，由 Blink C++ 原生高速输出完整语义树。
-
-### 4.2 严格六步可交互性校验与真实物理输入（Actionability & Real Input）
-
-个人项目中广泛使用的 `@nocoo/basalt` 基于 14 个 `@radix-ui/*` 原语构建，重度依赖 `PointerEvent`（`pointerdown` / `pointerup`）、焦点陷阱（Focus Trap）、遮罩层（Overlay Backdrop）以及 CSS 进入动画。若偷懒用 JS `element.click()`，被弹窗遮挡的按钮依然会触发点击，导致严重漏检！
-
-Playweft 在执行 `click` / `fill` / `check` / `selectOption` / `hover` 时，强制在单次融合指令内完整执行 **6 项物理校验**：
-
-1. **Attached**：节点已连接至活动 `Document` 或 `ShadowRoot`。
-2. **Visible**：计算包围盒宽高均 `> 0`，且 `visibility !== 'hidden'`。
-3. **Stable（防动画抖动）**：连续 **2 帧 `requestAnimationFrame`** 测得的视口 `BoundingClientRect` 坐标与尺寸完全一致（确保抽屉滑入、弹窗缩放动画已停稳；若页面开启 `reducedMotion: 'reduce'` 则动画为 0 帧瞬过）。
-4. **Enabled & Non-Inert**：非 `disabled`、非 `aria-disabled="true"`、不处于禁用 `<fieldset>` 或 `inert` 子树内。
-5. **Scroll Into View**：若可点击点不在当前视口内，先执行原生平稳即时滚动（`scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })`）。
-6. **Hit-Target Unobscured（防遮挡核心）**：计算元素可见几何中心（或内接多边形安全点击点 $(x, y)$），调用 `document.elementFromPoint(x, y)`（穿透 ShadowRoot）确认命中节点正是目标元素或其后代；随后微内核将精确物理坐标 $(x, y)$ 回传给 Rust，由 Rust 直接发射 **原生 CDP 物理事件序列**：
-   - 点击：`Input.dispatchMouseEvent(mouseMoved)` → `mousePressed(button: left, clickCount: 1)` → `mouseReleased`；
-   - 输入：`focus` → 全选清空 → `Input.insertText`（对 `fill`）或逐键 `Input.dispatchKeyEvent(keyDown/keyUp)`（对 `press`）。
-
-**性能账单**：在无动画阻挡的常规元素上，双帧稳定性检查（可针对无 CSS transition/animation 的静态元素做 `getComputedStyle` 零等待快速跳过优化！）+ 坐标回传 + CDP `Input` 发射总耗时仅 **1.5–4 ms**，既比 Playwright 多轮跨进程往返快数倍，又 100% 守住了物理交互有效性。
+| 动作 | Attached | Visible | Stable (连续 2 帧 rAF 几何不变，60Hz 下约 16.7ms) | Enabled & Non-Inert | Editable (`!readOnly`) | 滚动入视口 + 递归 Shadow/Frame `elementFromPoint` 命中校验 | 物理事件发射与后置校验 |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |
+| `click` / `dblclick` / `tap` | ✓ | ✓ | ✓（滚动后复测） | ✓ | — | ✓（`mouseMoved` 触发浮层后在 `mousePressed` 前二次复核命中！） | CDP `Input.dispatchMouseEvent` 序列 + 等待同栈触发的导航屏障 |
+| `hover` | ✓ | ✓ | ✓ | **不要求**（禁用按钮也允许悬停出 Tooltip） | — | ✓ | CDP `Input.dispatchMouseEvent(mouseMoved)` |
+| `fill` / `clear` | ✓ | ✓ | — | ✓ | **✓** | 滚动并程序化 `focus()`（不强制指针中心无浮标遮挡） | 选中清空 + CDP `Input.insertText` + 触发 `input`/`change` |
+| `press` / `type` | ✓ | ✓ | — | ✓ | — | `focus()` | 逐键 CDP `Input.dispatchKeyEvent(keyDown/keyUp)` |
+| `check` / `uncheck` | ✓ | ✓ | ✓ | ✓ | ✓（若适用） | ✓ | **幂等短路**：若当前 `checked` 已等于目标值则直接成功返回；否则执行物理点击 + **后置校验 `checked` 状态确实翻转**（若被 `preventDefault` 拦截则报错） |
+| `selectOption` | ✓ | ✓（或隐藏原生 select 特例） | — | ✓ | ✓ | 等待目标 `<option>` 挂载并启用 | 更新选中项并派发冒泡 `input` 与 `change` 事件 |
