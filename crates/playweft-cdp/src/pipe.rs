@@ -13,8 +13,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc as std_mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -211,6 +210,11 @@ fn set_cloexec(fd: RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
+enum WriterMsg {
+    Frame(Vec<u8>),
+    Shutdown,
+}
+
 struct InFlightMap {
     closed: bool,
     pending: HashMap<u64, oneshot::Sender<Result<Value, CdpError>>>,
@@ -222,7 +226,8 @@ pub struct CdpPipeTransport {
     browser_epoch: Arc<AtomicU64>,
     closed_flag: Arc<AtomicBool>,
     in_flight: Arc<Mutex<InFlightMap>>,
-    write_tx: Mutex<Option<std_mpsc::SyncSender<Vec<u8>>>>,
+    write_tx: Mutex<Option<mpsc::Sender<WriterMsg>>>,
+    child_pid_atomic: AtomicU32,
     child: Mutex<Option<Child>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
@@ -249,7 +254,8 @@ impl CdpPipeTransport {
         cmd.args(extra_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .process_group(0);
 
         // SAFETY: `pre_exec` runs in the forked child before `exec` and invokes only
         // async-signal-safe POSIX descriptor syscalls (`dup`, `dup2`, `fcntl`, `close`),
@@ -302,6 +308,7 @@ impl CdpPipeTransport {
         let child = cmd
             .spawn()
             .map_err(|e| CdpError::SpawnFailed(format!("{}: {e}", executable.display())))?;
+        let spawned_pid = child.id();
 
         // Drop child-side pipe ends in parent immediately so EOF is observed accurately when child exits.
         drop(child_read_fd);
@@ -314,7 +321,7 @@ impl CdpPipeTransport {
             pending: HashMap::new(),
         }));
 
-        let (write_tx, write_rx) = std_mpsc::sync_channel::<Vec<u8>>(2048);
+        let (write_tx, mut write_rx) = mpsc::channel::<WriterMsg>(2048);
 
         let writer_in_flight = Arc::clone(&in_flight);
         let writer_closed = Arc::clone(&closed_flag);
@@ -323,7 +330,14 @@ impl CdpPipeTransport {
         let writer_handle = thread::Builder::new()
             .name("playweft-cdp-fd3-writer".into())
             .spawn(move || {
-                while let Ok(mut payload) = write_rx.recv() {
+                while let Some(msg) = write_rx.blocking_recv() {
+                    if writer_closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut payload = match msg {
+                        WriterMsg::Frame(bytes) => bytes,
+                        WriterMsg::Shutdown => break,
+                    };
                     payload.push(0);
                     if write_all_eintr(&mut write_file, &payload).is_err() {
                         settle_all_closed(&writer_in_flight, &writer_closed, &writer_epoch);
@@ -422,6 +436,7 @@ impl CdpPipeTransport {
             closed_flag,
             in_flight,
             write_tx: Mutex::new(Some(write_tx)),
+            child_pid_atomic: AtomicU32::new(spawned_pid),
             child: Mutex::new(Some(child)),
             writer_thread: Mutex::new(Some(writer_handle)),
             reader_thread: Mutex::new(Some(reader_handle)),
@@ -452,6 +467,7 @@ impl CdpPipeTransport {
             "--disable-popup-blocking".to_string(),
             "--disable-prompt-on-repost".to_string(),
             "--disable-renderer-backgrounding".to_string(),
+            "--disable-frame-rate-limit".to_string(),
             "--disable-sync".to_string(),
             "--force-color-profile=srgb".to_string(),
             "--hide-scrollbars".to_string(),
@@ -463,10 +479,10 @@ impl CdpPipeTransport {
             "--disk-cache-size=1".to_string(),
             "--media-cache-size=1".to_string(),
             "--aggressive-cache-discard".to_string(),
-            format!(
-                "--renderer-process-limit={}",
-                renderer_limit.saturating_add(6).max(8)
-            ),
+            "--skia-font-cache-limit-mb=1".to_string(),
+            "--skia-resource-cache-limit-mb=2".to_string(),
+            "--js-flags=--max-semi-space-size=1,--memory-saver-mode,--optimize-for-size,--expose-gc".to_string(),
+            format!("--renderer-process-limit={}", renderer_limit.max(1)),
         ];
         if cfg!(target_os = "linux") {
             args.push("--no-sandbox".to_string());
@@ -480,7 +496,8 @@ impl CdpPipeTransport {
     }
 
     pub fn child_pid(&self) -> Option<u32> {
-        self.child.lock().as_ref().map(Child::id)
+        let p = self.child_pid_atomic.load(Ordering::Acquire);
+        (p != 0).then_some(p)
     }
 
     pub async fn send_command(
@@ -490,6 +507,7 @@ impl CdpPipeTransport {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, CdpError> {
+        let deadline = timeout.map(|dur| (dur, Instant::now() + dur));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = if let Some(sid) = session_id {
             json!({
@@ -517,31 +535,54 @@ impl CdpPipeTransport {
             guard.pending.insert(id, tx);
         }
 
-        let send_res = {
-            let tx_guard = self.write_tx.lock();
-            match tx_guard.as_ref() {
-                Some(sender) => sender.send(encoded).map_err(|_| CdpError::ConnectionClosed),
-                None => Err(CdpError::ConnectionClosed),
+        // Clone async sender without holding `write_tx` mutex across `.await` (`P1-04`),
+        // and drop `sender` immediately BEFORE `rx.await` so awaiting tasks never keep `write_rx` open!
+        let send_outcome = {
+            let sender = { self.write_tx.lock().clone() };
+            let Some(sender) = sender else {
+                self.in_flight.lock().pending.remove(&id);
+                return Err(CdpError::ConnectionClosed);
+            };
+
+            match deadline {
+                Some((orig_dur, dl)) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(rem, sender.send(WriterMsg::Frame(encoded))).await {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(_)) => Err(CdpError::ConnectionClosed),
+                        Err(_) => Err(CdpError::CommandTimeout {
+                            method: method.to_string(),
+                            timeout_ms: orig_dur.as_millis() as u64,
+                        }),
+                    }
+                }
+                None => sender
+                    .send(WriterMsg::Frame(encoded))
+                    .await
+                    .map_err(|_| CdpError::ConnectionClosed),
             }
         };
 
-        if let Err(err) = send_res {
+        if let Err(err) = send_outcome {
             self.in_flight.lock().pending.remove(&id);
             return Err(err);
         }
 
-        match timeout {
-            Some(dur) => match tokio::time::timeout(dur, rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(CdpError::ConnectionClosed),
-                Err(_) => {
-                    self.in_flight.lock().pending.remove(&id);
-                    Err(CdpError::CommandTimeout {
-                        method: method.to_string(),
-                        timeout_ms: dur.as_millis() as u64,
-                    })
+        match deadline {
+            Some((orig_dur, dl)) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, rx).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(_)) => Err(CdpError::ConnectionClosed),
+                    Err(_) => {
+                        self.in_flight.lock().pending.remove(&id);
+                        Err(CdpError::CommandTimeout {
+                            method: method.to_string(),
+                            timeout_ms: orig_dur.as_millis() as u64,
+                        })
+                    }
                 }
-            },
+            }
             None => match rx.await {
                 Ok(res) => res,
                 Err(_) => Err(CdpError::ConnectionClosed),
@@ -550,30 +591,35 @@ impl CdpPipeTransport {
     }
 
     pub fn shutdown(&self) {
-        // Drop write sender first to close FD 3 cleanly.
-        let _ = self.write_tx.lock().take();
+        let taken_tx = { self.write_tx.lock().take() };
         settle_all_closed(&self.in_flight, &self.closed_flag, &self.browser_epoch);
+        if let Some(tx) = taken_tx {
+            let _ = tx.try_send(WriterMsg::Shutdown);
+            drop(tx);
+        }
 
-        if let Some(mut child) = self.child.lock().take() {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                }
+        let pid = self.child_pid_atomic.swap(0, Ordering::AcqRel);
+        if pid > 1 {
+            // Stateless headless shell (`--disk-cache-size=1`): terminate the browser process group immediately.
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
             }
         }
-        if let Some(h) = self.writer_thread.lock().take() {
+
+        let child_opt = { self.child.lock().take() };
+        if let Some(mut child) = child_opt {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if pid > 1 {
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        if let Some(h) = { self.writer_thread.lock().take() } {
             let _ = h.join();
         }
-        if let Some(h) = self.reader_thread.lock().take() {
+        if let Some(h) = { self.reader_thread.lock().take() } {
             let _ = h.join();
         }
     }
@@ -656,8 +702,12 @@ mod tests {
 
     #[tokio::test]
     async fn real_chromium_headless_shell_responds_over_fd3_fd4_pipe() {
-        let Ok(bin) = resolve_headless_shell_binary() else {
-            return;
+        let bin = match resolve_headless_shell_binary() {
+            Ok(b) => b,
+            Err(_) if std::env::var_os("PLAYWEFT_ALLOW_NO_BROWSER").is_some() => return,
+            Err(e) => panic!(
+                "chromium_headless_shell required for real browser test (set PLAYWEFT_ALLOW_NO_BROWSER=1 to skip): {e}"
+            ),
         };
         let epoch = Arc::new(AtomicU64::new(1));
         let (ev_tx, _ev_rx) = mpsc::unbounded_channel();

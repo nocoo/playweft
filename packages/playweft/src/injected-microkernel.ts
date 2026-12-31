@@ -4,7 +4,7 @@
  * Runs exclusively inside Chromium's isolated execution context so `window.__pw_wake`
  * and `globalThis.__pw` remain completely invisible to the page's main world.
  */
-export const MICROKERNEL_SOURCE = `(() => {
+const RAW_MICROKERNEL_SOURCE = `(() => {
   if (globalThis.__pw) return true;
 
   const observedRoots = new WeakSet();
@@ -125,6 +125,9 @@ export const MICROKERNEL_SOURCE = `(() => {
   }
 
   function isCssHidden(el) {
+    if (!el || el.nodeType !== 1) {
+      return !(el && (el.nodeType === 9 || el.nodeType === 11));
+    }
     let cur = el;
     while (cur && cur.nodeType === 1) {
       if (cur.hasAttribute("hidden")) return true;
@@ -157,8 +160,30 @@ export const MICROKERNEL_SOURCE = `(() => {
 
   function isElementDisabled(el) {
     if (!el) return true;
-    if (el.getAttribute("aria-disabled") === "true") return true;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.getAttribute("aria-disabled") === "true" || cur.hasAttribute("inert")) {
+        return true;
+      }
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
     return isNativelyDisabled(el);
+  }
+
+  function isEditableTargetKind(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable) return true;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "textarea") return true;
+    if (tag === "input") {
+      const t = (el.getAttribute("type") || "text").toLowerCase();
+      return !["button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit"].includes(t);
+    }
+    return false;
+  }
+
+  function isElementEditable(el) {
+    return isEditableTargetKind(el) && !isElementDisabled(el) && !el.readOnly;
   }
 
   function isNativelyDisabled(el) {
@@ -601,6 +626,61 @@ export const MICROKERNEL_SOURCE = `(() => {
     return el.getAttribute("aria-checked") === "true";
   }
 
+  function isComposedTargetOrDescendant(target, hit) {
+    if (!target || !hit) return false;
+    if (hit.tagName === "LABEL" && hit.control === target) return true;
+    let cur = hit;
+    while (cur) {
+      if (cur === target) return true;
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    return false;
+  }
+
+  function verifyHitAtPoint(steps, x, y, expectedRect) {
+    const els = evalSteps([document], steps);
+    if (els.length === 0) {
+      return { ok: false, message: "target detached before pointer press" };
+    }
+    if (els.length > 1) {
+      return { ok: false, message: "StrictModeViolationError: locator resolved to " + els.length + " elements" };
+    }
+    const el = els[0];
+    if (!isElementVisible(el)) {
+      return { ok: false, message: "target became hidden before pointer press" };
+    }
+    if (isElementDisabled(el)) {
+      return { ok: false, message: "target became disabled before pointer press" };
+    }
+    if (getComputedStyle(el).pointerEvents === "none") {
+      return { ok: false, message: "target has pointer-events: none" };
+    }
+    const r = el.getBoundingClientRect();
+    if (
+      expectedRect &&
+      (Math.abs(r.left - expectedRect.left) > 0.5 ||
+        Math.abs(r.top - expectedRect.top) > 0.5 ||
+        Math.abs(r.width - expectedRect.width) > 0.5 ||
+        Math.abs(r.height - expectedRect.height) > 0.5)
+    ) {
+      return { ok: false, message: "target bounding box shifted during pointer hover" };
+    }
+    if (x < r.left - 0.5 || x > r.right + 0.5 || y < r.top - 0.5 || y > r.bottom + 0.5) {
+      return { ok: false, message: "target moved away from hit point before pointer press" };
+    }
+    const hit = deepElementFromPoint(x, y);
+    if (!hit) {
+      return { ok: false, message: "elementFromPoint returned null before pointer press" };
+    }
+    if (!isComposedTargetOrDescendant(el, hit)) {
+      return {
+        ok: false,
+        message: "element is obscured at hit point by <" + hit.tagName.toLowerCase() + ">",
+      };
+    }
+    return { ok: true };
+  }
+
   async function prepareAction(steps, action, opts = {}) {
     const els = evalSteps([document], steps);
     if (els.length === 0) {
@@ -608,8 +688,8 @@ export const MICROKERNEL_SOURCE = `(() => {
     }
     if (els.length > 1) {
       return {
-        status: "retry",
-        message: "StrictModeViolationError: locator resolved to " + els.length + " elements",
+        status: "strict_violation",
+        message: "locator resolved to " + els.length + " elements",
       };
     }
     const el = els[0];
@@ -642,7 +722,7 @@ export const MICROKERNEL_SOURCE = `(() => {
       return { status: "retry", message: "element is not visible" };
     }
 
-    if (action !== "hover" && !opts.force && isNativelyDisabled(el)) {
+    if (action !== "hover" && !opts.force && isElementDisabled(el)) {
       return { status: "retry", message: "element is disabled" };
     }
 
@@ -672,8 +752,14 @@ export const MICROKERNEL_SOURCE = `(() => {
     }
 
     if (action === "fill" || action === "clear") {
-      if (el.readOnly) {
-        return { status: "retry", message: "element is readOnly (not editable)" };
+      if (!isEditableTargetKind(el)) {
+        return {
+          status: "error",
+          message: "Element is not an <input>, <textarea> or [contenteditable] element",
+        };
+      }
+      if (el.readOnly || isElementDisabled(el)) {
+        return { status: "retry", message: "element is not editable" };
       }
       const tag = el.tagName.toLowerCase();
       const inputType = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : "";
@@ -721,43 +807,32 @@ export const MICROKERNEL_SOURCE = `(() => {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     }
 
-    // Geometric stability check (docs/03 section 4.1):
-    // Only wait 2 rAF frames when an active CSS transition / keyframe / Web Animation is running
-    // on the element or its ancestor chain; otherwise headless software VSync wastes ~48ms per click!
+    // Multi-frame geometric stability check (docs/03 section 4.1 & P1-16):
+    // Always awaits at least 1 real browser rAF tick (catching JS rAF/timer movement),
+    // awaits a 2nd rAF tick whenever any CSS/Web Animation is active, and passes rect
+    // for a 3rd post-Hover verification in verifyHitAtPoint right before mousePressed!
     const r1 = el.getBoundingClientRect();
-    let animating = false;
-    let curAnim = el;
-    while (curAnim && curAnim.nodeType === 1) {
-      const cTag = curAnim.tagName;
-      if (
-        cTag === "DIALOG" ||
-        curAnim.getAttribute("role") === "dialog" ||
-        curAnim.hasAttribute("data-state")
-      ) {
-        animating = true;
-        break;
-      }
-      if (typeof curAnim.getAnimations === "function") {
-        const anims = curAnim.getAnimations();
-        if (anims.some((a) => a.playState === "running")) {
-          animating = true;
+    let hasRunningAnim =
+      typeof document.getAnimations === "function" &&
+      document.getAnimations().some((a) => a.playState === "running");
+    if (!hasRunningAnim) {
+      let curAnim = el;
+      while (curAnim && curAnim.nodeType === 1) {
+        const st = getComputedStyle(curAnim);
+        if (
+          (st.transitionDuration && st.transitionDuration !== "0s") ||
+          (st.animationName && st.animationName !== "none")
+        ) {
+          hasRunningAnim = true;
           break;
         }
+        curAnim = curAnim.parentElement;
       }
-      const st = getComputedStyle(curAnim);
-      if (
-        (st.transitionDuration && st.transitionDuration !== "0s") ||
-        (st.animationName && st.animationName !== "none")
-      ) {
-        animating = true;
-        break;
-      }
-      curAnim = curAnim.parentElement;
     }
-    if (animating) {
+    if (hasRunningAnim) {
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     } else {
-      await Promise.resolve();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
     }
     if (!el.isConnected) {
       return { status: "retry", message: "element detached during stability check" };
@@ -775,23 +850,29 @@ export const MICROKERNEL_SOURCE = `(() => {
       return { status: "retry", message: "element has empty bounding box" };
     }
 
-    const cx = r2.left + r2.width / 2;
-    const cy = r2.top + r2.height / 2;
+    const vx1 = Math.max(0, r2.left);
+    const vy1 = Math.max(0, r2.top);
+    const vx2 = Math.min(window.innerWidth, r2.right);
+    const vy2 = Math.min(window.innerHeight, r2.bottom);
+    if (vx2 - vx1 <= 0.5 || vy2 - vy1 <= 0.5) {
+      return { status: "retry", message: "element is outside viewport" };
+    }
+    const cx = vx1 + (vx2 - vx1) / 2;
+    const cy = vy1 + (vy2 - vy1) / 2;
 
     if (!opts.force) {
+      if (getComputedStyle(el).pointerEvents === "none") {
+        return { status: "retry", message: "element has pointer-events: none" };
+      }
       const hit = deepElementFromPoint(cx, cy);
-      if (hit) {
-        const hitOk =
-          hit === el ||
-          el.contains(hit) ||
-          hit.contains(el) ||
-          (hit.tagName === "LABEL" && hit.control === el);
-        if (!hitOk) {
-          return {
-            status: "retry",
-            message: "element is obscured at click point by <" + hit.tagName.toLowerCase() + ">",
-          };
-        }
+      if (!hit) {
+        return { status: "retry", message: "elementFromPoint returned null at hit point" };
+      }
+      if (!isComposedTargetOrDescendant(el, hit)) {
+        return {
+          status: "retry",
+          message: "element is obscured at click point by <" + hit.tagName.toLowerCase() + ">",
+        };
       }
     }
 
@@ -799,7 +880,12 @@ export const MICROKERNEL_SOURCE = `(() => {
       return { status: "done", trial: true };
     }
 
-    return { status: "ready", x: cx, y: cy };
+    return {
+      status: "ready",
+      x: cx,
+      y: cy,
+      rect: { left: r2.left, top: r2.top, width: r2.width, height: r2.height },
+    };
   }
 
   function matchExpectedValue(actual, item) {
@@ -931,7 +1017,7 @@ export const MICROKERNEL_SOURCE = `(() => {
         detail = "disabled=" + rawPass;
         break;
       case "toBeEditable":
-        rawPass = !isElementDisabled(el) && !el.readOnly;
+        rawPass = isElementEditable(el);
         detail = "editable=" + rawPass;
         break;
       case "toBeChecked":
@@ -994,7 +1080,15 @@ export const MICROKERNEL_SOURCE = `(() => {
       }
       case "toMatchAriaSnapshot": {
         const snap = captureAriaNodes(el, 4).join("\\n");
-        rawPass = matchContainsValue(snap, spec.expected);
+        if (typeof spec.expected === "string") {
+          const wantedLines = spec.expected
+            .split(/\\r?\\n/)
+            .map((l) => l.trim().replace(/^-\\s+/, "").replace(/:\\s*$/, ""))
+            .filter(Boolean);
+          rawPass = wantedLines.length > 0 && wantedLines.every((wl) => snap.includes(wl));
+        } else {
+          rawPass = matchContainsValue(snap, spec.expected);
+        }
         detail = "aria=" + JSON.stringify(snap);
         break;
       }
@@ -1034,6 +1128,7 @@ export const MICROKERNEL_SOURCE = `(() => {
     queryAll: (steps) => evalSteps([document], steps),
     count: (steps) => evalSteps([document], steps).length,
     prepareAction,
+    verifyHitAtPoint,
     evalAssertion,
     isCheckedBySteps: (steps, expected) => {
       const els = evalSteps([document], steps);
@@ -1056,7 +1151,7 @@ export const MICROKERNEL_SOURCE = `(() => {
         case "isEnabled": return !isElementDisabled(el);
         case "isDisabled": return isElementDisabled(el);
         case "isChecked": return isChecked(el);
-        case "isEditable": return !isElementDisabled(el) && !el.readOnly;
+        case "isEditable": return isElementEditable(el);
         case "textContent": return el.textContent;
         case "innerText": return el.innerText;
         case "inputValue": return String(el.value ?? "");
@@ -1073,3 +1168,8 @@ export const MICROKERNEL_SOURCE = `(() => {
   };
   return true;
 })();`;
+
+const microkernelTranspiler = new Bun.Transpiler({ loader: "js", minifyWhitespace: true });
+export const MICROKERNEL_SOURCE = microkernelTranspiler
+  .transformSync(RAW_MICROKERNEL_SOURCE)
+  .trim();

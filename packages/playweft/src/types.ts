@@ -35,6 +35,7 @@ export interface PlaywrightProjectConfig {
   name: string;
   testDir?: string;
   testMatch?: string | RegExp | Array<string | RegExp>;
+  testIgnore?: string | RegExp | Array<string | RegExp>;
   workers?: number | string;
   retries?: number;
   timeout?: number;
@@ -55,6 +56,7 @@ export interface WebServerConfig {
 export interface PlaywrightTestConfig {
   testDir?: string;
   testMatch?: string | RegExp | Array<string | RegExp>;
+  testIgnore?: string | RegExp | Array<string | RegExp>;
   timeout?: number;
   expect?: { timeout?: number };
   fullyParallel?: boolean;

@@ -178,7 +178,7 @@ jobs:
     name: "L1: Unit"
     needs: [b1-build]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     outputs:
       tested-sha: ${{ steps.tested-sha.outputs.sha }}
     steps:
@@ -186,13 +186,26 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Install Chromium headless shell for Rust browser tests
+        run: bunx playwright@1.56.1 install --with-deps chromium-headless-shell
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
         with:
           toolchain: stable
+      - name: Setup Rust nightly Miri for pure protocol and algorithm crates
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+        with:
+          toolchain: nightly
+          components: miri
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run Rust workspace unit tests
+      - name: Run Miri on pure protocol, scheduler, and recorder crates
+        run: cargo +nightly miri test --locked -p playweft-protocol -p playweft-scheduler -p playweft-recorder
+      - name: Run Rust workspace unit tests (with mandatory browser pipe/mux tests)
         run: cargo test --locked --workspace
       - name: Download B1 native artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -274,7 +287,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile --ignore-scripts
       - name: Install Chromium headless shell
-        run: bunx playwright@1.66.1 install --with-deps chromium-headless-shell
+        run: bunx playwright@1.56.1 install --with-deps chromium-headless-shell
       - name: Download B1 native artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -284,6 +297,12 @@ jobs:
         run: chmod +x target/release/playweft-watchdog
       - name: Run self-hosted browser E2E suite
         run: bun run test:e2e
+      - name: Verify M0 50Hz Track B1 and Track B2 joint gates (N=20 paired)
+        run: |
+          PW_REF_DIR="$(mktemp -d)"
+          (cd "$PW_REF_DIR" && bun init -y >/dev/null && bun add -d @playwright/test@1.56.1)
+          bun scripts/verify-gates.ts --track=all --rounds=20 --paired-pw-dir="$PW_REF_DIR"
+          rm -rf "$PW_REF_DIR"
       - name: Record tested SHA
         id: tested-sha
         if: always()
@@ -311,11 +330,11 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: b1-native-linux-x64
-          path: target/release
-      - name: Verify package tarball and consumer exports
-        run: |
-          (cd packages/playweft && bun pm pack --dry-run)
-          bun packages/playweft/cli.js --version
+          path: packages/playweft/native
+      - name: Mark watchdog executable
+        run: chmod +x packages/playweft/native/playweft-watchdog
+      - name: Pack tarball and verify clean consumer installation
+        run: bun run verify:pack
       - name: Record tested SHA
         id: tested-sha
         if: always()

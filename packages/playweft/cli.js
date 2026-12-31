@@ -7,7 +7,7 @@ const dir = dirname(fileURLToPath(import.meta.url));
 const entry = resolve(dir, "src/cli-main.ts");
 
 if (!("bun" in process.versions)) {
-  const res = spawnSync("bun", [entry, ...process.argv.slice(2)], {
+  const res = spawnSync("bun", ["--smol", entry, ...process.argv.slice(2)], {
     stdio: "inherit",
     env: process.env,
   });

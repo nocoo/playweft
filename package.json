@@ -7,7 +7,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build:rust": "cargo build --release --workspace && rm -rf packages/playweft/native && mkdir -p packages/playweft/native && cp target/release/playweft-watchdog packages/playweft/native/ && (cp target/release/libplayweft.dylib packages/playweft/native/ 2>/dev/null || cp target/release/libplayweft.so packages/playweft/native/ 2>/dev/null || true)",
+    "build:rust": "cargo build --release --workspace && rm -rf packages/playweft/native && mkdir -p packages/playweft/native && cp target/release/playweft-watchdog packages/playweft/native/ && if [ -f target/release/libplayweft.dylib ]; then cp target/release/libplayweft.dylib packages/playweft/native/; elif [ -f target/release/libplayweft.so ]; then cp target/release/libplayweft.so packages/playweft/native/; else echo 'Missing libplayweft shared library' >&2; exit 1; fi",
     "build": "bun run build:rust",
     "test:rust": "cargo test --workspace",
     "test": "bun test",
@@ -19,8 +19,10 @@
     "format": "bun fmt --check --no-script",
     "format:write": "bun fmt --no-script && cargo fmt",
     "check": "bun fmt --check --no-script && bun lint --no-script --max-warnings=0 && bun run typecheck && bun run lint:rust",
-    "test:e2e": "bun packages/playweft/cli.js test --config e2e/playwright.config.ts",
-    "bench:b1": "bun scripts/bench-b1.ts"
+    "test:e2e": "bun --smol packages/playweft/cli.js test --config e2e/playwright.config.ts",
+    "verify:pack": "bun scripts/verify-pack.ts",
+    "verify:gates": "bun scripts/verify-gates.ts",
+    "bench:b1": "bun scripts/verify-gates.ts --track=b1"
   },
   "devDependencies": {
     "@types/bun": "1.5.0"

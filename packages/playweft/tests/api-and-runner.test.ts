@@ -393,11 +393,20 @@ describe("Locator AST, fixture parser, dual worker caps, and full browser Runner
 
       const caps1 = resolveDualWorkerCaps(undefined, 1, [{ name: "p", workers: 4 }], 8);
       bunExpect(caps1.globalCap).toBe(1);
-      bunExpect(caps1.projectCaps.get("p")).toBe(4);
+      bunExpect(caps1.projectCaps.get(0)).toBe(4);
 
-      const caps2 = resolveDualWorkerCaps(8, 2, [{ name: "serialProj", workers: 1 }], 8);
+      const caps2 = resolveDualWorkerCaps(
+        8,
+        2,
+        [
+          { name: "dupName", workers: 1 },
+          { name: "dupName", workers: 3 },
+        ],
+        8,
+      );
       bunExpect(caps2.globalCap).toBe(8);
-      bunExpect(caps2.projectCaps.get("serialProj")).toBe(1);
+      bunExpect(caps2.projectCaps.get(0)).toBe(1);
+      bunExpect(caps2.projectCaps.get(1)).toBe(3);
 
       bunExpect(devices["Desktop Chromium"]!.viewport).toEqual({ width: 1280, height: 720 });
       bunExpect(defineConfig({ timeout: 1234 }).timeout).toBe(1234);
@@ -596,11 +605,30 @@ describe("Locator AST, fixture parser, dual worker caps, and full browser Runner
              const elHandles = await page.locator("#list li").elementHandles();
              expect(elHandles.length).toBe(2);
              expect(elHandles[0]!.asElement()).toBe(elHandles[0]!);
-             expect(await elHandles[0]!.ownerFrame()).toBeNull();
+             expect((await elHandles[0]!.ownerFrame())?.page()).toBe(page);
              expect(await elHandles[0]!.contentFrame()).toBeNull();
              expect(await elHandles[0]!.isVisible()).toBe(true);
              expect(await elHandles[0]!.evaluate((el) => el.textContent)).toBe("One");
              for (const h of elHandles) await h.dispose();
+
+             // Verify evaluateHandle DOM subtype -> ElementHandle + iframe contentFrame() evaluation (P2-06)
+             await page.evaluate(() => {
+               const ifr = document.createElement("iframe");
+               ifr.id = "child-ifr";
+               ifr.srcdoc = "<!doctype html><html><body><span id='inside'>ChildFrameOK</span></body></html>";
+               document.body.appendChild(ifr);
+             });
+             await page.waitForFunction(() => {
+               const ifr = document.getElementById("child-ifr") as HTMLIFrameElement | null;
+               return Boolean(ifr?.contentDocument?.getElementById("inside"));
+             });
+             const ifrHandle = await page.evaluateHandle(() => document.getElementById("child-ifr")!);
+             const ifrEl = ifrHandle.asElement();
+             expect(ifrEl).not.toBeNull();
+             const childFrame = await ifrEl!.contentFrame();
+             expect(childFrame).not.toBeNull();
+             expect(await childFrame!.evaluate(() => document.getElementById("inside")!.textContent)).toBe("ChildFrameOK");
+             await ifrHandle.dispose();
 
              // Keyboard, Mouse, network waiters, SPA history
              await page.mouse.move(10, 10);

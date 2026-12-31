@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { APIRequestContext } from "./network";
 import type { BrowserContext, Page } from "./page";
 import type { DeviceDescriptor, PlaywrightTestConfig, UseOptions } from "./types";
@@ -137,18 +138,32 @@ interface CollectorState {
 }
 
 const GLOBAL_STATE_KEY = Symbol.for("playweft.runtime_state");
+const runtimeInfoStorage = new AsyncLocalStorage<{ info: TestInfo; active: boolean }>();
 
 interface GlobalPlayweftState {
   collector: CollectorState | null;
-  runtimeTestInfo: TestInfo | null;
 }
 
 function globalState(): GlobalPlayweftState {
   const g = globalThis as Record<symbol, GlobalPlayweftState | undefined>;
   if (!g[GLOBAL_STATE_KEY]) {
-    g[GLOBAL_STATE_KEY] = { collector: null, runtimeTestInfo: null };
+    g[GLOBAL_STATE_KEY] = { collector: null };
   }
   return g[GLOBAL_STATE_KEY]!;
+}
+
+function getActiveRuntimeTestInfo(): TestInfo | null {
+  const slot = runtimeInfoStorage.getStore();
+  return slot && slot.active ? slot.info : null;
+}
+
+export async function runWithRuntimeTestInfo<T>(info: TestInfo, fn: () => Promise<T>): Promise<T> {
+  const slot = { info, active: true };
+  try {
+    return await runtimeInfoStorage.run(slot, fn);
+  } finally {
+    slot.active = false;
+  }
 }
 
 function createEmptySuite(title: string): SuiteNode {
@@ -162,10 +177,6 @@ function createEmptySuite(title: string): SuiteNode {
     afterEach: [],
     children: [],
   };
-}
-
-export function setActiveRuntimeTestInfo(info: TestInfo | null): void {
-  globalState().runtimeTestInfo = info;
 }
 
 export async function collectTestsFromFile(filePath: string): Promise<{
@@ -426,23 +437,24 @@ function makeTestObject(inheritedFixtures: FixtureMap): any {
   };
 
   testFn.slow = () => {
-    const info = globalState().runtimeTestInfo;
+    const info = getActiveRuntimeTestInfo();
     if (info) {
       info.setTimeout(info.timeout * 3);
     }
   };
 
   testFn.setTimeout = (timeoutMs: number) => {
+    const active = getActiveRuntimeTestInfo();
     const gs = globalState();
-    if (gs.runtimeTestInfo) {
-      gs.runtimeTestInfo.setTimeout(timeoutMs);
+    if (active) {
+      active.setTimeout(timeoutMs);
     } else if (gs.collector) {
       gs.collector.stack[gs.collector.stack.length - 1]!.timeout = timeoutMs;
     }
   };
 
   testFn.info = (): TestInfo => {
-    const info = globalState().runtimeTestInfo;
+    const info = getActiveRuntimeTestInfo();
     if (!info) {
       throw new Error("test.info() can only be called during test execution");
     }

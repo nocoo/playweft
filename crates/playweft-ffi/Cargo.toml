@@ -9,6 +9,10 @@ license.workspace = true
 name = "playweft"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+test-synthetic-ops = []
+
 [dependencies]
 bytes.workspace = true
 libc.workspace = true

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { resolveWithBaseUrl } from "./glob";
 import { Locator } from "./locator";
 import { APIResponse, Response } from "./network";
@@ -11,28 +12,23 @@ export class ExpectError extends Error {
   }
 }
 
-let currentSoftErrors: Error[] | null = null;
+const softErrorStorage = new AsyncLocalStorage<Error[]>();
 let globalDefaultExpectTimeoutMs = 5_000;
 
 export function setDefaultExpectTimeout(ms: number): void {
   globalDefaultExpectTimeoutMs = ms;
 }
 
-export function withSoftErrorCollector<T>(
+export async function withSoftErrorCollector<T>(
   fn: () => Promise<T>,
 ): Promise<{ result?: T; error?: unknown; softErrors: Error[] }> {
-  const prev = currentSoftErrors;
   const bucket: Error[] = [];
-  currentSoftErrors = bucket;
-  return fn()
-    .then((result) => {
-      currentSoftErrors = prev;
-      return { result, softErrors: bucket };
-    })
-    .catch((error) => {
-      currentSoftErrors = prev;
-      return { error, softErrors: bucket };
-    });
+  try {
+    const result = await softErrorStorage.run(bucket, fn);
+    return { result, softErrors: bucket };
+  } catch (error) {
+    return { error, softErrors: bucket };
+  }
 }
 
 function safeInspect(val: unknown): string {
@@ -41,49 +37,6 @@ function safeInspect(val: unknown): string {
   } catch {
     return String(val);
   }
-}
-
-function deepEqual(
-  a: unknown,
-  b: unknown,
-  seen: WeakMap<object, WeakSet<object>> = new WeakMap(),
-): boolean {
-  if (Object.is(a, b)) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
-    return false;
-  }
-  const seenForA = seen.get(a);
-  if (seenForA?.has(b)) return true;
-  if (seenForA) {
-    seenForA.add(b);
-  } else {
-    const set = new WeakSet<object>();
-    set.add(b);
-    seen.set(a, set);
-  }
-  if (a instanceof Date && b instanceof Date) {
-    return a.getTime() === b.getTime();
-  }
-  if (a instanceof RegExp && b instanceof RegExp) {
-    return a.source === b.source && a.flags === b.flags;
-  }
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!deepEqual(a[i], b[i], seen)) return false;
-    }
-    return true;
-  }
-  const keysA = Object.keys(a as Record<string, unknown>);
-  const keysB = Object.keys(b as Record<string, unknown>);
-  if (keysA.length !== keysB.length) return false;
-  for (const k of keysA) {
-    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
-    if (!deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], seen)) {
-      return false;
-    }
-  }
-  return true;
 }
 
 function serializeExpected(val: string | RegExp): string | { source: string; flags: string } {
@@ -111,8 +64,9 @@ function formatMsg(ctx: MatcherContext, detail: string): string {
 
 function handleFailure(ctx: MatcherContext, detail: string): never | void {
   const err = new ExpectError(formatMsg(ctx, detail));
-  if (ctx.isSoft && currentSoftErrors) {
-    currentSoftErrors.push(err);
+  const softBucket = softErrorStorage.getStore();
+  if (ctx.isSoft && softBucket) {
+    softBucket.push(err);
     return;
   }
   throw err;
@@ -133,31 +87,69 @@ function renderCheckDetail(res: SyncCheckResult, isNot: boolean): string {
   return res.hasExpected ? `${prefix} ${safeInspect(res.expectedVal)}` : prefix;
 }
 
+async function awaitWithRemainingBudget<T>(
+  thunk: () => T | Promise<T>,
+  deadlineMs: number | null,
+): Promise<T> {
+  if (deadlineMs === null) {
+    return await thunk();
+  }
+  const rem = deadlineMs - performance.now();
+  if (rem <= 0) {
+    throw new Error("expect.poll timed out before callback execution");
+  }
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(thunk),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`expect.poll callback timed out after ${Math.ceil(rem)}ms`)),
+          Math.max(1, Math.ceil(rem)),
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 function createMatchers(actual: any, ctx: MatcherContext): any {
   const runSyncCheck = (checkFn: (val: any) => SyncCheckResult): any => {
     if (ctx.pollConfig) {
       const { fn, timeoutMs, intervals } = ctx.pollConfig;
       return (async () => {
-        const deadline = Date.now() + timeoutMs;
+        const deadline = timeoutMs === 0 ? null : performance.now() + timeoutMs;
         let stepIdx = 0;
-        let lastDetail: string;
+        let lastDetail: string | undefined;
         while (true) {
+          if (lastDetail !== undefined && deadline !== null && performance.now() >= deadline) {
+            handleFailure(ctx, lastDetail);
+            return;
+          }
           try {
-            const val = await fn();
+            const val = await awaitWithRemainingBudget(fn, deadline);
             const res = checkFn(val);
             const ok = ctx.isNot ? !res.pass : res.pass;
             if (ok) return;
             lastDetail = renderCheckDetail(res, ctx.isNot);
           } catch (err) {
-            lastDetail = err instanceof Error ? err.message : String(err);
+            const m = err instanceof Error ? err.message : String(err);
+            if (lastDetail === undefined || !m.includes("timed out before callback execution")) {
+              lastDetail = m;
+            }
           }
-          if (Date.now() >= deadline) {
-            handleFailure(ctx, lastDetail);
+          if (deadline !== null && performance.now() >= deadline) {
+            handleFailure(ctx, lastDetail ?? "expect.poll timed out");
             return;
           }
           const delay = intervals[Math.min(stepIdx, intervals.length - 1)] ?? 100;
           stepIdx += 1;
-          await Bun.sleep(Math.min(delay, Math.max(1, deadline - Date.now())));
+          const sleepMs =
+            deadline === null ? delay : Math.min(delay, Math.max(1, deadline - performance.now()));
+          await Bun.sleep(sleepMs);
         }
       })();
     }
@@ -197,10 +189,6 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
     if (!(actual instanceof Locator)) {
       throw new TypeError(`Async DOM matcher '${String(spec.kind)}' requires a Locator target`);
     }
-    const expr = `__pw.evalAssertion(${JSON.stringify(actual.steps)}, ${JSON.stringify({
-      ...spec,
-      isNot: ctx.isNot,
-    })})`;
     try {
       await actual.owner.port.requestJson({
         opcode: Opcode.OpLocatorAssert,
@@ -208,7 +196,10 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
         slotGen: actual.owner.slotGen,
         timeoutMs:
           options?.timeout ?? actual.owner.defaultExpectTimeoutMs ?? globalDefaultExpectTimeoutMs,
-        body: { expression: expr },
+        body: {
+          pwFn: "evalAssertion",
+          pwArgs: [actual.steps, { ...spec, isNot: ctx.isNot }],
+        },
       });
     } catch (err) {
       handleFailure(ctx, err instanceof Error ? err.message : String(err));
@@ -227,7 +218,7 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
     },
     toEqual(expected: unknown) {
       return runSyncCheck((val) => ({
-        pass: deepEqual(val, expected),
+        pass: Bun.deepEquals(val, expected, false),
         actualVal: val,
         verb: "to equal",
         expectedVal: expected,
@@ -235,7 +226,13 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
       }));
     },
     toStrictEqual(expected: unknown) {
-      return api.toEqual(expected);
+      return runSyncCheck((val) => ({
+        pass: Bun.deepEquals(val, expected, true),
+        actualVal: val,
+        verb: "to strictly equal",
+        expectedVal: expected,
+        hasExpected: true,
+      }));
     },
     toBeTruthy() {
       return runSyncCheck((val) => ({
@@ -327,7 +324,7 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
           }
           cur = cur[p];
         }
-        const pass = expectedVal === undefined ? true : deepEqual(cur, expectedVal);
+        const pass = expectedVal === undefined ? true : Bun.deepEquals(cur, expectedVal, false);
         return {
           pass,
           actualVal: cur,
@@ -343,7 +340,7 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
           typeof val === "string"
             ? val.includes(String(expected))
             : Array.isArray(val)
-              ? val.some((item) => deepEqual(item, expected))
+              ? val.some((item) => Bun.deepEquals(item, expected, false))
               : val instanceof Set
                 ? val.has(expected)
                 : false;
@@ -416,33 +413,49 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
       });
     },
 
-    // Retry block assertion (`expect(async () => { ... }).toPass()`)
+    // Retry block assertion (`expect(async () => { ... }).toPass()`, `P1-14`)
     async toPass(options: { timeout?: number; intervals?: number[] } = {}) {
       const timeoutMs = options.timeout ?? globalDefaultExpectTimeoutMs;
       const intervals = options.intervals ?? [100, 250, 500, 1000];
-      const deadline = Date.now() + timeoutMs;
+      const deadline = timeoutMs === 0 ? null : performance.now() + timeoutMs;
       let idx = 0;
       let lastErr: unknown;
+      let hasAttempted = false;
       while (true) {
+        if (hasAttempted && deadline !== null && performance.now() >= deadline) {
+          handleFailure(ctx, lastErr instanceof Error ? lastErr.message : String(lastErr));
+          return;
+        }
+        let callbackPassed = false;
         try {
-          await actual();
+          await awaitWithRemainingBudget(actual, deadline);
+          callbackPassed = true;
+        } catch (err) {
+          const m = err instanceof Error ? err.message : String(err);
+          if (!hasAttempted || !m.includes("timed out before callback execution")) {
+            lastErr = err;
+          }
+        }
+        hasAttempted = true;
+        // Keep `handleFailure` strictly OUTSIDE `try/catch` so `.not.toPass()` never catches its own failure (`P1-14`)!
+        if (callbackPassed) {
           if (ctx.isNot) {
             handleFailure(ctx, "Expected callback not to pass, but it succeeded");
           }
           return;
-        } catch (err) {
-          lastErr = err;
-          if (ctx.isNot) {
-            return;
-          }
         }
-        if (Date.now() >= deadline) {
+        if (ctx.isNot) {
+          return;
+        }
+        if (deadline !== null && performance.now() >= deadline) {
           handleFailure(ctx, lastErr instanceof Error ? lastErr.message : String(lastErr));
           return;
         }
         const wait = intervals[Math.min(idx, intervals.length - 1)] ?? 250;
         idx += 1;
-        await Bun.sleep(Math.min(wait, Math.max(1, deadline - Date.now())));
+        const sleepMs =
+          deadline === null ? wait : Math.min(wait, Math.max(1, deadline - performance.now()));
+        await Bun.sleep(sleepMs);
       }
     },
 
@@ -532,7 +545,11 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
     },
     toHaveCSS(name: string, expected: string | RegExp, options?: { timeout?: number }) {
       return runLocatorAssert(
-        { kind: "toHaveCSS", cssProp: name, expected: serializeExpected(expected) },
+        {
+          kind: "toHaveCSS",
+          cssProp: name,
+          expected: serializeExpected(expected),
+        },
         options,
       );
     },
@@ -578,22 +595,52 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
       if (!(actual instanceof Page)) {
         throw new TypeError("toHaveURL requires a Page target");
       }
+      const timeoutMs =
+        options?.timeout ?? actual.defaultExpectTimeoutMs ?? globalDefaultExpectTimeoutMs;
+      if (expected instanceof RegExp) {
+        const deadline = timeoutMs === 0 ? null : performance.now() + timeoutMs;
+        let step = 0;
+        while (true) {
+          const { value } = await actual.port.requestJson<{ url?: string }>({
+            opcode: Opcode.OpWaitLoad,
+            subcode: 3,
+            slotId: actual.slotId,
+            slotGen: actual.slotGen,
+            timeoutMs:
+              deadline === null ? 0 : Math.max(50, Math.ceil(deadline - performance.now())),
+          });
+          const lastUrl = value.url ?? "";
+          expected.lastIndex = 0;
+          const matched = expected.test(lastUrl);
+          const ok = ctx.isNot ? !matched : matched;
+          if (ok) return;
+          if (deadline !== null && performance.now() >= deadline) {
+            handleFailure(
+              ctx,
+              `Expected page URL ${ctx.isNot ? "not to match" : "to match"} ${String(expected)}, received '${lastUrl}'`,
+            );
+            return;
+          }
+          const delay = step === 0 ? 2 : step === 1 ? 4 : step === 2 ? 8 : 16;
+          step += 1;
+          await Bun.sleep(
+            deadline === null ? delay : Math.min(delay, Math.max(1, deadline - performance.now())),
+          );
+        }
+      }
       const baseURL = actual.context().useOptions.baseURL;
-      const isRegex = expected instanceof RegExp;
-      const expStr = isRegex ? expected.source : resolveWithBaseUrl(expected, baseURL);
-      const flags = isRegex ? expected.flags : "";
+      const expStr = resolveWithBaseUrl(expected, baseURL);
       try {
         await actual.port.requestJson({
           opcode: Opcode.OpPageAssert,
           subcode: 1,
           slotId: actual.slotId,
           slotGen: actual.slotGen,
-          timeoutMs:
-            options?.timeout ?? actual.defaultExpectTimeoutMs ?? globalDefaultExpectTimeoutMs,
+          timeoutMs,
           body: {
             expected: expStr,
-            isRegex,
-            flags,
+            isRegex: false,
+            flags: "",
             isNot: ctx.isNot,
           },
         });

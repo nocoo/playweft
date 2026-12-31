@@ -32,12 +32,18 @@ export interface ActionOptions {
   button?: "left" | "right" | "middle";
 }
 
+export interface ResolvedElementFrames<TFrame = unknown> {
+  ownerFrame: TFrame | null;
+  contentFrame: TFrame | null;
+}
+
 export interface LocatorOwner {
   readonly port: PortClient;
   readonly slotId: number;
   readonly slotGen: number;
   readonly defaultActionTimeoutMs: number;
   readonly defaultExpectTimeoutMs: number;
+  resolveElementFrames?: (objectId: string) => Promise<ResolvedElementFrames<any>>;
 }
 
 export function parseSelectorToStep(selector: string): SelectorStep {
@@ -121,12 +127,20 @@ export class ElementHandle<T extends Element = HTMLElement> extends JSHandle<T> 
     return this;
   }
 
-  async ownerFrame(): Promise<null> {
-    return null;
+  async ownerFrame(): Promise<any> {
+    if (!this.owner.resolveElementFrames) {
+      throw new Error("UnsupportedApiError: ownerFrame resolution is unavailable on this owner");
+    }
+    const res = await this.owner.resolveElementFrames(this.objectId);
+    return res.ownerFrame;
   }
 
-  async contentFrame(): Promise<null> {
-    return null;
+  async contentFrame(): Promise<any> {
+    if (!this.owner.resolveElementFrames) {
+      throw new Error("UnsupportedApiError: contentFrame resolution is unavailable on this owner");
+    }
+    const res = await this.owner.resolveElementFrames(this.objectId);
+    return res.contentFrame;
   }
 
   async isVisible(): Promise<boolean> {
@@ -297,11 +311,12 @@ export class Locator {
       text: extra.text,
       values: extra.values,
     };
-    const expr = `__pw.prepareAction(${JSON.stringify(this.steps)}, ${JSON.stringify(action)}, ${JSON.stringify(prepOpts)})`;
-    const postVerifyExpr =
-      action === "check" || action === "uncheck"
-        ? `__pw.isCheckedBySteps(${JSON.stringify(this.steps)}, ${action === "check"})`
-        : undefined;
+    const postVerifySteps = action === "check" || action === "uncheck" ? this.steps : undefined;
+    const needsPointerHitVerify =
+      !options.force &&
+      !options.trial &&
+      (action === "click" || action === "dblclick" || action === "check" || action === "uncheck");
+    const verifyHitSteps = needsPointerHitVerify ? this.steps : undefined;
 
     const { value } = await this.owner.port.requestJson<Record<string, unknown>>({
       opcode: Opcode.OpLocatorAction,
@@ -310,9 +325,12 @@ export class Locator {
       timeoutMs: options.timeout ?? this.owner.defaultActionTimeoutMs,
       body: {
         action,
-        expression: expr,
+        force: Boolean(options.force),
+        pwFn: "prepareAction",
+        pwArgs: [this.steps, action, prepOpts],
         button: options.button ?? "left",
-        postVerifyExpr,
+        verifyHitSteps,
+        postVerifySteps,
         ...extra,
       },
     });
@@ -388,24 +406,22 @@ export class Locator {
           : state === "detached"
             ? { kind: "toHaveCount", expected: 0, isNot: false }
             : { kind: "toHaveCount", expected: 0, isNot: true };
-    const expr = `__pw.evalAssertion(${JSON.stringify(this.steps)}, ${JSON.stringify(spec)})`;
     await this.owner.port.requestJson({
       opcode: Opcode.OpLocatorAssert,
       slotId: this.owner.slotId,
       slotGen: this.owner.slotGen,
       timeoutMs: options.timeout ?? this.owner.defaultActionTimeoutMs,
-      body: { expression: expr },
+      body: { pwFn: "evalAssertion", pwArgs: [this.steps, spec] },
     });
   }
 
   async count(): Promise<number> {
-    const expr = `__pw.count(${JSON.stringify(this.steps)})`;
     const { value } = await this.owner.port.requestJson<{ result?: { value?: number } }>({
       opcode: Opcode.OpLocatorQuery,
       slotId: this.owner.slotId,
       slotGen: this.owner.slotGen,
       timeoutMs: this.owner.defaultActionTimeoutMs,
-      body: { expression: expr, isolated: true, returnByValue: true },
+      body: { pwFn: "count", pwArgs: [this.steps], isolated: true, returnByValue: true },
     });
     return value.result?.value ?? 0;
   }
@@ -420,7 +436,6 @@ export class Locator {
   }
 
   async elementHandles(): Promise<ElementHandle[]> {
-    const expr = `__pw.queryAll(${JSON.stringify(this.steps)})`;
     const { value } = await this.owner.port.requestJson<{
       result?: { objectId?: string };
     }>({
@@ -428,7 +443,7 @@ export class Locator {
       slotId: this.owner.slotId,
       slotGen: this.owner.slotGen,
       timeoutMs: this.owner.defaultActionTimeoutMs,
-      body: { expression: expr, isolated: true, returnByValue: false },
+      body: { pwFn: "queryAll", pwArgs: [this.steps], isolated: true, returnByValue: false },
     });
     const arrayObjId = value.result?.objectId;
     if (!arrayObjId) {
@@ -475,7 +490,6 @@ export class Locator {
   }
 
   private async queryProp<R>(prop: string, attrName?: string): Promise<R> {
-    const expr = `__pw.queryProp(${JSON.stringify(this.steps)}, ${JSON.stringify(prop)}, ${JSON.stringify(attrName ?? "")})`;
     const { value } = await this.owner.port.requestJson<{
       result?: { value?: R | { __err?: string } };
     }>({
@@ -483,7 +497,12 @@ export class Locator {
       slotId: this.owner.slotId,
       slotGen: this.owner.slotGen,
       timeoutMs: this.owner.defaultActionTimeoutMs,
-      body: { expression: expr, isolated: true, returnByValue: true },
+      body: {
+        pwFn: "queryProp",
+        pwArgs: [this.steps, prop, attrName ?? ""],
+        isolated: true,
+        returnByValue: true,
+      },
     });
     const out = value.result?.value;
     if (out && typeof out === "object" && "__err" in out && typeof out.__err === "string") {

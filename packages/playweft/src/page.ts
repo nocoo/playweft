@@ -1,16 +1,20 @@
 import type { PortClient } from "./ffi-client";
 import { matchesUrl, resolveWithBaseUrl } from "./glob";
 import {
+  ElementHandle,
   JSHandle,
   Locator,
   type LocatorOwner,
   parseSelectorToStep,
+  type ResolvedElementFrames,
   type RoleOptions,
   type TextMatchOptions,
 } from "./locator";
 import {
   APIRequestContext,
+  cookieMatchesUrl,
   executeRouteChain,
+  parseSetCookieHeader,
   type RegisteredRoute,
   Request,
   Response,
@@ -21,6 +25,7 @@ import { Opcode } from "./protocol";
 import type { UrlMatcher, UseOptions, ViewportSize } from "./types";
 
 let nextGlobalSubId = 1;
+const MAX_CACHED_NETWORK_ENTRIES = 512;
 
 export class Clock {
   private readonly page: Page;
@@ -119,7 +124,119 @@ export class Mouse {
   }
 }
 
+export class Frame implements LocatorOwner {
+  readonly pageObj: Page;
+  readonly frameId: string | null;
+
+  constructor(page: Page, frameId: string | null) {
+    this.pageObj = page;
+    this.frameId = frameId;
+  }
+
+  get port(): PortClient {
+    return this.pageObj.port;
+  }
+  get slotId(): number {
+    return this.pageObj.slotId;
+  }
+  get slotGen(): number {
+    return this.pageObj.slotGen;
+  }
+  get defaultActionTimeoutMs(): number {
+    return this.pageObj.defaultActionTimeoutMs;
+  }
+  get defaultExpectTimeoutMs(): number {
+    return this.pageObj.defaultExpectTimeoutMs;
+  }
+
+  page(): Page {
+    return this.pageObj;
+  }
+
+  resolveElementFrames(objectId: string): Promise<ResolvedElementFrames<Frame>> {
+    return this.pageObj.resolveElementFrames(objectId);
+  }
+
+  async url(): Promise<string> {
+    if (!this.frameId) {
+      return this.pageObj.url();
+    }
+    return this.evaluate(() => window.location.href);
+  }
+
+  async title(): Promise<string> {
+    return this.evaluate(() => document.title);
+  }
+
+  async content(): Promise<string> {
+    return this.evaluate(() => document.documentElement.outerHTML);
+  }
+
+  async evaluate<R, Arg = undefined>(
+    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
+    arg?: Arg,
+  ): Promise<R> {
+    const expr =
+      typeof pageFunction === "string"
+        ? pageFunction
+        : `(${pageFunction.toString()})(${arg === undefined ? "undefined" : JSON.stringify(arg)})`;
+    const { value } = await this.port.requestJson<{ result?: { value?: R } }>({
+      opcode: Opcode.OpEval,
+      subcode: 1,
+      slotId: this.slotId,
+      slotGen: this.slotGen,
+      timeoutMs: this.defaultActionTimeoutMs,
+      body: {
+        expression: expr,
+        ...(this.frameId ? { frameId: this.frameId } : {}),
+      },
+    });
+    return value.result?.value as R;
+  }
+
+  async evaluateHandle<T = any, Arg = undefined>(
+    pageFunction: ((arg: Arg) => T | Promise<T>) | string,
+    arg?: Arg,
+  ): Promise<JSHandle<T>> {
+    const expr =
+      typeof pageFunction === "string"
+        ? pageFunction
+        : `(${pageFunction.toString()})(${arg === undefined ? "undefined" : JSON.stringify(arg)})`;
+    const { value } = await this.port.requestJson<{
+      result?: { objectId?: string; subtype?: string };
+    }>({
+      opcode: Opcode.OpEval,
+      subcode: 3,
+      slotId: this.slotId,
+      slotGen: this.slotGen,
+      timeoutMs: this.defaultActionTimeoutMs,
+      body: {
+        expression: expr,
+        ...(this.frameId ? { frameId: this.frameId } : {}),
+      },
+    });
+    const objId = value.result?.objectId ?? "";
+    if (value.result?.subtype === "node") {
+      return new ElementHandle(this, objId) as unknown as JSHandle<T>;
+    }
+    return new JSHandle<T>(this, objId);
+  }
+
+  locator(selector: string): Locator {
+    if (this.frameId) {
+      throw new Error(
+        "UnsupportedApiError: child-frame Locator queries require frame.evaluate() or main-frame locators",
+      );
+    }
+    return this.pageObj.locator(selector);
+  }
+}
+
 type EventHandler = (...args: any[]) => void;
+
+interface ActiveWaiter {
+  reject: (err: Error) => void;
+}
 
 export class BrowserContext {
   readonly port: PortClient;
@@ -146,42 +263,78 @@ export class BrowserContext {
       cookieBridge: {
         readCookies: async (url) => {
           const { value } = await this.port.requestJson<{
-            cookies?: Array<{ name: string; value: string; domain?: string }>;
+            cookies?: Array<{
+              name: string;
+              value: string;
+              domain?: string;
+              path?: string;
+              secure?: boolean;
+              expires?: number;
+              session?: boolean;
+            }>;
           }>({
             opcode: Opcode.OpCtxCookies,
             subcode: 1,
             slotId,
             slotGen,
           });
-          const host = url.hostname.toLowerCase();
-          return (value.cookies ?? [])
-            .filter((c) => {
-              const d = (c.domain ?? "").replace(/^\./, "").toLowerCase();
-              return !d || host === d || host.endsWith(`.${d}`);
-            })
-            .map((c) => `${c.name}=${c.value}`)
-            .join("; ");
+          const nowMs = Date.now();
+          const matched = (value.cookies ?? []).filter((c) => {
+            const rawDomain = c.domain ?? "";
+            const hostOnly = !rawDomain.startsWith(".");
+            const domain = rawDomain.replace(/^\.+/, "").toLowerCase();
+            const expiresAtMs =
+              c.session || c.expires === undefined || c.expires <= 0 ? null : c.expires * 1000;
+            return cookieMatchesUrl(
+              {
+                domain,
+                hostOnly,
+                path: c.path ?? "/",
+                secure: Boolean(c.secure),
+                expiresAtMs,
+              },
+              url,
+              nowMs,
+            );
+          });
+          matched.sort((a, b) => (b.path?.length ?? 1) - (a.path?.length ?? 1));
+          return matched.map((c) => `${c.name}=${c.value}`).join("; ");
         },
         writeSetCookies: async (url, setCookies) => {
-          const parsed = setCookies
-            .map((raw) => {
-              const first = raw.split(";")[0]?.trim() ?? "";
-              const eq = first.indexOf("=");
-              if (eq <= 0) return null;
-              return {
-                name: first.slice(0, eq).trim(),
-                value: first.slice(eq + 1).trim(),
-                url: url.origin,
-              };
-            })
-            .filter((x): x is { name: string; value: string; url: string } => x !== null);
-          if (parsed.length > 0) {
+          const nowMs = Date.now();
+          const cdpCookies: Array<Record<string, unknown>> = [];
+          for (const raw of setCookies) {
+            const parsed = parseSetCookieHeader(raw, url, nowMs);
+            if (!parsed) continue;
+            const { cookie, deleteExisting } = parsed;
+            const entry: Record<string, unknown> = {
+              name: cookie.name,
+              value: deleteExisting ? "" : cookie.value,
+              url: url.toString(),
+              path: cookie.path,
+              secure: cookie.secure,
+              httpOnly: cookie.httpOnly,
+            };
+            if (!cookie.hostOnly) {
+              entry.domain = `.${cookie.domain}`;
+            }
+            if (cookie.sameSite) {
+              entry.sameSite = cookie.sameSite;
+            }
+            if (deleteExisting) {
+              entry.expires = 1;
+            } else if (cookie.expiresAtMs !== null) {
+              entry.expires = Math.floor(cookie.expiresAtMs / 1000);
+            }
+            cdpCookies.push(entry);
+          }
+          if (cdpCookies.length > 0) {
             await this.port.requestJson({
               opcode: Opcode.OpCtxCookies,
               subcode: 2,
               slotId,
               slotGen,
-              body: { cookies: parsed },
+              body: { cookies: cdpCookies },
             });
           }
         },
@@ -314,20 +467,23 @@ export class Page implements LocatorOwner {
 
   private readonly ctx: BrowserContext;
   private readonly baseURL?: string;
+  private readonly mainFrameObj: Frame;
   private viewport: ViewportSize | null;
   private currentUrlValue = "about:blank";
   private lastDrainedSeq = 0;
   private subId = 0;
-  private subscribed = false;
+  private subscriptionPromise: Promise<void> | null = null;
   private closed = false;
 
-  // Identity-preserving Request cache (`Map<networkId, Request>`) so `Set<Request>` in `pew`
-  // matches across `request`, `response.request()`, `requestfinished`, and `requestfailed`!
+  // Bounded identity-preserving Request/Response cache (`P2-04`)
   private readonly requestsByNetId = new Map<string, Request>();
   private readonly responsesByNetId = new Map<string, Response>();
+  private readonly completedNetIds: string[] = [];
   private readonly listeners = new Map<string, Set<EventHandler>>();
+  private readonly activeWaiters = new Set<ActiveWaiter>();
   private readonly pageRoutes: RegisteredRoute[] = [];
   private readonly activeRouteTasks = new Set<Promise<void>>();
+  private readonly unhandledRouteErrors: Error[] = [];
   private routeEnabledOnBackend = false;
   private readonly consoleBuffer: Array<{ type: () => string; text: () => string }> = [];
   private readonly pageErrorsBuffer: Error[] = [];
@@ -348,6 +504,7 @@ export class Page implements LocatorOwner {
     this.slotGen = init.slotGen;
     this.lastDrainedSeq = init.initialEventSeq;
     this.baseURL = init.useOptions.baseURL;
+    this.mainFrameObj = new Frame(this, null);
     this.viewport =
       init.useOptions.viewport === undefined
         ? { width: 1280, height: 720 }
@@ -361,25 +518,74 @@ export class Page implements LocatorOwner {
     this.request = init.context.request;
   }
 
+  mainFrame(): Frame {
+    return this.mainFrameObj;
+  }
+
   /** @internal */
-  async _startEventSubscription(): Promise<void> {
-    if (this.subscribed || this.closed) {
-      return;
+  _takeUnhandledRouteError(): Error | undefined {
+    const first = this.unhandledRouteErrors[0];
+    this.unhandledRouteErrors.length = 0;
+    return first;
+  }
+
+  private rejectAllWaiters(err: Error): void {
+    for (const w of [...this.activeWaiters]) {
+      this.activeWaiters.delete(w);
+      w.reject(err);
     }
-    this.subscribed = true;
-    this.subId = nextGlobalSubId++;
-    this.port.registerSubscription(this.subId, (seq, rawEv) => {
+  }
+
+  private recordCompletedNetId(netId: string): void {
+    if (!netId) return;
+    this.completedNetIds.push(netId);
+    while (this.completedNetIds.length > MAX_CACHED_NETWORK_ENTRIES) {
+      const evicted = this.completedNetIds.shift();
+      if (evicted) {
+        this.requestsByNetId.delete(evicted);
+        this.responsesByNetId.delete(evicted);
+      }
+    }
+  }
+
+  /** @internal */
+  _startEventSubscription(): Promise<void> {
+    if (this.closed) {
+      return Promise.reject(new Error("TargetClosedError: Page is closed"));
+    }
+    if (this.subscriptionPromise) {
+      return this.subscriptionPromise;
+    }
+    const subId = nextGlobalSubId++;
+    this.subId = subId;
+    this.port.registerSubscription(subId, (seq, rawEv) => {
       if (seq > this.lastDrainedSeq) {
         this.lastDrainedSeq = seq;
       }
       this.handleBackendEvent(rawEv as { seq: number; kind: string; data: Record<string, any> });
     });
-    await this.port.requestJson({
-      opcode: Opcode.OpSubscribe,
-      slotId: this.slotId,
-      slotGen: this.slotGen,
-      body: { subId: this.subId, sinceSeq: this.lastDrainedSeq },
-    });
+
+    const p = this.port
+      .requestJson({
+        opcode: Opcode.OpSubscribe,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        body: { subId, sinceSeq: this.lastDrainedSeq },
+      })
+      .then(() => {
+        this.port.drainOnce();
+      })
+      .catch((err) => {
+        this.port.unregisterSubscription(subId);
+        if (this.subscriptionPromise === p) {
+          this.subscriptionPromise = null;
+        }
+        const wrapped = err instanceof Error ? err : new Error(String(err));
+        this.rejectAllWaiters(wrapped);
+        throw wrapped;
+      });
+    this.subscriptionPromise = p;
+    return p;
   }
 
   private handleBackendEvent(ev: { seq: number; kind: string; data: Record<string, any> }): void {
@@ -389,6 +595,14 @@ export class Page implements LocatorOwner {
     }
     const d = ev.data ?? {};
     switch (ev.kind) {
+      case "event_overrun": {
+        const err = new Error(
+          `EventRingOverrunError: page event ring dropped sequence ${d.droppedFromSeq}..${d.droppedToSeq}`,
+        );
+        this.unhandledRouteErrors.push(err);
+        this.rejectAllWaiters(err);
+        break;
+      }
       case "framenavigated": {
         if (d.isMainFrame && typeof d.url === "string") {
           this.currentUrlValue = d.url;
@@ -398,6 +612,8 @@ export class Page implements LocatorOwner {
       }
       case "request": {
         const netId = String(d.networkId ?? "");
+        const prevNetId = typeof d.redirectedFrom === "string" ? d.redirectedFrom : "";
+        const prevReq = prevNetId ? (this.requestsByNetId.get(prevNetId) ?? null) : null;
         let req = netId ? this.requestsByNetId.get(netId) : undefined;
         if (!req) {
           req = new Request({
@@ -407,10 +623,13 @@ export class Page implements LocatorOwner {
             headers: d.headers ?? {},
             postData: d.postData ?? null,
             resourceType: d.resourceType ?? "other",
+            redirectedFrom: prevReq,
           });
           if (netId) {
             this.requestsByNetId.set(netId, req);
           }
+        } else if (prevReq && !req.redirectedFrom()) {
+          req._linkRedirectFrom(prevReq);
         }
         this.emit("request", req);
         break;
@@ -448,6 +667,7 @@ export class Page implements LocatorOwner {
         if (req) {
           this.emit("requestfinished", req);
         }
+        this.recordCompletedNetId(netId);
         break;
       }
       case "requestfailed": {
@@ -458,10 +678,13 @@ export class Page implements LocatorOwner {
         }
         req._setFailure(String(d.errorText ?? "net::ERR_FAILED"));
         this.emit("requestfailed", req);
+        this.recordCompletedNetId(netId);
         break;
       }
       case "route_paused": {
         const netId = d.networkId ? String(d.networkId) : "";
+        const prevNetId = typeof d.redirectedFrom === "string" ? d.redirectedFrom : "";
+        const prevReq = prevNetId ? (this.requestsByNetId.get(prevNetId) ?? null) : null;
         let req = netId ? this.requestsByNetId.get(netId) : undefined;
         if (!req) {
           req = new Request({
@@ -471,15 +694,17 @@ export class Page implements LocatorOwner {
             headers: d.headers ?? {},
             postData: d.postData ?? null,
             resourceType: d.resourceType ?? "other",
+            redirectedFrom: prevReq,
           });
           if (netId) {
             this.requestsByNetId.set(netId, req);
           }
         }
         const route = new Route(this.port, this.slotId, this.slotGen, Number(d.pauseId), req);
-        // Page routes have priority over context routes; both execute in LIFO order (`docs/04` §3.2.2).
         const combined = [...this.ctx._contextRoutes(), ...this.pageRoutes];
-        const task = executeRouteChain(combined, route, this.baseURL).finally(() => {
+        const task = executeRouteChain(combined, route, this.baseURL, (err) => {
+          this.unhandledRouteErrors.push(err);
+        }).finally(() => {
           this.activeRouteTasks.delete(task);
         });
         this.activeRouteTasks.add(task);
@@ -506,7 +731,7 @@ export class Page implements LocatorOwner {
   private async fetchNetworkBody(networkId: string): Promise<Uint8Array> {
     try {
       const { data } = await this.port.requestRaw({
-        opcode: Opcode.OpRouteDecision,
+        opcode: Opcode.OpWaitLoad,
         subcode: 2,
         slotId: this.slotId,
         slotGen: this.slotGen,
@@ -516,8 +741,6 @@ export class Page implements LocatorOwner {
       this.port.drainOnce();
       return data;
     } catch (err) {
-      // Ensure any preceding `requestfailed` event is drained and applied to `Request.failure()`
-      // before rejecting into user `response.body()` / `response.json()` catch blocks.
       this.port.drainOnce();
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes("net::ERR_ABORTED")) {
@@ -581,6 +804,9 @@ export class Page implements LocatorOwner {
       this.listeners.set(event, set);
     }
     set.add(listener);
+    if (!this.closed) {
+      void this._startEventSubscription().catch(() => {});
+    }
     return this;
   }
 
@@ -608,40 +834,25 @@ export class Page implements LocatorOwner {
     return this.on(event, wrapper);
   }
 
-  async goto(
-    urlOrPath: string,
-    options: {
-      waitUntil?: "load" | "domcontentloaded" | "networkidle" | "commit";
-      timeout?: number;
-    } = {},
-  ): Promise<Response | null> {
-    await this._startEventSubscription();
-    const targetUrl = resolveWithBaseUrl(urlOrPath, this.baseURL);
-    const { value } = await this.port.requestJson<{
-      url?: string;
-      status?: number;
-      headers?: Record<string, string>;
-      networkId?: string | null;
-    }>({
-      opcode: Opcode.OpNav,
-      subcode: 1,
-      slotId: this.slotId,
-      slotGen: this.slotGen,
-      timeoutMs: options.timeout ?? this.defaultNavigationTimeoutMs,
-      body: {
-        url: targetUrl,
-        waitUntil: options.waitUntil ?? "load",
-      },
-    });
-    // Flush any pending event frames delivered alongside navigation completion
-    this.port.drainOnce();
-
+  private materializeNavigationResponse(value: {
+    url?: string;
+    hasResponse?: boolean;
+    status?: number;
+    headers?: Record<string, string>;
+    networkId?: string | null;
+  }): Response | null {
     if (value.url) {
       this.currentUrlValue = value.url;
+    }
+    if (value.hasResponse === false) {
+      return null;
     }
     const netId = value.networkId ?? null;
     if (netId && this.responsesByNetId.has(netId)) {
       return this.responsesByNetId.get(netId)!;
+    }
+    if (!netId && value.status === undefined) {
+      return null;
     }
     const req =
       (netId ? this.requestsByNetId.get(netId) : undefined) ??
@@ -661,16 +872,62 @@ export class Page implements LocatorOwner {
     });
   }
 
-  async reload(options: { timeout?: number } = {}): Promise<Response | null> {
-    const { value } = await this.port.requestJson<{ url?: string }>({
+  async goto(
+    urlOrPath: string,
+    options: {
+      waitUntil?: "load" | "domcontentloaded" | "networkidle" | "commit";
+      timeout?: number;
+    } = {},
+  ): Promise<Response | null> {
+    const subPromise = this._startEventSubscription();
+    const targetUrl = resolveWithBaseUrl(urlOrPath, this.baseURL);
+    const navPromise = this.port.requestJson<{
+      url?: string;
+      hasResponse?: boolean;
+      status?: number;
+      headers?: Record<string, string>;
+      networkId?: string | null;
+    }>({
+      opcode: Opcode.OpNav,
+      subcode: 1,
+      slotId: this.slotId,
+      slotGen: this.slotGen,
+      timeoutMs: options.timeout ?? this.defaultNavigationTimeoutMs,
+      body: {
+        url: targetUrl,
+        waitUntil: options.waitUntil ?? "load",
+      },
+    });
+    const [, { value }] = await Promise.all([subPromise, navPromise]);
+    this.port.drainOnce();
+    return this.materializeNavigationResponse(value);
+  }
+
+  async reload(
+    options: {
+      waitUntil?: "load" | "domcontentloaded" | "networkidle" | "commit";
+      timeout?: number;
+    } = {},
+  ): Promise<Response | null> {
+    await this._startEventSubscription();
+    const { value } = await this.port.requestJson<{
+      url?: string;
+      hasResponse?: boolean;
+      status?: number;
+      headers?: Record<string, string>;
+      networkId?: string | null;
+    }>({
       opcode: Opcode.OpNav,
       subcode: 2,
       slotId: this.slotId,
       slotGen: this.slotGen,
       timeoutMs: options.timeout ?? this.defaultNavigationTimeoutMs,
+      body: {
+        waitUntil: options.waitUntil ?? "load",
+      },
     });
-    if (value.url) this.currentUrlValue = value.url;
-    return null;
+    this.port.drainOnce();
+    return this.materializeNavigationResponse(value);
   }
 
   async goBack(options: { timeout?: number } = {}): Promise<Response | null> {
@@ -775,38 +1032,74 @@ export class Page implements LocatorOwner {
     pageFunction: ((arg: Arg) => R | Promise<R>) | string,
     arg?: Arg,
   ): Promise<R> {
-    const expr =
-      typeof pageFunction === "string"
-        ? pageFunction
-        : `(${pageFunction.toString()})(${arg === undefined ? "undefined" : JSON.stringify(arg)})`;
-    const { value } = await this.port.requestJson<{ result?: { value?: R } }>({
-      opcode: Opcode.OpEval,
-      subcode: 1,
-      slotId: this.slotId,
-      slotGen: this.slotGen,
-      timeoutMs: this.defaultActionTimeoutMs,
-      body: { expression: expr },
-    });
-    return value.result?.value as R;
+    return this.mainFrameObj.evaluate(pageFunction, arg);
   }
 
   async evaluateHandle<T = any, Arg = undefined>(
     pageFunction: ((arg: Arg) => T | Promise<T>) | string,
     arg?: Arg,
   ): Promise<JSHandle<T>> {
-    const expr =
-      typeof pageFunction === "string"
-        ? pageFunction
-        : `(${pageFunction.toString()})(${arg === undefined ? "undefined" : JSON.stringify(arg)})`;
-    const { value } = await this.port.requestJson<{ result?: { objectId?: string } }>({
-      opcode: Opcode.OpEval,
-      subcode: 3,
-      slotId: this.slotId,
-      slotGen: this.slotGen,
-      timeoutMs: this.defaultActionTimeoutMs,
-      body: { expression: expr },
-    });
-    return new JSHandle<T>(this, value.result?.objectId ?? "");
+    return this.mainFrameObj.evaluateHandle(pageFunction, arg);
+  }
+
+  async resolveElementFrames(objectId: string): Promise<ResolvedElementFrames<Frame>> {
+    const [{ value: desc }, { value: tree }] = await Promise.all([
+      this.port.requestJson<{
+        node?: {
+          nodeName?: string;
+          frameId?: string;
+          contentDocument?: { frameId?: string };
+        };
+      }>({
+        opcode: Opcode.OpCdpPassthrough,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        timeoutMs: this.defaultActionTimeoutMs,
+        body: {
+          method: "DOM.describeNode",
+          params: { objectId, depth: 1 },
+        },
+      }),
+      this.port.requestJson<{
+        frameTree?: { frame?: { id?: string } };
+      }>({
+        opcode: Opcode.OpCdpPassthrough,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        timeoutMs: this.defaultActionTimeoutMs,
+        body: {
+          method: "Page.getFrameTree",
+          params: {},
+        },
+      }),
+    ]);
+
+    const mainFid = tree.frameTree?.frame?.id ?? null;
+    const node = desc.node;
+    if (!node) {
+      throw new Error("ElementHandle node description unavailable");
+    }
+    const nodeName = (node.nodeName ?? "").toUpperCase();
+    const isFrameOwner = nodeName === "IFRAME" || nodeName === "FRAME";
+    if (!isFrameOwner) {
+      const ownerFid = node.frameId && node.frameId !== mainFid ? node.frameId : null;
+      return {
+        ownerFrame: ownerFid ? new Frame(this, ownerFid) : this.mainFrameObj,
+        contentFrame: null,
+      };
+    }
+
+    // For `<iframe>` / `<frame>`, CDP populates `node.frameId` or `node.contentDocument.frameId` with the child frame ID!
+    const childFid = node.contentDocument?.frameId ?? node.frameId ?? null;
+    if (!childFid) {
+      throw new Error(
+        "UnsupportedApiError: unable to resolve child frame ID for iframe ElementHandle",
+      );
+    }
+    return {
+      ownerFrame: this.mainFrameObj,
+      contentFrame: new Frame(this, childFid),
+    };
   }
 
   /** @internal */
@@ -861,8 +1154,6 @@ export class Page implements LocatorOwner {
     urlOrPredicate: string | RegExp | ((request: Request) => boolean | Promise<boolean>),
     options: { timeout?: number } = {},
   ): Promise<Request> {
-    // Synchronously drain already-delivered frames BEFORE attaching listener (`docs/04` §2.3)
-    // so historical pre-call requests are not consumed while subsequent click-triggered ones are!
     this.port.drainOnce();
     const timeoutMs = options.timeout ?? this.defaultActionTimeoutMs;
     return this.waitForEventInternal<Request>("request", urlOrPredicate, timeoutMs);
@@ -887,7 +1178,7 @@ export class Page implements LocatorOwner {
     const pred =
       typeof optionsOrPredicate === "function" ? optionsOrPredicate : optionsOrPredicate?.predicate;
     const timeoutMs =
-      typeof optionsOrPredicate === "object" && optionsOrPredicate?.timeout
+      typeof optionsOrPredicate === "object" && optionsOrPredicate?.timeout !== undefined
         ? optionsOrPredicate.timeout
         : this.defaultActionTimeoutMs;
     return this.waitForEventInternal<T>(event, pred, timeoutMs);
@@ -898,15 +1189,42 @@ export class Page implements LocatorOwner {
     matcher?: string | RegExp | ((item: T) => boolean | Promise<boolean>),
     timeoutMs = 30_000,
   ): Promise<T> {
-    void this._startEventSubscription();
+    if (this.closed) {
+      return Promise.reject(
+        new Error("TargetClosedError: Target page, context or browser has been closed"),
+      );
+    }
+
     return new Promise<T>((resolve, reject) => {
       let settled = false;
-      const timer = setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (err: Error | null, value?: T) => {
         if (settled) return;
         settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        this.activeWaiters.delete(waiterEntry);
         this.off(event, onItem);
-        reject(new Error(`page.waitForEvent('${event}') timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+        if (err) {
+          reject(err);
+        } else {
+          resolve(value as T);
+        }
+      };
+
+      const waiterEntry: ActiveWaiter = {
+        reject: (err) => finish(err),
+      };
+      this.activeWaiters.add(waiterEntry);
+
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          finish(new Error(`page.waitForEvent('${event}') timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
 
       const onItem = async (item: T) => {
         if (settled) return;
@@ -919,23 +1237,25 @@ export class Page implements LocatorOwner {
           } else if (typeof matcher === "function") {
             ok = Boolean(await matcher(item));
           }
-          if (ok && !settled) {
-            settled = true;
-            clearTimeout(timer);
-            this.off(event, onItem);
-            resolve(item);
+          if (ok) {
+            finish(null, item);
           }
         } catch (err) {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            this.off(event, onItem);
-            reject(err instanceof Error ? err : new Error(String(err)));
-          }
+          finish(err instanceof Error ? err : new Error(String(err)));
         }
       };
 
-      this.on(event, onItem);
+      // Attach listener synchronously BEFORE awaiting subscription replay (`P2-05`)!
+      let set = this.listeners.get(event);
+      if (!set) {
+        set = new Set();
+        this.listeners.set(event, set);
+      }
+      set.add(onItem);
+
+      this._startEventSubscription().catch((err) => {
+        finish(err instanceof Error ? err : new Error(String(err)));
+      });
     });
   }
 
@@ -953,13 +1273,18 @@ export class Page implements LocatorOwner {
   }
 
   async waitForURL(url: UrlMatcher, options: { timeout?: number } = {}): Promise<void> {
-    const deadline = Date.now() + (options.timeout ?? this.defaultNavigationTimeoutMs);
+    await this._startEventSubscription();
+    const timeoutMs = options.timeout ?? this.defaultNavigationTimeoutMs;
+    const deadline = timeoutMs > 0 ? performance.now() + timeoutMs : null;
     while (true) {
+      if (this.closed) {
+        throw new Error("TargetClosedError: Page closed while waiting for URL");
+      }
       this.port.drainOnce();
       if (matchesUrl(this.currentUrlValue, url, this.baseURL)) {
         return;
       }
-      if (Date.now() >= deadline) {
+      if (deadline !== null && performance.now() >= deadline) {
         throw new Error(`page.waitForURL timed out: current URL is '${this.currentUrlValue}'`);
       }
       await Bun.sleep(15);
@@ -971,11 +1296,15 @@ export class Page implements LocatorOwner {
     arg?: Arg,
     options: { timeout?: number } = {},
   ): Promise<void> {
-    const deadline = Date.now() + (options.timeout ?? this.defaultActionTimeoutMs);
+    const timeoutMs = options.timeout ?? this.defaultActionTimeoutMs;
+    const deadline = timeoutMs > 0 ? performance.now() + timeoutMs : null;
     while (true) {
+      if (this.closed) {
+        throw new Error("TargetClosedError: Page closed while waiting for function");
+      }
       const val = await this.evaluate(pageFunction as any, arg);
       if (val) return;
-      if (Date.now() >= deadline) {
+      if (deadline !== null && performance.now() >= deadline) {
         throw new Error("page.waitForFunction timed out");
       }
       await Bun.sleep(20);
@@ -1031,6 +1360,9 @@ export class Page implements LocatorOwner {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.rejectAllWaiters(
+      new Error("TargetClosedError: Target page, context or browser has been closed"),
+    );
     if (this.subId) {
       this.port.unregisterSubscription(this.subId);
     }

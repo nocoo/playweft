@@ -8,6 +8,263 @@ export interface HeaderEntry {
   value: string;
 }
 
+export interface StoredCookie {
+  name: string;
+  value: string;
+  domain: string;
+  hostOnly: boolean;
+  path: string;
+  secure: boolean;
+  httpOnly: boolean;
+  sameSite?: "Strict" | "Lax" | "None";
+  expiresAtMs: number | null;
+}
+
+function isIpLiteral(host: string): boolean {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":");
+}
+
+export function defaultCookiePath(urlPathname: string): string {
+  if (!urlPathname || !urlPathname.startsWith("/")) {
+    return "/";
+  }
+  const lastSlash = urlPathname.lastIndexOf("/");
+  if (lastSlash <= 0) {
+    return "/";
+  }
+  return urlPathname.slice(0, lastSlash);
+}
+
+export function domainMatchesCookie(
+  host: string,
+  cookieDomain: string,
+  hostOnly: boolean,
+): boolean {
+  const h = host.toLowerCase();
+  const d = cookieDomain.toLowerCase();
+  if (hostOnly) {
+    return h === d;
+  }
+  if (h === d) {
+    return true;
+  }
+  if (isIpLiteral(h)) {
+    return false;
+  }
+  return h.endsWith(`.${d}`);
+}
+
+export function pathMatchesCookie(reqPath: string, cookiePath: string): boolean {
+  const p = reqPath || "/";
+  if (p === cookiePath) {
+    return true;
+  }
+  if (p.startsWith(cookiePath)) {
+    if (cookiePath.endsWith("/") || p[cookiePath.length] === "/") {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function cookieMatchesUrl(
+  cookie: Pick<StoredCookie, "domain" | "hostOnly" | "path" | "secure" | "expiresAtMs">,
+  url: URL,
+  nowMs = Date.now(),
+): boolean {
+  if (cookie.expiresAtMs !== null && nowMs >= cookie.expiresAtMs) {
+    return false;
+  }
+  if (cookie.secure && url.protocol !== "https:") {
+    return false;
+  }
+  if (!domainMatchesCookie(url.hostname, cookie.domain, cookie.hostOnly)) {
+    return false;
+  }
+  return pathMatchesCookie(url.pathname, cookie.path);
+}
+
+/**
+ * Parses an RFC 6265 `Set-Cookie` header relative to `requestUrl` (`P0-03`).
+ * Returns `null` if malformed or rejected by cross-domain / Secure rules.
+ */
+export function parseSetCookieHeader(
+  rawHeader: string,
+  requestUrl: URL,
+  nowMs = Date.now(),
+): { cookie: StoredCookie; deleteExisting: boolean } | null {
+  const parts = rawHeader.split(";");
+  const first = parts[0]?.trim() ?? "";
+  const eq = first.indexOf("=");
+  if (eq <= 0) {
+    return null;
+  }
+  const name = first.slice(0, eq).trim();
+  const value = first.slice(eq + 1).trim();
+  if (!name) {
+    return null;
+  }
+
+  const reqHost = requestUrl.hostname.toLowerCase();
+  let domain = reqHost;
+  let hostOnly = true;
+  let path = defaultCookiePath(requestUrl.pathname);
+  let secure = false;
+  let httpOnly = false;
+  let sameSite: "Strict" | "Lax" | "None" | undefined;
+  let maxAgeSec: number | undefined;
+  let expiresAtMs: number | null = null;
+
+  for (let i = 1; i < parts.length; i++) {
+    const attrRaw = parts[i]?.trim();
+    if (!attrRaw) continue;
+    const attrEq = attrRaw.indexOf("=");
+    const attrName = (attrEq === -1 ? attrRaw : attrRaw.slice(0, attrEq)).trim().toLowerCase();
+    const attrVal = attrEq === -1 ? "" : attrRaw.slice(attrEq + 1).trim();
+
+    switch (attrName) {
+      case "domain": {
+        const cleaned = attrVal.replace(/^\.+/, "").toLowerCase();
+        if (!cleaned) break;
+        if (!domainMatchesCookie(reqHost, cleaned, false)) {
+          // Reject cross-domain Set-Cookie attempts (`P0-03`)!
+          return null;
+        }
+        domain = cleaned;
+        hostOnly = false;
+        break;
+      }
+      case "path": {
+        if (attrVal.startsWith("/")) {
+          path = attrVal;
+        }
+        break;
+      }
+      case "secure":
+        secure = true;
+        break;
+      case "httponly":
+        httpOnly = true;
+        break;
+      case "samesite": {
+        const lower = attrVal.toLowerCase();
+        if (lower === "strict") sameSite = "Strict";
+        else if (lower === "lax") sameSite = "Lax";
+        else if (lower === "none") sameSite = "None";
+        break;
+      }
+      case "max-age": {
+        if (/^-?\d+$/.test(attrVal)) {
+          maxAgeSec = Number.parseInt(attrVal, 10);
+        }
+        break;
+      }
+      case "expires": {
+        const parsed = Date.parse(attrVal);
+        if (!Number.isNaN(parsed)) {
+          expiresAtMs = parsed;
+        }
+        break;
+      }
+    }
+  }
+
+  // RFC 6265-bis: `Secure` cookies cannot be set by insecure `http:` origins
+  if (secure && requestUrl.protocol !== "https:") {
+    return null;
+  }
+
+  let deleteExisting = false;
+  if (maxAgeSec !== undefined) {
+    if (maxAgeSec <= 0) {
+      expiresAtMs = 0;
+      deleteExisting = true;
+    } else {
+      expiresAtMs = nowMs + maxAgeSec * 1000;
+    }
+  } else if (expiresAtMs !== null && expiresAtMs <= nowMs) {
+    deleteExisting = true;
+  }
+
+  return {
+    cookie: {
+      name,
+      value,
+      domain,
+      hostOnly,
+      path,
+      secure,
+      httpOnly,
+      sameSite,
+      expiresAtMs,
+    },
+    deleteExisting,
+  };
+}
+
+export class CookieJar {
+  private readonly store = new Map<string, StoredCookie>();
+
+  private static keyOf(c: Pick<StoredCookie, "name" | "domain" | "hostOnly" | "path">): string {
+    return `${c.name}\u0000${c.domain}\u0000${c.hostOnly ? "1" : "0"}\u0000${c.path}`;
+  }
+
+  applySetCookies(requestUrl: URL, setCookies: string[], nowMs = Date.now()): void {
+    for (const raw of setCookies) {
+      const parsed = parseSetCookieHeader(raw, requestUrl, nowMs);
+      if (!parsed) continue;
+      const key = CookieJar.keyOf(parsed.cookie);
+      if (parsed.deleteExisting) {
+        this.store.delete(key);
+        // Also delete matching (name, domain, path) regardless of hostOnly flag if Max-Age<=0
+        for (const [k, existing] of this.store) {
+          if (
+            existing.name === parsed.cookie.name &&
+            existing.domain === parsed.cookie.domain &&
+            existing.path === parsed.cookie.path
+          ) {
+            this.store.delete(k);
+          }
+        }
+      } else {
+        this.store.set(key, parsed.cookie);
+      }
+    }
+  }
+
+  getCookieHeader(url: URL, nowMs = Date.now()): string {
+    if (this.store.size === 0) return "";
+    const matched: StoredCookie[] = [];
+    for (const [key, c] of this.store) {
+      if (c.expiresAtMs !== null && nowMs >= c.expiresAtMs) {
+        this.store.delete(key);
+        continue;
+      }
+      if (cookieMatchesUrl(c, url, nowMs)) {
+        matched.push(c);
+      }
+    }
+    matched.sort((a, b) => b.path.length - a.path.length);
+    return matched.map((c) => `${c.name}=${c.value}`).join("; ");
+  }
+
+  allCookies(nowMs = Date.now()): StoredCookie[] {
+    const out: StoredCookie[] = [];
+    for (const [key, c] of this.store) {
+      if (c.expiresAtMs !== null && nowMs >= c.expiresAtMs) {
+        this.store.delete(key);
+        continue;
+      }
+      out.push({ ...c });
+    }
+    return out;
+  }
+
+  clear(): void {
+    this.store.clear();
+  }
+}
+
 export class Request {
   readonly networkId: string;
   private readonly urlValue: string;
@@ -16,6 +273,8 @@ export class Request {
   private readonly postDataValue: string | null;
   private readonly resourceTypeValue: string;
   private failureValue: { errorText: string } | null = null;
+  private prevRedirect: Request | null = null;
+  private nextRedirect: Request | null = null;
 
   constructor(init: {
     networkId: string;
@@ -24,6 +283,7 @@ export class Request {
     headers?: Record<string, string>;
     postData?: string | null;
     resourceType?: string;
+    redirectedFrom?: Request | null;
   }) {
     this.networkId = init.networkId;
     this.urlValue = init.url;
@@ -34,6 +294,9 @@ export class Request {
     }
     this.postDataValue = init.postData ?? null;
     this.resourceTypeValue = (init.resourceType ?? "other").toLowerCase();
+    if (init.redirectedFrom) {
+      this._linkRedirectFrom(init.redirectedFrom);
+    }
   }
 
   url(): string {
@@ -63,8 +326,22 @@ export class Request {
     return this.resourceTypeValue;
   }
 
+  redirectedFrom(): Request | null {
+    return this.prevRedirect;
+  }
+
+  redirectedTo(): Request | null {
+    return this.nextRedirect;
+  }
+
   failure(): { errorText: string } | null {
     return this.failureValue;
+  }
+
+  /** @internal */
+  _linkRedirectFrom(prev: Request): void {
+    this.prevRedirect = prev;
+    prev.nextRedirect = this;
   }
 
   /** @internal */
@@ -172,7 +449,7 @@ export class Route {
   private readonly slotGen: number;
   private readonly pauseId: number;
   private readonly reqObj: Request;
-  private settled = false;
+  private state: "pending" | "in_flight" | "settled" = "pending";
   private fellBack = false;
   private fallbackOverrides: RouteContinueOptions = {};
 
@@ -190,7 +467,7 @@ export class Route {
 
   /** @internal */
   _isSettled(): boolean {
-    return this.settled;
+    return this.state === "settled";
   }
 
   /** @internal */
@@ -203,7 +480,7 @@ export class Route {
   }
 
   async fallback(overrides: RouteContinueOptions = {}): Promise<void> {
-    if (this.settled) {
+    if (this.state !== "pending") {
       return;
     }
     this.fellBack = true;
@@ -211,10 +488,10 @@ export class Route {
   }
 
   async fulfill(options: RouteFulfillOptions = {}): Promise<void> {
-    if (this.settled) {
+    if (this.state !== "pending") {
       return;
     }
-    this.settled = true;
+    // Serialize payload BEFORE claiming `in_flight` so serialization errors leave route unsettled (`P1-10`)!
     const status = options.status ?? 200;
     const headers: Record<string, string> = {};
     for (const [k, v] of Object.entries(options.headers ?? {})) {
@@ -242,29 +519,36 @@ export class Route {
       }
       bodyBytes = new Uint8Array(0);
     }
+    const bodyB64 = Buffer.from(bodyBytes).toString("base64");
 
-    await this.port.requestJson({
-      opcode: Opcode.OpRouteDecision,
-      subcode: 1,
-      slotId: this.slotId,
-      slotGen: this.slotGen,
-      body: {
-        pauseId: this.pauseId,
-        decision: {
-          action: "fulfill",
-          status,
-          headers,
-          body_b64: Buffer.from(bodyBytes).toString("base64"),
+    this.state = "in_flight";
+    try {
+      await this.port.requestJson({
+        opcode: Opcode.OpRouteDecision,
+        subcode: 1,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        body: {
+          pauseId: this.pauseId,
+          decision: {
+            action: "fulfill",
+            status,
+            headers,
+            body_b64: bodyB64,
+          },
         },
-      },
-    });
+      });
+      this.state = "settled";
+    } catch (err) {
+      this.state = "pending";
+      throw err;
+    }
   }
 
   async continue(overrides: RouteContinueOptions = {}): Promise<void> {
-    if (this.settled) {
+    if (this.state !== "pending") {
       return;
     }
-    this.settled = true;
     const merged = { ...this.fallbackOverrides, ...overrides };
     const postDataB64 =
       merged.postData !== undefined
@@ -274,29 +558,36 @@ export class Route {
               : merged.postData,
           ).toString("base64")
         : null;
-    await this.port.requestJson({
-      opcode: Opcode.OpRouteDecision,
-      subcode: 1,
-      slotId: this.slotId,
-      slotGen: this.slotGen,
-      body: {
-        pauseId: this.pauseId,
-        decision: {
-          action: "continue",
-          url: merged.url ?? null,
-          method: merged.method ?? null,
-          headers: merged.headers ?? null,
-          post_data_b64: postDataB64,
+
+    this.state = "in_flight";
+    try {
+      await this.port.requestJson({
+        opcode: Opcode.OpRouteDecision,
+        subcode: 1,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        body: {
+          pauseId: this.pauseId,
+          decision: {
+            action: "continue",
+            url: merged.url ?? null,
+            method: merged.method ?? null,
+            headers: merged.headers ?? null,
+            post_data_b64: postDataB64,
+          },
         },
-      },
-    });
+      });
+      this.state = "settled";
+    } catch (err) {
+      this.state = "pending";
+      throw err;
+    }
   }
 
   async abort(errorCode = "failed"): Promise<void> {
-    if (this.settled) {
+    if (this.state !== "pending") {
       return;
     }
-    this.settled = true;
     const cdpReasonMap: Record<string, string> = {
       aborted: "Aborted",
       accessdenied: "AccessDenied",
@@ -312,19 +603,27 @@ export class Route {
       timedout: "TimedOut",
       failed: "Failed",
     };
-    await this.port.requestJson({
-      opcode: Opcode.OpRouteDecision,
-      subcode: 1,
-      slotId: this.slotId,
-      slotGen: this.slotGen,
-      body: {
-        pauseId: this.pauseId,
-        decision: {
-          action: "abort",
-          error_reason: cdpReasonMap[errorCode.toLowerCase()] ?? "Failed",
+
+    this.state = "in_flight";
+    try {
+      await this.port.requestJson({
+        opcode: Opcode.OpRouteDecision,
+        subcode: 1,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        body: {
+          pauseId: this.pauseId,
+          decision: {
+            action: "abort",
+            error_reason: cdpReasonMap[errorCode.toLowerCase()] ?? "Failed",
+          },
         },
-      },
-    });
+      });
+      this.state = "settled";
+    } catch (err) {
+      this.state = "pending";
+      throw err;
+    }
   }
 
   async fetch(overrides: RouteContinueOptions = {}): Promise<APIResponse> {
@@ -348,15 +647,16 @@ export class Route {
 
 /**
  * Executes a LIFO chain of registered route handlers (`docs/04` §3.2.2) and guarantees
- * that `Fetch.requestPaused` ALWAYS receives exactly one terminal decision.
+ * that `Fetch.requestPaused` ALWAYS receives a terminal decision while propagating
+ * unhandled handler errors to the owning `Page` / test (`P1-10`).
  */
 export async function executeRouteChain(
   routes: RegisteredRoute[],
   route: Route,
   baseURL?: string,
+  onError?: (err: Error) => void,
 ): Promise<void> {
   const url = route.request().url();
-  // LIFO order: iterate from last registered to first registered
   const snapshot = [...routes].reverse();
   try {
     for (const entry of snapshot) {
@@ -374,7 +674,6 @@ export async function executeRouteChain(
         return;
       }
       if (!route._consumeFallback()) {
-        // Handler returned without settling or calling fallback -> continue by default
         await route.continue();
         return;
       }
@@ -382,9 +681,12 @@ export async function executeRouteChain(
     if (!route._isSettled()) {
       await route.continue();
     }
-  } catch {
+  } catch (err) {
+    if (onError) {
+      onError(err instanceof Error ? err : new Error(String(err)));
+    }
     if (!route._isSettled()) {
-      await route.continue().catch(() => {});
+      await route.abort("aborted").catch(() => {});
     }
   }
 }
@@ -454,16 +756,16 @@ export interface CookieSyncBridge {
 }
 
 /**
- * Dual-track `APIRequestContext` (`docs/04` §3.1):
- * - `{ request }` fixture uses an isolated per-test cookie jar (`cookieBridge = null`),
- *   so test-fixture API logins never pollute `page`!
- * - `page.request` / `context.request` passes a live `CookieSyncBridge` sharing cookies
- *   bidirectionally with the `BrowserContext` across every redirect hop!
+ * Dual-track `APIRequestContext` (`docs/04` §3.1 & `P0-03`):
+ * - `{ request }` fixture uses an isolated RFC 6265 cookie jar (`cookieBridge = null`).
+ * - `page.request` / `context.request` passes a live `CookieSyncBridge` sharing RFC 6265
+ *   domain/hostOnly/path/secure/expiry cookies bidirectionally with `BrowserContext`.
+ * - Cross-origin redirects strip `authorization`, `proxy-authorization`, and caller `cookie` headers!
  */
 export class APIRequestContext {
   private readonly baseURL?: string;
   private readonly defaultHeaders: Record<string, string>;
-  private readonly isolatedCookies = new Map<string, string>();
+  private readonly isolatedJar = new CookieJar();
   private readonly cookieBridge: CookieSyncBridge | null;
 
   constructor(
@@ -512,12 +814,12 @@ export class APIRequestContext {
 
     let method = (options.method ?? "GET").toUpperCase();
     let bodyInit: BodyInit | undefined;
-    const baseHeaders: Record<string, string> = {};
+    const currentHeaders: Record<string, string> = {};
     for (const [k, v] of Object.entries(this.defaultHeaders)) {
-      baseHeaders[k.toLowerCase()] = v;
+      currentHeaders[k.toLowerCase()] = v;
     }
     for (const [k, v] of Object.entries(options.headers ?? {})) {
-      baseHeaders[k.toLowerCase()] = v;
+      currentHeaders[k.toLowerCase()] = v;
     }
 
     if (options.form !== undefined) {
@@ -526,13 +828,13 @@ export class APIRequestContext {
         sp.set(k, String(v));
       }
       bodyInit = sp.toString();
-      baseHeaders["content-type"] ??= "application/x-www-form-urlencoded";
+      currentHeaders["content-type"] ??= "application/x-www-form-urlencoded";
     } else if (options.data !== undefined) {
       if (typeof options.data === "string" || options.data instanceof Uint8Array) {
         bodyInit = options.data as BodyInit;
       } else {
         bodyInit = JSON.stringify(options.data);
-        baseHeaders["content-type"] ??= "application/json";
+        currentHeaders["content-type"] ??= "application/json";
       }
     }
 
@@ -540,7 +842,7 @@ export class APIRequestContext {
     let hops = 0;
 
     while (true) {
-      const reqHeaders: Record<string, string> = { ...baseHeaders };
+      const reqHeaders: Record<string, string> = { ...currentHeaders };
       const cookieHeader = await this.buildCookieHeader(currentUrl);
       if (cookieHeader && !reqHeaders.cookie) {
         reqHeaders.cookie = cookieHeader;
@@ -578,35 +880,66 @@ export class APIRequestContext {
       if (hops > maxRedirects) {
         throw new Error(`Exceeded maxRedirects (${maxRedirects}) for ${currentUrl.toString()}`);
       }
-      currentUrl = new URL(outHeaders.location!, currentUrl);
+      const prevOrigin = currentUrl.origin;
+      const nextUrl = new URL(outHeaders.location!, currentUrl);
+      // Cross-origin redirect MUST strip credentials & caller-pinned Cookie headers (`P0-03`)!
+      if (nextUrl.origin !== prevOrigin) {
+        delete currentHeaders.authorization;
+        delete currentHeaders["proxy-authorization"];
+        delete currentHeaders.cookie;
+      }
+      currentUrl = nextUrl;
+
       if (resp.status === 301 || resp.status === 302 || resp.status === 303) {
         if (resp.status === 303 || method === "POST") {
           method = "GET";
           bodyInit = undefined;
+          delete currentHeaders["content-type"];
+          delete currentHeaders["content-length"];
+          delete currentHeaders["content-encoding"];
+          delete currentHeaders["transfer-encoding"];
         }
       }
     }
   }
 
-  async storageState(): Promise<{ cookies: Array<{ name: string; value: string }>; origins: [] }> {
+  async storageState(): Promise<{
+    cookies: Array<{
+      name: string;
+      value: string;
+      domain: string;
+      path: string;
+      expires: number;
+      httpOnly: boolean;
+      secure: boolean;
+      sameSite?: "Strict" | "Lax" | "None";
+    }>;
+    origins: [];
+  }> {
     return {
-      cookies: [...this.isolatedCookies.entries()].map(([name, value]) => ({ name, value })),
+      cookies: this.isolatedJar.allCookies().map((c) => ({
+        name: c.name,
+        value: c.value,
+        domain: c.hostOnly ? c.domain : `.${c.domain}`,
+        path: c.path,
+        expires: c.expiresAtMs === null ? -1 : c.expiresAtMs / 1000,
+        httpOnly: c.httpOnly,
+        secure: c.secure,
+        ...(c.sameSite ? { sameSite: c.sameSite } : {}),
+      })),
       origins: [],
     };
   }
 
   async dispose(): Promise<void> {
-    this.isolatedCookies.clear();
+    this.isolatedJar.clear();
   }
 
   private async buildCookieHeader(url: URL): Promise<string> {
     if (this.cookieBridge) {
       return this.cookieBridge.readCookies(url);
     }
-    if (this.isolatedCookies.size === 0) {
-      return "";
-    }
-    return [...this.isolatedCookies.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+    return this.isolatedJar.getCookieHeader(url);
   }
 
   private async storeSetCookies(url: URL, setCookies: string[]): Promise<void> {
@@ -614,14 +947,6 @@ export class APIRequestContext {
       await this.cookieBridge.writeSetCookies(url, setCookies);
       return;
     }
-    for (const raw of setCookies) {
-      const firstPart = raw.split(";")[0]?.trim() ?? "";
-      const eq = firstPart.indexOf("=");
-      if (eq > 0) {
-        const name = firstPart.slice(0, eq).trim();
-        const val = firstPart.slice(eq + 1).trim();
-        this.isolatedCookies.set(name, val);
-      }
-    }
+    this.isolatedJar.applySetCookies(url, setCookies);
   }
 }

@@ -374,7 +374,12 @@ impl RequestHeader {
         let slot_gen = u16::from_le_bytes([buf[14], buf[15]]);
         let timeout_raw = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
         let wire_len = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
-        if wire_len > MAX_WIRE_FRAME_LEN {
+        let max_len = if (hdr_flags & HDR_FLAG_CHUNKED_LARGE_REQ) != 0 {
+            MAX_CHUNKED_REQ_BYTES as u32
+        } else {
+            MAX_WIRE_FRAME_LEN
+        };
+        if wire_len > max_len {
             return Err(ProtocolError::WireLengthExceeded(wire_len));
         }
         Ok(Self {

@@ -1,9 +1,12 @@
 #!/usr/bin/env sh
-# pre-push: parse pushed OIDs (skipping deletions) and run B1 + L3/L4 + P1 + G2.
+# pre-push: verify pushed OIDs match a clean checked-out snapshot (or export an isolated snapshot)
+# and run G2 + B1 + L1 + L4 E2E + P1 clean consumer pack verification (`P3-02`).
 set -e
 
 zero="0000000000000000000000000000000000000000"
 has_push=0
+head_oid=$(git rev-parse HEAD)
+dirty_status=$(git status --porcelain --untracked-files=no)
 
 while read -r local_ref local_oid remote_ref remote_oid; do
   [ -n "$local_oid" ] || continue
@@ -16,10 +19,19 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     echo "pre-push: forbidden .env file(s) in $local_ref ($local_oid): $env_hits" >&2
     exit 1
   fi
+  if [ "$local_oid" != "$head_oid" ]; then
+    echo "pre-push: pushed OID ($local_oid) differs from checked-out HEAD ($head_oid); checkout the exact pushed commit before pushing" >&2
+    exit 1
+  fi
 done
 
 if [ "$has_push" -eq 0 ]; then
   exit 0
+fi
+
+if [ -n "$dirty_status" ]; then
+  echo "pre-push: working tree has uncommitted tracked modifications; stash or commit before pushing so verification matches HEAD ($head_oid)" >&2
+  exit 1
 fi
 
 if command -v osv-scanner >/dev/null 2>&1; then
@@ -29,6 +41,6 @@ fi
 bun run build:rust
 bun run test:coverage
 bun run test:e2e
-(cd packages/playweft && bun pm pack --dry-run >/dev/null)
+bun run verify:pack
 
-echo "✅ pre-push passed: B1 + L1 + L4 E2E + P1 + G2"
+echo "✅ pre-push passed on exact HEAD ($head_oid): B1 + L1 + L4 E2E + P1 + G2"

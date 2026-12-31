@@ -3,9 +3,19 @@ export const MAGIC_1 = 0x57; // 'W'
 export const PROTO_VER = 0x01;
 export const HEADER_LEN = 24;
 export const LARGE_BLOB_REF_LEN = 16;
+export const MAX_WIRE_FRAME_LEN = 16 * 1024 * 1024;
+export const MAX_CHUNKED_REQ_BYTES = 256 * 1024 * 1024;
+
+export const HDR_FLAG_CHUNKED_LARGE_REQ = 0x01;
+export const HDR_FLAG_TRANSPORT_CONTROL = 0x02;
 
 export const TIMEOUT_INHERIT = 0xffff_ffff;
 export const TIMEOUT_DISABLED = 0;
+
+export const TransportControl = {
+  ReadBlob: 0x0101,
+  UploadChunk: 0x0102,
+} as const;
 
 export const Opcode = {
   OpCancel: 0x0001,
@@ -100,10 +110,13 @@ export function normalizeTimeoutRaw(timeoutMs: number | undefined): number {
   if (timeoutMs === undefined) {
     return TIMEOUT_INHERIT;
   }
-  if (timeoutMs <= 0) {
+  if (timeoutMs === 0) {
     return TIMEOUT_DISABLED;
   }
-  return Math.min(Math.floor(timeoutMs), 0xffff_fffe) >>> 0;
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new RangeError(`Invalid negative or non-finite timeoutMs: ${timeoutMs}`);
+  }
+  return Math.min(Math.max(1, Math.ceil(timeoutMs)), 0xffff_fffe) >>> 0;
 }
 
 export function encodeRequestFrame(spec: RequestFrameSpec): Uint8Array {

@@ -1,7 +1,21 @@
-import { scanDirectoryCompat } from "./compat-guard";
 import { runPlayweftSuite, type RunnerCliOptions } from "./runner";
 
 export const PLAYWEFT_VERSION = "0.1.0";
+
+function requireFlagValue(argv: string[], idx: number, flag: string): string {
+  const val = argv[idx];
+  if (val === undefined || val === "") {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return val;
+}
+
+function parseNonNegInt(raw: string, flag: string): number {
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new Error(`Invalid integer value '${raw}' for ${flag}`);
+  }
+  return Number.parseInt(raw.trim(), 10);
+}
 
 export function parseCliArgs(argv: string[]): {
   command: "test" | "check-compat" | "version" | "help";
@@ -10,6 +24,7 @@ export function parseCliArgs(argv: string[]): {
 } {
   const options: RunnerCliOptions = {
     fileFilters: [],
+    projectsFilter: [],
   };
   let command: "test" | "check-compat" | "version" | "help" = "test";
   let compatDir: string | undefined;
@@ -23,12 +38,12 @@ export function parseCliArgs(argv: string[]): {
     if (arg === "--help" || arg === "-h") {
       return { command: "help", options };
     }
-    if (arg === "test") {
+    if (arg === "test" && i === 0) {
       command = "test";
       i += 1;
       continue;
     }
-    if (arg === "check-compat") {
+    if (arg === "check-compat" && i === 0) {
       command = "check-compat";
       if (argv[i + 1] && !argv[i + 1]!.startsWith("-")) {
         compatDir = argv[i + 1];
@@ -38,23 +53,59 @@ export function parseCliArgs(argv: string[]): {
       }
       continue;
     }
+    if (arg === "--") {
+      options.fileFilters!.push(...argv.slice(i + 1));
+      break;
+    }
     if (arg === "--list") {
       options.listOnly = true;
       i += 1;
       continue;
     }
+    if (arg === "--pass-with-no-tests") {
+      options.passWithNoTests = true;
+      i += 1;
+      continue;
+    }
+    if (arg === "--forbid-only") {
+      options.forbidOnly = true;
+      i += 1;
+      continue;
+    }
+    if (arg === "--fully-parallel") {
+      options.fullyParallel = true;
+      i += 1;
+      continue;
+    }
+    if (arg === "--quiet" || arg === "--headed") {
+      i += 1;
+      continue;
+    }
     if (arg === "--config" || arg === "-c") {
-      options.configPath = argv[++i];
+      options.configPath = requireFlagValue(argv, ++i, arg);
       i += 1;
       continue;
     }
     if (arg.startsWith("--config=")) {
       options.configPath = arg.slice("--config=".length);
+      if (!options.configPath) throw new Error("Missing value for --config");
+      i += 1;
+      continue;
+    }
+    if (arg === "--project") {
+      options.projectsFilter!.push(requireFlagValue(argv, ++i, arg));
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--project=")) {
+      const p = arg.slice("--project=".length);
+      if (!p) throw new Error("Missing value for --project");
+      options.projectsFilter!.push(p);
       i += 1;
       continue;
     }
     if (arg === "--workers" || arg === "-j") {
-      options.workers = argv[++i];
+      options.workers = requireFlagValue(argv, ++i, arg);
       i += 1;
       continue;
     }
@@ -64,7 +115,7 @@ export function parseCliArgs(argv: string[]): {
       continue;
     }
     if (arg === "--shard") {
-      options.shard = parseShardSpec(argv[++i] ?? "");
+      options.shard = parseShardSpec(requireFlagValue(argv, ++i, arg));
       i += 1;
       continue;
     }
@@ -74,7 +125,7 @@ export function parseCliArgs(argv: string[]): {
       continue;
     }
     if (arg === "--grep" || arg === "-g") {
-      options.grep = new RegExp(argv[++i] ?? "");
+      options.grep = new RegExp(requireFlagValue(argv, ++i, arg));
       i += 1;
       continue;
     }
@@ -84,29 +135,46 @@ export function parseCliArgs(argv: string[]): {
       continue;
     }
     if (arg === "--retries") {
-      options.retries = Number.parseInt(argv[++i] ?? "0", 10);
+      options.retries = parseNonNegInt(requireFlagValue(argv, ++i, arg), arg);
       i += 1;
       continue;
     }
     if (arg.startsWith("--retries=")) {
-      options.retries = Number.parseInt(arg.slice("--retries=".length), 10);
+      options.retries = parseNonNegInt(arg.slice("--retries=".length), "--retries");
       i += 1;
       continue;
     }
     if (arg === "--timeout") {
-      options.timeout = Number.parseInt(argv[++i] ?? "30000", 10);
+      options.timeout = parseNonNegInt(requireFlagValue(argv, ++i, arg), arg);
       i += 1;
       continue;
     }
     if (arg.startsWith("--timeout=")) {
-      options.timeout = Number.parseInt(arg.slice("--timeout=".length), 10);
+      options.timeout = parseNonNegInt(arg.slice("--timeout=".length), "--timeout");
+      i += 1;
+      continue;
+    }
+    if (arg === "--max-failures" || arg === "-x") {
+      options.maxFailures = parseNonNegInt(requireFlagValue(argv, ++i, arg), arg);
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--max-failures=")) {
+      options.maxFailures = parseNonNegInt(arg.slice("--max-failures=".length), "--max-failures");
+      i += 1;
+      continue;
+    }
+    if (arg === "--reporter" || arg === "--output") {
+      requireFlagValue(argv, ++i, arg);
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--reporter=") || arg.startsWith("--output=")) {
       i += 1;
       continue;
     }
     if (arg.startsWith("-")) {
-      // Ignore unsupported optional Playwright reporter/trace CLI flags safely
-      i += 1;
-      continue;
+      throw new Error(`Unknown CLI option '${arg}'`);
     }
     options.fileFilters!.push(arg);
     i += 1;
@@ -136,12 +204,13 @@ export async function runCliMain(argv: string[] = process.argv.slice(2)): Promis
   }
   if (parsed.command === "help") {
     console.log(
-      "Usage: playweft [test] [--config <file>] [--workers <n>] [--shard <i>/<n>] [--grep <re>] [--list]\n" +
+      "Usage: playweft [test] [--config <file>] [--project <name>] [--workers <n>] [--shard <i>/<n>] [--grep <re>] [--pass-with-no-tests] [--list]\n" +
         "       playweft check-compat [dir]",
     );
     return;
   }
   if (parsed.command === "check-compat") {
+    const { scanDirectoryCompat } = await import("./compat-guard");
     const res = scanDirectoryCompat(parsed.compatDir ?? process.cwd());
     console.log(
       `Playweft Safari/Edge guard scanned ${res.filesScanned} files in ${res.elapsedMs.toFixed(1)}ms (${res.findings.length} finding(s))`,

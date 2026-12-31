@@ -1,4 +1,11 @@
 //! Single-browser multi-context CDP multiplexer, target capability matrix, and physical input (`docs/03`).
+//!
+//! Lock-ordering invariant (`P0-02`):
+//! Map mutexes (`pages`, `session_to_page`, `target_to_page`, `context_to_pages`, `page_notifies`,
+//! `wake_notifies`, `exec_contexts`, `warm_pool`) are leaf-scoped lookups/mutations that return
+//! owned values (`u64`, `String`, `Arc<Mutex<PageState>>`, `Arc<Notify>`) and release their guard
+//! immediately; no two mutexes in `CdpBrowserMux` (nor any map mutex + `PageState` mutex) are ever
+//! held simultaneously.
 
 use crate::pipe::{CdpError, CdpEvent, CdpPipeTransport, resolve_headless_shell_binary};
 use parking_lot::Mutex;
@@ -7,17 +14,19 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 
 pub const ISOLATED_WORLD_NAME: &str = "__playweft_world__";
 pub const WAKE_BINDING_NAME: &str = "__pw_wake";
-const PAGE_EVENT_RING_CAP: usize = 1024;
+const PAGE_EVENT_RING_CAP: usize = 4096;
+const MAX_TRACKED_REQUESTS_PER_PAGE: usize = 512;
 const DISPOSE_ACK_TIMEOUT: Duration = Duration::from_secs(3);
-const SHARED_GEN_ROTATE_BYTES: u64 = 2_500_000;
-const SHARED_GEN_HEAVY_THRESHOLD: u64 = 1_500_000;
-const SHARED_TAB_MAX_BYTES: u64 = 1_500_000;
+const PAUSE_DEADLINE: Duration = Duration::from_secs(30);
+const FAST_RECYCLE_MAX_BYTES: u64 = 2_500_000;
+
+static NEXT_MUX_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContextLeaseOptions {
@@ -31,8 +40,6 @@ pub struct ContextLeaseOptions {
     pub offline: bool,
     pub extra_http_headers: Option<HashMap<String, String>>,
     pub http_credentials: Option<(String, String)>,
-    #[serde(default)]
-    pub shared_pool: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,7 +86,9 @@ pub struct KeyDescriptor {
 #[derive(Debug, Clone)]
 pub enum InputAction {
     Click { x: f64, y: f64, button: String },
+    MousePressRelease { x: f64, y: f64, button: String },
     DblClick { x: f64, y: f64, button: String },
+    MouseDblPressRelease { x: f64, y: f64, button: String },
     Tap { x: f64, y: f64 },
     Hover { x: f64, y: f64 },
     FillText { text: String },
@@ -102,8 +111,9 @@ struct ContextOrigin {
     is_isolated: bool,
 }
 
-/// RAII single-decision guarantee for `Fetch.requestPaused` (`docs/04` §3.2.2).
-/// If dropped without explicit settlement, automatically sends `Fetch.failRequest(Aborted)`.
+/// RAII single-decision guarantee for `Fetch.requestPaused` (`docs/04` §3.2.2, `P1-10`).
+/// State machine: `0 = Pending`, `1 = Claimed (in-flight CDP command)`, `2 = Settled`.
+/// If dropped before reaching `2 (Settled)`, automatically sends `Fetch.failRequest(Aborted)`.
 struct PausedRequestGuard {
     transport: Arc<CdpPipeTransport>,
     rt_handle: tokio::runtime::Handle,
@@ -111,12 +121,12 @@ struct PausedRequestGuard {
     fetch_request_id: String,
     pub network_id: Option<String>,
     pub url: String,
-    pub settled: AtomicBool,
+    pub state: AtomicU8,
 }
 
 impl Drop for PausedRequestGuard {
     fn drop(&mut self) {
-        if !self.settled.swap(true, Ordering::AcqRel) && !self.transport.is_closed() {
+        if self.state.swap(2, Ordering::AcqRel) != 2 && !self.transport.is_closed() {
             let transport = Arc::clone(&self.transport);
             let sid = self.session_id.clone();
             let fid = self.fetch_request_id.clone();
@@ -141,6 +151,9 @@ struct NetworkTrack {
     session_id: String,
     url: String,
     is_main_document: bool,
+    loader_id: Option<String>,
+    hop_index: u32,
+    request_emitted: bool,
     status: Option<u16>,
     headers: HashMap<String, String>,
     response_emitted: bool,
@@ -153,7 +166,10 @@ struct PageState {
     main_session_id: String,
     main_frame_id: String,
     sessions: HashSet<String>,
-    isolated_contexts: HashMap<(String, String), i64>, // (session_id, frame_id) -> contextId
+    initialized_sessions: HashSet<String>,
+    isolated_contexts: HashMap<(String, String), i64>,
+    injected_iso_contexts: HashSet<(String, i64)>,
+    manual_iso_creations_inflight: u32,
     main_contexts: HashMap<(String, String), i64>,
     current_url: String,
     viewport_size: (u32, u32),
@@ -172,17 +188,46 @@ struct PageState {
     dom_content_loaded_seq: u64,
     load_seq: u64,
     within_doc_nav_seq: u64,
+    dcl_loaders: HashSet<String>,
+    load_loaders: HashSet<String>,
+    active_hop_by_cdp_id: HashMap<String, u32>,
     inflight_requests: HashSet<String>,
     last_network_activity: Instant,
     next_event_seq: u64,
     events: VecDeque<PageEventRecord>,
     network_tracks: HashMap<String, NetworkTrack>,
+    completed_track_order: VecDeque<String>,
     fulfilled_bodies: HashMap<String, FulfilledBody>,
     paused_requests: HashMap<u64, Arc<PausedRequestGuard>>,
     next_pause_id: u64,
+    pending_blank_reset: bool,
     recycle_count: u32,
     crashed: bool,
     closed: bool,
+}
+
+fn hop_wire_id(cdp_net_id: &str, hop: u32) -> String {
+    if hop == 0 {
+        cdp_net_id.to_string()
+    } else {
+        format!("{cdp_net_id}@h{hop}")
+    }
+}
+
+struct ManualIsoCreationGuard(Arc<Mutex<PageState>>);
+
+impl ManualIsoCreationGuard {
+    fn enter(page: Arc<Mutex<PageState>>) -> Self {
+        page.lock().manual_iso_creations_inflight += 1;
+        Self(page)
+    }
+}
+
+impl Drop for ManualIsoCreationGuard {
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        g.manual_iso_creations_inflight = g.manual_iso_creations_inflight.saturating_sub(1);
+    }
 }
 
 impl PageState {
@@ -199,6 +244,16 @@ impl PageState {
         });
         seq
     }
+
+    fn record_track_completed(&mut self, wire_id: &str) {
+        self.completed_track_order.push_back(wire_id.to_string());
+        while self.completed_track_order.len() > MAX_TRACKED_REQUESTS_PER_PAGE {
+            if let Some(evicted) = self.completed_track_order.pop_front() {
+                self.network_tracks.remove(&evicted);
+                self.fulfilled_bodies.remove(&evicted);
+            }
+        }
+    }
 }
 
 struct WarmEntry {
@@ -206,14 +261,29 @@ struct WarmEntry {
     page_id: u64,
 }
 
-struct SharedContextGen {
-    browser_context_id: String,
-    active_leases: AtomicU64,
-    bytes_loaded: AtomicU64,
-    nav_count: AtomicU64,
-    idle_pages: Mutex<VecDeque<u64>>,
-    retired: AtomicBool,
-    disposed: AtomicBool,
+/// Cancellation-safe RAII lease rollback guard (`P1-05`):
+/// if `lease_context` fails or its future is cancelled/dropped mid-await, releases the context.
+struct LeaseRollbackGuard {
+    mux: Arc<CdpBrowserMux>,
+    ctx_id: Option<String>,
+}
+
+impl LeaseRollbackGuard {
+    fn disarm(&mut self) {
+        self.ctx_id = None;
+    }
+}
+
+impl Drop for LeaseRollbackGuard {
+    fn drop(&mut self) {
+        if let Some(cid) = self.ctx_id.take() {
+            let mux = Arc::clone(&self.mux);
+            let handle = mux.rt_handle.clone();
+            handle.spawn(async move {
+                let _ = mux.release_context(&cid).await;
+            });
+        }
+    }
 }
 
 /// Multiplexes multiple isolated `BrowserContext`s and `Page`s over one `chromium_headless_shell` pipe.
@@ -233,8 +303,11 @@ pub struct CdpBrowserMux {
     context_to_pages: Mutex<HashMap<String, Vec<u64>>>,
     exec_contexts: Mutex<HashMap<ContextIdentityKey, ContextOrigin>>,
     warm_pool: Mutex<VecDeque<WarmEntry>>,
-    active_shared_gen: tokio::sync::Mutex<Option<Arc<SharedContextGen>>>,
-    shared_generations: Mutex<HashMap<String, Arc<SharedContextGen>>>,
+    warm_notify: Notify,
+    slot_semaphore: Arc<Semaphore>,
+    created_semaphore: Arc<Semaphore>,
+    active_permits: Mutex<HashMap<String, OwnedSemaphorePermit>>,
+    created_permits: Mutex<HashMap<String, OwnedSemaphorePermit>>,
     renderer_limit: usize,
     warm_target: usize,
     replenishing: AtomicBool,
@@ -257,7 +330,7 @@ impl CdpBrowserMux {
         let transport = CdpPipeTransport::spawn(&bin, &args, Arc::clone(&browser_epoch), ev_tx)?;
 
         let mux = Arc::new(Self {
-            conn_id: 1,
+            conn_id: NEXT_MUX_CONN_ID.fetch_add(1, Ordering::Relaxed),
             browser_epoch,
             draining_unhealthy: AtomicBool::new(false),
             transport,
@@ -272,10 +345,13 @@ impl CdpBrowserMux {
             context_to_pages: Mutex::new(HashMap::new()),
             exec_contexts: Mutex::new(HashMap::new()),
             warm_pool: Mutex::new(VecDeque::new()),
-            active_shared_gen: tokio::sync::Mutex::new(None),
-            shared_generations: Mutex::new(HashMap::new()),
+            warm_notify: Notify::new(),
+            slot_semaphore: Arc::new(Semaphore::new(renderer_limit.max(1))),
+            created_semaphore: Arc::new(Semaphore::new(renderer_limit.max(1))),
+            active_permits: Mutex::new(HashMap::new()),
+            created_permits: Mutex::new(HashMap::new()),
             renderer_limit: renderer_limit.max(1),
-            warm_target,
+            warm_target: warm_target.min(renderer_limit.max(1)),
             replenishing: AtomicBool::new(false),
         });
 
@@ -288,8 +364,38 @@ impl CdpBrowserMux {
         Ok(mux)
     }
 
+    pub fn conn_id(&self) -> u64 {
+        self.conn_id
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.browser_epoch.load(Ordering::Acquire)
+    }
+
     pub fn is_healthy(&self) -> bool {
         !self.transport.is_closed() && !self.draining_unhealthy.load(Ordering::Acquire)
+    }
+
+    fn get_page(&self, page_id: u64) -> Option<Arc<Mutex<PageState>>> {
+        self.pages.lock().get(&page_id).cloned()
+    }
+
+    fn lookup_session_page(&self, sid: &str) -> Option<u64> {
+        self.session_to_page.lock().get(sid).copied()
+    }
+
+    fn notify_page(&self, page_id: u64) {
+        let n = { self.page_notifies.lock().get(&page_id).cloned() };
+        if let Some(n) = n {
+            n.notify_waiters();
+        }
+    }
+
+    fn notify_wake(&self, page_id: u64) {
+        let n = { self.wake_notifies.lock().get(&page_id).cloned() };
+        if let Some(n) = n {
+            n.notify_waiters();
+        }
     }
 
     pub fn child_pid(&self) -> Option<u32> {
@@ -299,10 +405,16 @@ impl CdpBrowserMux {
     pub fn shutdown(&self) {
         self.pages.lock().clear();
         self.warm_pool.lock().clear();
+        self.active_permits.lock().clear();
+        self.created_permits.lock().clear();
+        self.warm_notify.notify_waiters();
         self.transport.shutdown();
     }
 
-    async fn create_raw_context_and_page(&self) -> Result<WarmEntry, CdpError> {
+    async fn create_raw_context_and_page(
+        &self,
+        created_permit: OwnedSemaphorePermit,
+    ) -> Result<WarmEntry, CdpError> {
         let ctx_res = self
             .transport
             .send_command(
@@ -318,7 +430,26 @@ impl CdpBrowserMux {
             .ok_or_else(|| CdpError::InvalidInput("missing browserContextId".into()))?
             .to_string();
 
-        let page_id = self.create_page_in_context(&browser_context_id).await?;
+        let page_id = match self.create_page_in_context(&browser_context_id).await {
+            Ok(pid) => pid,
+            Err(e) => {
+                let _ = self
+                    .transport
+                    .send_command(
+                        None,
+                        "Target.disposeBrowserContext",
+                        json!({ "browserContextId": browser_context_id }),
+                        Some(DISPOSE_ACK_TIMEOUT),
+                    )
+                    .await;
+                drop(created_permit);
+                self.warm_notify.notify_waiters();
+                return Err(e);
+            }
+        };
+        self.created_permits
+            .lock()
+            .insert(browser_context_id.clone(), created_permit);
         Ok(WarmEntry {
             browser_context_id,
             page_id,
@@ -354,21 +485,20 @@ impl CdpBrowserMux {
             .ok_or_else(|| CdpError::InvalidInput("missing targetId".into()))?
             .to_string();
 
-        // Check if auto-attach already attached it, else attach explicitly.
         let session_id = {
             let existing = self
-                .pages
-                .lock()
-                .get(&page_id)
+                .get_page(page_id)
                 .map(|p| p.lock().main_session_id.clone());
             if let Some(sid) = existing
                 && !sid.is_empty()
             {
                 sid
             } else {
-                self.target_to_page
-                    .lock()
-                    .insert(target_id.clone(), page_id);
+                {
+                    self.target_to_page
+                        .lock()
+                        .insert(target_id.clone(), page_id);
+                }
                 let attach_res = self
                     .transport
                     .send_command(
@@ -394,7 +524,10 @@ impl CdpBrowserMux {
             main_session_id: session_id.clone(),
             main_frame_id: target_id.clone(),
             sessions: HashSet::from([session_id.clone()]),
+            initialized_sessions: HashSet::new(),
             isolated_contexts: HashMap::new(),
+            injected_iso_contexts: HashSet::new(),
+            manual_iso_creations_inflight: 0,
             main_contexts: HashMap::new(),
             current_url: "about:blank".to_string(),
             viewport_size: (1280, 720),
@@ -410,17 +543,22 @@ impl CdpBrowserMux {
             http_credentials: None,
             auth_attempted: HashSet::new(),
             init_scripts: Vec::new(),
-            dom_content_loaded_seq: 0,
-            load_seq: 0,
+            dom_content_loaded_seq: 1,
+            load_seq: 1,
             within_doc_nav_seq: 0,
+            dcl_loaders: HashSet::new(),
+            load_loaders: HashSet::new(),
+            active_hop_by_cdp_id: HashMap::new(),
             inflight_requests: HashSet::new(),
             last_network_activity: Instant::now(),
             next_event_seq: 1,
             events: VecDeque::with_capacity(64),
             network_tracks: HashMap::new(),
+            completed_track_order: VecDeque::new(),
             fulfilled_bodies: HashMap::new(),
             paused_requests: HashMap::new(),
             next_pause_id: 1,
+            pending_blank_reset: false,
             recycle_count: 0,
             crashed: false,
             closed: false,
@@ -436,19 +574,20 @@ impl CdpBrowserMux {
             .or_default()
             .push(page_id);
 
-        self.initialize_target_session(&session_id, "page", Some(&target_id), Some(page_id))
+        self.initialize_target_session(&session_id, "page", Some(&target_id), Some(page_id), false)
             .await;
         Ok(page_id)
     }
 
     /// Initializes an attached CDP target strictly by `target_type` (`docs/03` §1.2),
-    /// ALWAYS calling `Runtime.runIfWaitingForDebugger` before returning so no target hangs.
+    /// calling `Runtime.runIfWaitingForDebugger` whenever `waiting_for_debugger` is set so no target hangs.
     async fn initialize_target_session(
         &self,
         session_id: &str,
         target_type: &str,
         frame_or_target_id: Option<&str>,
         owner_page_id: Option<u64>,
+        waiting_for_debugger: bool,
     ) {
         let timeout = Some(Duration::from_secs(5));
         match target_type {
@@ -475,8 +614,8 @@ impl CdpBrowserMux {
                     Some(session_id),
                     "Network.enable",
                     json!({
-                        "maxTotalBufferSize": 32_000_000,
-                        "maxResourceBufferSize": 16_000_000,
+                        "maxTotalBufferSize": 100_000_000,
+                        "maxResourceBufferSize": 50_000_000,
                     }),
                     timeout,
                 );
@@ -499,48 +638,54 @@ impl CdpBrowserMux {
                     }),
                     timeout,
                 );
-                let _ = tokio::join!(f_page, f_life, f_rt, f_net, f_bind, f_auto);
-
-                if target_type == "page" {
-                    let f_vp = self.transport.send_command(
-                        Some(session_id),
-                        "Emulation.setDeviceMetricsOverride",
-                        json!({
-                            "width": 1280,
-                            "height": 720,
-                            "deviceScaleFactor": 1.0,
-                            "mobile": false,
-                        }),
-                        timeout,
-                    );
-                    let f_focus = self.transport.send_command(
-                        Some(session_id),
-                        "Emulation.setFocusEmulationEnabled",
-                        json!({ "enabled": true }),
-                        timeout,
-                    );
-                    let _ = tokio::join!(f_vp, f_focus);
-                }
-
-                if !self.microkernel_source.is_empty() {
-                    let _ = self
-                        .transport
-                        .send_command(
+                let f_vp = async {
+                    if target_type == "page" {
+                        let a = self.transport.send_command(
                             Some(session_id),
-                            "Page.addScriptToEvaluateOnNewDocument",
+                            "Emulation.setDeviceMetricsOverride",
                             json!({
-                                "source": self.microkernel_source,
-                                "worldName": ISOLATED_WORLD_NAME,
-                                "runImmediately": target_type == "iframe",
+                                "width": 1280,
+                                "height": 720,
+                                "deviceScaleFactor": 1.0,
+                                "mobile": false,
                             }),
                             timeout,
-                        )
-                        .await;
-                }
+                        );
+                        let b = self.transport.send_command(
+                            Some(session_id),
+                            "Emulation.setFocusEmulationEnabled",
+                            json!({ "enabled": true }),
+                            timeout,
+                        );
+                        let _ = tokio::join!(a, b);
+                    }
+                };
+                let f_mk = async {
+                    if !self.microkernel_source.is_empty() {
+                        let _ = self
+                            .transport
+                            .send_command(
+                                Some(session_id),
+                                "Page.addScriptToEvaluateOnNewDocument",
+                                json!({
+                                    "source": self.microkernel_source,
+                                    "worldName": ISOLATED_WORLD_NAME,
+                                }),
+                                timeout,
+                            )
+                            .await;
+                        if let Some(pid) = owner_page_id
+                            && let Some(p) = self.get_page(pid)
+                        {
+                            p.lock().initialized_sessions.insert(session_id.to_string());
+                        }
+                    }
+                };
+                let _ = tokio::join!(f_page, f_life, f_rt, f_net, f_bind, f_auto, f_vp, f_mk);
 
                 // Inherit Page-scoped route interception and user init scripts if already set.
                 let (route_enabled, init_scripts) = owner_page_id
-                    .and_then(|pid| self.pages.lock().get(&pid).cloned())
+                    .and_then(|pid| self.get_page(pid))
                     .map(|p| {
                         let g = p.lock();
                         (g.route_enabled, g.init_scripts.clone())
@@ -560,24 +705,19 @@ impl CdpBrowserMux {
                 }
 
                 if route_enabled {
-                    let _ = self
-                        .transport
-                        .send_command(
-                            Some(session_id),
-                            "Network.setCacheDisabled",
-                            json!({ "cacheDisabled": true }),
-                            timeout,
-                        )
-                        .await;
-                    let _ = self
-                        .transport
-                        .send_command(
-                            Some(session_id),
-                            "Fetch.enable",
-                            json!({ "handleAuthRequests": true }),
-                            timeout,
-                        )
-                        .await;
+                    let f_cache = self.transport.send_command(
+                        Some(session_id),
+                        "Network.setCacheDisabled",
+                        json!({ "cacheDisabled": true }),
+                        timeout,
+                    );
+                    let f_fetch = self.transport.send_command(
+                        Some(session_id),
+                        "Fetch.enable",
+                        json!({ "handleAuthRequests": true }),
+                        timeout,
+                    );
+                    let _ = tokio::join!(f_cache, f_fetch);
                 }
 
                 // Eagerly activate isolated world on OOPIF attachment; top-level `about:blank`
@@ -587,15 +727,18 @@ impl CdpBrowserMux {
                     && !self.microkernel_source.is_empty()
                 {
                     let has_iso = owner_page_id
-                        .and_then(|pid| self.pages.lock().get(&pid).cloned())
+                        .and_then(|pid| self.get_page(pid))
                         .map(|p| {
                             p.lock()
                                 .isolated_contexts
                                 .contains_key(&(session_id.to_string(), fid.to_string()))
                         })
                         .unwrap_or(false);
-                    if !has_iso
-                        && let Ok(world) = self
+                    if !has_iso {
+                        let _iso_guard = owner_page_id
+                            .and_then(|pid| self.get_page(pid))
+                            .map(ManualIsoCreationGuard::enter);
+                        if let Ok(world) = self
                             .transport
                             .send_command(
                                 Some(session_id),
@@ -608,25 +751,32 @@ impl CdpBrowserMux {
                                 timeout,
                             )
                             .await
-                        && let Some(ctx_id) =
-                            world.get("executionContextId").and_then(Value::as_i64)
-                    {
-                        if let Some(pid) = owner_page_id {
-                            self.register_exec_context(session_id, ctx_id, pid, fid, true);
+                            && let Some(ctx_id) =
+                                world.get("executionContextId").and_then(Value::as_i64)
+                        {
+                            drop(_iso_guard);
+                            if let Some(pid) = owner_page_id {
+                                self.register_exec_context(session_id, ctx_id, pid, fid, true);
+                                if let Some(p) = self.get_page(pid) {
+                                    p.lock()
+                                        .injected_iso_contexts
+                                        .insert((session_id.to_string(), ctx_id));
+                                }
+                            }
+                            let _ = self
+                                .transport
+                                .send_command(
+                                    Some(session_id),
+                                    "Runtime.evaluate",
+                                    json!({
+                                        "contextId": ctx_id,
+                                        "expression": self.microkernel_source,
+                                        "returnByValue": true,
+                                    }),
+                                    timeout,
+                                )
+                                .await;
                         }
-                        let _ = self
-                            .transport
-                            .send_command(
-                                Some(session_id),
-                                "Runtime.evaluate",
-                                json!({
-                                    "contextId": ctx_id,
-                                    "expression": self.microkernel_source,
-                                    "returnByValue": true,
-                                }),
-                                timeout,
-                            )
-                            .await;
                     }
                 }
             }
@@ -671,15 +821,17 @@ impl CdpBrowserMux {
             _ => {}
         }
 
-        let _ = self
-            .transport
-            .send_command(
-                Some(session_id),
-                "Runtime.runIfWaitingForDebugger",
-                json!({}),
-                timeout,
-            )
-            .await;
+        if waiting_for_debugger {
+            let _ = self
+                .transport
+                .send_command(
+                    Some(session_id),
+                    "Runtime.runIfWaitingForDebugger",
+                    json!({}),
+                    timeout,
+                )
+                .await;
+        }
     }
 
     fn register_exec_context(
@@ -704,11 +856,17 @@ impl CdpBrowserMux {
                 is_isolated,
             },
         );
-        if let Some(page) = self.pages.lock().get(&page_id).cloned() {
+        if let Some(page) = self.get_page(page_id) {
             let mut g = page.lock();
             if is_isolated {
                 g.isolated_contexts
                     .insert((session_id.to_string(), frame_id.to_string()), context_id);
+                if g.initialized_sessions.contains(session_id)
+                    && g.manual_iso_creations_inflight == 0
+                {
+                    g.injected_iso_contexts
+                        .insert((session_id.to_string(), context_id));
+                }
             } else {
                 g.main_contexts
                     .insert((session_id.to_string(), frame_id.to_string()), context_id);
@@ -728,13 +886,17 @@ impl CdpBrowserMux {
             return;
         }
         while self.is_healthy() {
-            let current = self.warm_pool.lock().len();
-            if current >= self.warm_target {
+            let warm_len = self.warm_pool.lock().len();
+            if warm_len >= self.warm_target {
                 break;
             }
-            match self.create_raw_context_and_page().await {
+            let Ok(created_permit) = Arc::clone(&self.created_semaphore).try_acquire_owned() else {
+                break;
+            };
+            match self.create_raw_context_and_page(created_permit).await {
                 Ok(entry) => {
                     self.warm_pool.lock().push_back(entry);
+                    self.warm_notify.notify_one();
                 }
                 Err(_) => break,
             }
@@ -742,98 +904,61 @@ impl CdpBrowserMux {
         self.replenishing.store(false, Ordering::Release);
     }
 
+    /// Leases a genuinely isolated `BrowserContext` per test attempt (`docs/03` §2.1 & `P0-01`).
+    /// Strictly enforces `N_creating + N_warm_ready + N_leased + N_disposing <= S_hard_cap`
+    /// via `created_semaphore` + `slot_semaphore` and cancellation-safe `LeaseRollbackGuard` (`P1-05`).
     pub async fn lease_context(
         self: &Arc<Self>,
         opts: ContextLeaseOptions,
     ) -> Result<(String, u64), CdpError> {
-        let can_share = opts.shared_pool
-            && !opts.is_mobile
-            && !opts.has_touch
-            && !opts.offline
-            && opts.extra_http_headers.is_none()
-            && opts.http_credentials.is_none();
-
-        let entry = if can_share {
-            let sgen = {
-                let mut guard = self.active_shared_gen.lock().await;
-                let existing_valid = guard
-                    .as_ref()
-                    .filter(|g| {
-                        !g.retired.load(Ordering::Acquire) && !g.disposed.load(Ordering::Acquire)
-                    })
-                    .cloned();
-                match existing_valid {
-                    Some(g) => {
-                        g.active_leases.fetch_add(1, Ordering::AcqRel);
-                        g
-                    }
-                    None => {
-                        let ctx_res = self
-                            .transport
-                            .send_command(
-                                None,
-                                "Target.createBrowserContext",
-                                json!({ "disposeOnDetach": true }),
-                                Some(Duration::from_secs(5)),
-                            )
-                            .await?;
-                        let id = ctx_res
-                            .get("browserContextId")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| {
-                                CdpError::InvalidInput("missing browserContextId".into())
-                            })?
-                            .to_string();
-                        let fresh = Arc::new(SharedContextGen {
-                            browser_context_id: id.clone(),
-                            active_leases: AtomicU64::new(1),
-                            bytes_loaded: AtomicU64::new(0),
-                            nav_count: AtomicU64::new(0),
-                            idle_pages: Mutex::new(VecDeque::new()),
-                            retired: AtomicBool::new(false),
-                            disposed: AtomicBool::new(false),
-                        });
-                        self.shared_generations
-                            .lock()
-                            .insert(id, Arc::clone(&fresh));
-                        *guard = Some(Arc::clone(&fresh));
-                        fresh
-                    }
-                }
-            };
-
-            let reused_pid = { sgen.idle_pages.lock().pop_front() };
-            let page_id = match reused_pid {
-                Some(pid) if self.pages.lock().contains_key(&pid) => pid,
-                _ => match self.create_page_in_context(&sgen.browser_context_id).await {
-                    Ok(pid) => pid,
-                    Err(e) => {
-                        sgen.active_leases.fetch_sub(1, Ordering::AcqRel);
-                        return Err(e);
-                    }
-                },
-            };
-            WarmEntry {
-                browser_context_id: sgen.browser_context_id.clone(),
-                page_id,
+        let permit = Arc::clone(&self.slot_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| CdpError::ConnectionClosed)?;
+        let acquire_deadline = Instant::now() + Duration::from_secs(15);
+        let entry = loop {
+            if !self.is_healthy() {
+                return Err(CdpError::ConnectionClosed);
             }
-        } else {
-            let popped = { self.warm_pool.lock().pop_front() };
-            let w = match popped {
-                Some(w) => w,
-                None => self.create_raw_context_and_page().await?,
-            };
-            let mux_bg = Arc::clone(self);
-            tokio::spawn(async move {
-                mux_bg.replenish_warm_pool().await;
-            });
-            w
+            let notified = self.warm_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(w) = { self.warm_pool.lock().pop_front() } {
+                break w;
+            }
+            if let Ok(created_permit) = Arc::clone(&self.created_semaphore).try_acquire_owned() {
+                break self.create_raw_context_and_page(created_permit).await?;
+            }
+            let now = Instant::now();
+            if now >= acquire_deadline {
+                return Err(CdpError::CommandTimeout {
+                    method: "lease_context(S_hard_cap)".into(),
+                    timeout_ms: 15_000,
+                });
+            }
+            let _ = tokio::time::timeout(acquire_deadline - now, notified).await;
         };
+        self.active_permits
+            .lock()
+            .insert(entry.browser_context_id.clone(), permit);
+        let mut rollback = LeaseRollbackGuard {
+            mux: Arc::clone(self),
+            ctx_id: Some(entry.browser_context_id.clone()),
+        };
+
+        let mux_bg = Arc::clone(self);
+        tokio::spawn(async move {
+            mux_bg.replenish_warm_pool().await;
+        });
 
         let sid = self.main_session_id(entry.page_id)?;
         let timeout = Some(Duration::from_secs(5));
+        let vw = opts.viewport_width.unwrap_or(1280);
+        let vh = opts.viewport_height.unwrap_or(720);
+        let dsf = opts.device_scale_factor.unwrap_or(1.0);
 
-        if let Some(page) = self.pages.lock().get(&entry.page_id).cloned() {
+        let (needs_vp, needs_ua, needs_tz) = if let Some(page) = self.get_page(entry.page_id) {
             let mut g = page.lock();
             g.has_touch = opts.has_touch;
             g.http_credentials = opts.http_credentials.clone();
@@ -843,24 +968,24 @@ impl CdpBrowserMux {
             if opts.offline {
                 g.offline_dirty = true;
             }
-        }
+            let vp_changed =
+                g.viewport_size != (vw, vh) || (dsf - 1.0).abs() > f64::EPSILON || opts.is_mobile;
+            g.viewport_size = (vw, vh);
 
-        let vw = opts.viewport_width.unwrap_or(1280);
-        let vh = opts.viewport_height.unwrap_or(720);
-        let dsf = opts.device_scale_factor.unwrap_or(1.0);
-        let needs_vp = self
-            .pages
-            .lock()
-            .get(&entry.page_id)
-            .map(|p| {
-                let mut g = p.lock();
-                let changed = g.viewport_size != (vw, vh)
-                    || (dsf - 1.0).abs() > f64::EPSILON
-                    || opts.is_mobile;
-                g.viewport_size = (vw, vh);
-                changed
-            })
-            .unwrap_or(true);
+            let ua_changed = g.last_user_agent != opts.user_agent;
+            if ua_changed {
+                g.last_user_agent = opts.user_agent.clone();
+            }
+
+            let tz_changed = g.last_timezone_id != opts.timezone_id;
+            if tz_changed {
+                g.last_timezone_id = opts.timezone_id.clone();
+            }
+            (vp_changed, ua_changed, tz_changed)
+        } else {
+            (true, opts.user_agent.is_some(), opts.timezone_id.is_some())
+        };
+
         if needs_vp {
             self.transport
                 .send_command(
@@ -888,20 +1013,6 @@ impl CdpBrowserMux {
                 .await?;
         }
 
-        let needs_ua = self
-            .pages
-            .lock()
-            .get(&entry.page_id)
-            .map(|p| {
-                let mut g = p.lock();
-                if g.last_user_agent != opts.user_agent {
-                    g.last_user_agent = opts.user_agent.clone();
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(opts.user_agent.is_some());
         if needs_ua {
             let ua_str = opts.user_agent.as_deref().unwrap_or("");
             self.transport
@@ -914,31 +1025,16 @@ impl CdpBrowserMux {
                 .await?;
         }
 
-        let needs_tz = self
-            .pages
-            .lock()
-            .get(&entry.page_id)
-            .map(|p| {
-                let mut g = p.lock();
-                if g.last_timezone_id != opts.timezone_id {
-                    g.last_timezone_id = opts.timezone_id.clone();
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(opts.timezone_id.is_some());
         if needs_tz {
             let tz_str = opts.timezone_id.as_deref().unwrap_or("");
-            let _ = self
-                .transport
+            self.transport
                 .send_command(
                     Some(&sid),
                     "Emulation.setTimezoneOverride",
                     json!({ "timezoneId": tz_str }),
                     timeout,
                 )
-                .await;
+                .await?;
         }
 
         if let Some(ref hdrs) = opts.extra_http_headers {
@@ -956,309 +1052,76 @@ impl CdpBrowserMux {
             self.set_offline(entry.page_id, true).await?;
         }
 
+        rollback.disarm();
         Ok((entry.browser_context_id, entry.page_id))
     }
 
-    pub async fn release_leased_slot(
-        &self,
-        page_id: u64,
-        browser_context_id: &str,
-    ) -> Result<(), CdpError> {
-        let shared_gen = {
-            self.shared_generations
-                .lock()
-                .get(browser_context_id)
-                .cloned()
-        };
-        let Some(sgen) = shared_gen else {
-            return self.release_context(browser_context_id).await;
-        };
-
-        let is_retired = sgen.retired.load(Ordering::Acquire);
-        if is_retired {
-            let mut active_guard = self.active_shared_gen.lock().await;
-            if active_guard
-                .as_ref()
-                .is_some_and(|cur| cur.browser_context_id == sgen.browser_context_id)
-            {
-                *active_guard = None;
-            }
-        }
-
-        let page_opt = { self.pages.lock().get(&page_id).cloned() };
-        if !is_retired && let Some(page_arc) = page_opt {
-            let candidate = {
-                let mut g = page_arc.lock();
-                g.paused_requests.clear();
-                g.visited_origins.clear();
-                let heavy = g.bytes_loaded >= SHARED_TAB_MAX_BYTES;
-                g.bytes_loaded = 0;
-                let clean = self.is_healthy()
-                    && !g.crashed
-                    && !heavy
-                    && !g.has_touch
-                    && g.init_scripts.is_empty()
-                    && g.sessions.len() == 1;
-                if clean {
-                    g.recycle_count += 1;
-                    let do_gc = g.recycle_count.is_multiple_of(4);
-                    let hdr_dirty = std::mem::replace(&mut g.extra_headers_dirty, false);
-                    let media_dirty = std::mem::replace(&mut g.media_dirty, false);
-                    let off_dirty = std::mem::replace(&mut g.offline_dirty, false);
-                    Some((
-                        g.main_session_id.clone(),
-                        g.route_enabled,
-                        do_gc,
-                        hdr_dirty,
-                        media_dirty,
-                        off_dirty,
-                        g.current_url.clone(),
-                    ))
-                } else {
-                    None
-                }
-            };
-
-            if let Some((sid, was_routed, do_gc, hdr_dirty, media_dirty, off_dirty, was_url)) =
-                candidate
-            {
-                let scrub_timeout = Some(Duration::from_secs(2));
-                if hdr_dirty {
-                    let _ = self
-                        .transport
-                        .send_command(
-                            Some(&sid),
-                            "Network.setExtraHTTPHeaders",
-                            json!({ "headers": {} }),
-                            scrub_timeout,
-                        )
-                        .await;
-                }
-                if media_dirty {
-                    let _ = self
-                        .transport
-                        .send_command(
-                            Some(&sid),
-                            "Emulation.setEmulatedMedia",
-                            json!({ "features": [] }),
-                            scrub_timeout,
-                        )
-                        .await;
-                }
-                if off_dirty {
-                    let _ = self.set_offline(page_id, false).await;
-                }
-                if was_routed {
-                    let f_fetch = self.transport.send_command(
-                        Some(&sid),
-                        "Fetch.disable",
-                        json!({}),
-                        scrub_timeout,
-                    );
-                    let f_cache = self.transport.send_command(
-                        Some(&sid),
-                        "Network.setCacheDisabled",
-                        json!({ "cacheDisabled": false }),
-                        scrub_timeout,
-                    );
-                    let _ = tokio::join!(f_fetch, f_cache);
-                }
-
-                let nav_ok = if was_url != "about:blank" {
-                    let ok = self
-                        .goto(page_id, "about:blank", "load", Duration::from_secs(3))
-                        .await
-                        .is_ok();
-                    if ok {
-                        let f_reset = self.transport.send_command(
-                            Some(&sid),
-                            "Page.resetNavigationHistory",
-                            json!({}),
-                            scrub_timeout,
-                        );
-                        if do_gc {
-                            let f_gc = self.transport.send_command(
-                                Some(&sid),
-                                "HeapProfiler.collectGarbage",
-                                json!({}),
-                                scrub_timeout,
-                            );
-                            let _ = tokio::join!(f_reset, f_gc);
-                        } else {
-                            let _ = f_reset.await;
-                        }
-                    }
-                    ok
-                } else {
-                    true
-                };
-
-                if nav_ok {
-                    {
-                        let mut g = page_arc.lock();
-                        g.closed = false;
-                        g.route_enabled = false;
-                        g.current_url = "about:blank".to_string();
-                        g.inflight_requests.clear();
-                        g.network_tracks.clear();
-                        g.fulfilled_bodies.clear();
-                        g.events.clear();
-                    }
-                    // Re-verify generation was not retired while scrubbing!
-                    if !sgen.retired.load(Ordering::Acquire) {
-                        sgen.idle_pages.lock().push_back(page_id);
-                        sgen.active_leases.fetch_sub(1, Ordering::AcqRel);
-                        return Ok(());
-                    }
-                    let mut active_guard = self.active_shared_gen.lock().await;
-                    if active_guard
-                        .as_ref()
-                        .is_some_and(|cur| cur.browser_context_id == sgen.browser_context_id)
-                    {
-                        *active_guard = None;
-                    }
-                }
-            }
-        }
-
-        // Either tab is dirty/heavy OR shared generation is retired: close tab or dispose retired context!
-        let prev_active = sgen.active_leases.fetch_sub(1, Ordering::AcqRel);
-        if sgen.retired.load(Ordering::Acquire) && prev_active <= 1 {
-            if !sgen.disposed.swap(true, Ordering::AcqRel) {
-                self.shared_generations.lock().remove(browser_context_id);
-                sgen.idle_pages.lock().clear();
-                return self.dispose_context_now(browser_context_id).await;
-            }
-            return Ok(());
-        }
-
-        self.close_single_page(page_id, browser_context_id).await;
-        Ok(())
-    }
-
-    async fn close_single_page(&self, page_id: u64, browser_context_id: &str) {
-        let target_id = if let Some(removed_page) = self.pages.lock().remove(&page_id) {
-            let mut g = removed_page.lock();
-            g.closed = true;
-            g.paused_requests.clear();
-            let tid = g.main_frame_id.clone();
-            let sessions: Vec<String> = g.sessions.iter().cloned().collect();
-            drop(g);
-            let mut s2p = self.session_to_page.lock();
-            for s in sessions {
-                s2p.remove(&s);
-            }
-            Some(tid)
-        } else {
-            None
-        };
-        if let Some(ref tid) = target_id {
-            self.target_to_page.lock().remove(tid);
-        }
-        if let Some(list) = self.context_to_pages.lock().get_mut(browser_context_id) {
-            list.retain(|&p| p != page_id);
-        }
-        if let Some(n) = self.page_notifies.lock().remove(&page_id) {
-            n.notify_waiters();
-        }
-        if let Some(n) = self.wake_notifies.lock().remove(&page_id) {
-            n.notify_waiters();
-        }
-        if let Some(tid) = target_id {
-            let _ = self
-                .transport
-                .send_command(
-                    None,
-                    "Target.closeTarget",
-                    json!({ "targetId": tid }),
-                    Some(Duration::from_secs(2)),
-                )
-                .await;
-        }
-    }
-
-    async fn dispose_context_now(&self, browser_context_id: &str) -> Result<(), CdpError> {
-        let page_ids = self
-            .context_to_pages
-            .lock()
-            .remove(browser_context_id)
-            .unwrap_or_default();
-        for pid in page_ids {
-            if let Some(page) = self.pages.lock().remove(&pid) {
-                let mut g = page.lock();
-                g.closed = true;
-                g.paused_requests.clear();
-                self.target_to_page.lock().remove(&g.main_frame_id);
-                let sessions: Vec<String> = g.sessions.iter().cloned().collect();
-                drop(g);
-                let mut s2p = self.session_to_page.lock();
-                for s in sessions {
-                    s2p.remove(&s);
-                }
-            }
-            if let Some(n) = self.page_notifies.lock().remove(&pid) {
-                n.notify_waiters();
-            }
-            if let Some(n) = self.wake_notifies.lock().remove(&pid) {
-                n.notify_waiters();
-            }
-        }
-
-        let res = self
-            .transport
-            .send_command(
-                None,
-                "Target.disposeBrowserContext",
-                json!({ "browserContextId": browser_context_id }),
-                Some(DISPOSE_ACK_TIMEOUT),
-            )
-            .await;
-
-        if matches!(res, Err(CdpError::CommandTimeout { .. })) {
-            self.draining_unhealthy.store(true, Ordering::Release);
-        }
-        res.map(|_| ())
-    }
-
-    /// Releases or recycles an isolated `BrowserContext` with full storage/cookie scrub and 3s ACK breaker (`docs/03` §2.1).
+    /// Releases or recycles an isolated `BrowserContext` with verified origin-storage & cookie scrub
+    /// (falling back to `Target.disposeBrowserContext` whenever cleanup cannot be 100% verified)
+    /// and a 3s ACK circuit breaker (`docs/03` §2.1, `P0-01`).
     pub async fn release_context(&self, browser_context_id: &str) -> Result<(), CdpError> {
-        let page_ids = self
-            .context_to_pages
-            .lock()
-            .remove(browser_context_id)
-            .unwrap_or_default();
+        let page_ids = {
+            self.context_to_pages
+                .lock()
+                .remove(browser_context_id)
+                .unwrap_or_default()
+        };
 
         let max_pool = self.renderer_limit.max(self.warm_target);
+        let pool_len = { self.warm_pool.lock().len() };
 
-        if self.is_healthy() && page_ids.len() == 1 && self.warm_pool.lock().len() < max_pool {
+        if self.is_healthy() && page_ids.len() == 1 && pool_len < max_pool {
             let pid = page_ids[0];
-            let fast_candidate = self.pages.lock().get(&pid).cloned().and_then(|page| {
+            let fast_candidate = self.get_page(pid).and_then(|page| {
                 let mut g = page.lock();
+                let max_recycles = std::env::var("PLAYWEFT_RECYCLE_CAP")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(128);
                 if !g.crashed
-                    && g.bytes_loaded < 1_500_000
-                    && g.recycle_count < 32
+                    && !g.closed
+                    && g.bytes_loaded < FAST_RECYCLE_MAX_BYTES
+                    && g.recycle_count < max_recycles
                     && g.init_scripts.is_empty()
                     && !g.has_touch
                     && g.http_credentials.is_none()
                     && g.auth_attempted.is_empty()
                     && g.sessions.len() == 1
+                    && g.visited_origins.len() <= 1
                 {
                     g.recycle_count += 1;
+                    let do_gc = g.recycle_count.is_multiple_of(24);
+                    let use_iso_clean = g
+                        .isolated_contexts
+                        .contains_key(&(g.main_session_id.clone(), g.main_frame_id.clone()));
                     g.paused_requests.clear();
                     let origins: Vec<String> = g.visited_origins.drain().collect();
                     let hdr_dirty = std::mem::replace(&mut g.extra_headers_dirty, false);
                     let media_dirty = std::mem::replace(&mut g.media_dirty, false);
                     let off_dirty = std::mem::replace(&mut g.offline_dirty, false);
-                    Some((
-                        page.clone(),
-                        g.main_session_id.clone(),
-                        g.route_enabled,
-                        hdr_dirty,
-                        media_dirty,
-                        off_dirty,
-                        g.current_url.clone(),
-                        origins,
-                    ))
+                    let sid = g.main_session_id.clone();
+                    let was_routed = g.route_enabled;
+                    let was_url = g.current_url.clone();
+                    drop(g);
+                    if origins.len() == 1
+                        && extract_http_origin(&was_url).as_deref()
+                            != origins.first().map(String::as_str)
+                    {
+                        None
+                    } else {
+                        Some((
+                            page,
+                            sid,
+                            was_routed,
+                            do_gc,
+                            use_iso_clean,
+                            hdr_dirty,
+                            media_dirty,
+                            off_dirty,
+                            was_url,
+                            origins,
+                        ))
+                    }
                 } else {
                     None
                 }
@@ -1268,6 +1131,8 @@ impl CdpBrowserMux {
                 page_arc,
                 sid,
                 was_routed,
+                do_gc,
+                use_iso_clean,
                 hdr_dirty,
                 media_dirty,
                 off_dirty,
@@ -1276,128 +1141,222 @@ impl CdpBrowserMux {
             )) = fast_candidate
             {
                 let scrub_timeout = Some(Duration::from_secs(2));
-                let _ = self
-                    .transport
-                    .send_command(
-                        None,
-                        "Storage.clearCookies",
-                        json!({ "browserContextId": browser_context_id }),
-                        scrub_timeout,
-                    )
-                    .await;
-
-                if hdr_dirty {
-                    let _ = self
-                        .transport
-                        .send_command(
+                let f_cookies = self.transport.send_command(
+                    None,
+                    "Storage.clearCookies",
+                    json!({ "browserContextId": browser_context_id }),
+                    scrub_timeout,
+                );
+                let f_con = self.transport.send_command(
+                    Some(&sid),
+                    "Runtime.discardConsoleEntries",
+                    json!({}),
+                    scrub_timeout,
+                );
+                let f_hdr = async {
+                    if hdr_dirty {
+                        self.transport
+                            .send_command(
+                                Some(&sid),
+                                "Network.setExtraHTTPHeaders",
+                                json!({ "headers": {} }),
+                                scrub_timeout,
+                            )
+                            .await
+                            .is_ok()
+                    } else {
+                        true
+                    }
+                };
+                let f_med = async {
+                    if media_dirty {
+                        self.transport
+                            .send_command(
+                                Some(&sid),
+                                "Emulation.setEmulatedMedia",
+                                json!({ "features": [] }),
+                                scrub_timeout,
+                            )
+                            .await
+                            .is_ok()
+                    } else {
+                        true
+                    }
+                };
+                let f_off = async {
+                    if off_dirty {
+                        self.set_offline(pid, false).await.is_ok()
+                    } else {
+                        true
+                    }
+                };
+                let f_route = async {
+                    if was_routed {
+                        let a = self.transport.send_command(
                             Some(&sid),
-                            "Network.setExtraHTTPHeaders",
-                            json!({ "headers": {} }),
-                            scrub_timeout,
-                        )
-                        .await;
-                }
-                if media_dirty {
-                    let _ = self
-                        .transport
-                        .send_command(
-                            Some(&sid),
-                            "Emulation.setEmulatedMedia",
-                            json!({ "features": [] }),
-                            scrub_timeout,
-                        )
-                        .await;
-                }
-                if off_dirty {
-                    let _ = self.set_offline(pid, false).await;
-                }
-
-                if was_routed {
-                    let f_fetch = self.transport.send_command(
-                        Some(&sid),
-                        "Fetch.disable",
-                        json!({}),
-                        scrub_timeout,
-                    );
-                    let f_cache = self.transport.send_command(
-                        Some(&sid),
-                        "Network.setCacheDisabled",
-                        json!({ "cacheDisabled": false }),
-                        scrub_timeout,
-                    );
-                    let _ = tokio::join!(f_fetch, f_cache);
-                }
-
-                for origin in &origins {
-                    let _ = self
-                        .transport
-                        .send_command(
-                            Some(&sid),
-                            "Storage.clearDataForOrigin",
-                            json!({ "origin": origin, "storageTypes": "all" }),
-                            scrub_timeout,
-                        )
-                        .await;
-                }
-
-                if was_url != "about:blank"
-                    && self
-                        .goto(pid, "about:blank", "load", Duration::from_secs(3))
-                        .await
-                        .is_err()
-                {
-                    // Fall through to full disposal if navigation failed
-                } else {
-                    let _ = self
-                        .transport
-                        .send_command(
-                            Some(&sid),
-                            "Page.resetNavigationHistory",
+                            "Fetch.disable",
                             json!({}),
                             scrub_timeout,
-                        )
-                        .await;
+                        );
+                        let b = self.transport.send_command(
+                            Some(&sid),
+                            "Network.setCacheDisabled",
+                            json!({ "cacheDisabled": false }),
+                            scrub_timeout,
+                        );
+                        let (r1, r2) = tokio::join!(a, b);
+                        r1.is_ok() && r2.is_ok()
+                    } else {
+                        true
+                    }
+                };
+                let f_origin = async {
+                    if let Some(origin) = origins.first() {
+                        let a = async {
+                            let Ok((_, ctx_opt)) = self
+                                .resolve_world_context(
+                                    pid,
+                                    None,
+                                    use_iso_clean,
+                                    Duration::from_secs(1),
+                                )
+                                .await
+                            else {
+                                return false;
+                            };
+                            let Some(cid) = ctx_opt else {
+                                return false;
+                            };
+                            self.transport
+                                .send_command(
+                                    Some(&sid),
+                                    "Runtime.callFunctionOn",
+                                    json!({
+                                        "executionContextId": cid,
+                                        "functionDeclaration": "function() { try { localStorage.clear(); sessionStorage.clear(); window.stop(); if (document.documentElement) document.documentElement.replaceChildren(); return true; } catch { return false; } }",
+                                        "returnByValue": true,
+                                    }),
+                                    Some(Duration::from_secs(1)),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool))
+                                .unwrap_or(false)
+                        };
+                        let b = self.transport.send_command(
+                            Some(&sid),
+                            "Storage.getUsageAndQuota",
+                            json!({ "origin": origin }),
+                            scrub_timeout,
+                        );
+                        let (ls_ok, r_quota) = tokio::join!(a, b);
+                        let quota_zero = r_quota
+                            .ok()
+                            .and_then(|v| v.get("usage").and_then(Value::as_f64))
+                            .is_some_and(|u| u == 0.0);
+                        if !ls_ok {
+                            false
+                        } else if !quota_zero {
+                            self.transport
+                                .send_command(
+                                    Some(&sid),
+                                    "Storage.clearDataForOrigin",
+                                    json!({
+                                        "origin": origin,
+                                        "storageTypes": "local_storage,indexeddb,service_workers,cache_storage,file_systems",
+                                    }),
+                                    scrub_timeout,
+                                )
+                                .await
+                                .is_ok()
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    }
+                };
+                let f_gc = async {
+                    if do_gc && was_url != "about:blank" {
+                        let _ = self
+                            .transport
+                            .send_command(
+                                Some(&sid),
+                                "Memory.forciblyPurgeJavaScriptMemory",
+                                json!({}),
+                                scrub_timeout,
+                            )
+                            .await;
+                    }
+                };
+
+                let (r_ck, _, ok_hdr, ok_med, ok_off, ok_rt, ok_orig, _) = tokio::join!(
+                    f_cookies, f_con, f_hdr, f_med, f_off, f_route, f_origin, f_gc
+                );
+                let scrub_verified = r_ck.is_ok() && ok_hdr && ok_med && ok_off && ok_rt && ok_orig;
+
+                if scrub_verified {
                     {
                         let mut g = page_arc.lock();
                         g.closed = false;
                         g.route_enabled = false;
+                        g.pending_blank_reset = was_url != "about:blank";
                         g.current_url = "about:blank".to_string();
+                        g.dcl_loaders.clear();
+                        g.load_loaders.clear();
+                        g.active_hop_by_cdp_id.clear();
                         g.inflight_requests.clear();
                         g.network_tracks.clear();
+                        g.completed_track_order.clear();
                         g.fulfilled_bodies.clear();
                         g.events.clear();
                     }
-                    self.context_to_pages
-                        .lock()
-                        .entry(browser_context_id.to_string())
-                        .or_default()
-                        .push(pid);
+                    {
+                        self.context_to_pages
+                            .lock()
+                            .entry(browser_context_id.to_string())
+                            .or_default()
+                            .push(pid);
+                    }
                     self.warm_pool.lock().push_back(WarmEntry {
                         browser_context_id: browser_context_id.to_string(),
                         page_id: pid,
                     });
+                    self.active_permits.lock().remove(browser_context_id);
+                    self.warm_notify.notify_one();
                     return Ok(());
                 }
             }
         }
 
         for pid in page_ids {
-            if let Some(page) = self.pages.lock().remove(&pid) {
-                let mut g = page.lock();
-                g.closed = true;
-                g.paused_requests.clear();
-                self.target_to_page.lock().remove(&g.main_frame_id);
-                let sessions: Vec<String> = g.sessions.iter().cloned().collect();
-                drop(g);
-                let mut s2p = self.session_to_page.lock();
-                for s in sessions {
-                    s2p.remove(&s);
+            let removed_page = { self.pages.lock().remove(&pid) };
+            if let Some(page) = removed_page {
+                let (main_fid, sessions) = {
+                    let mut g = page.lock();
+                    g.closed = true;
+                    g.paused_requests.clear();
+                    (
+                        g.main_frame_id.clone(),
+                        g.sessions.iter().cloned().collect::<Vec<_>>(),
+                    )
+                };
+                {
+                    self.target_to_page.lock().remove(&main_fid);
+                }
+                {
+                    let mut s2p = self.session_to_page.lock();
+                    for s in sessions {
+                        s2p.remove(&s);
+                    }
                 }
             }
-            if let Some(n) = self.page_notifies.lock().remove(&pid) {
+            let pn = { self.page_notifies.lock().remove(&pid) };
+            if let Some(n) = pn {
                 n.notify_waiters();
             }
-            if let Some(n) = self.wake_notifies.lock().remove(&pid) {
+            let wn = { self.wake_notifies.lock().remove(&pid) };
+            if let Some(n) = wn {
                 n.notify_waiters();
             }
         }
@@ -1415,15 +1374,15 @@ impl CdpBrowserMux {
         if matches!(res, Err(CdpError::CommandTimeout { .. })) {
             self.draining_unhealthy.store(true, Ordering::Release);
         }
+        self.created_permits.lock().remove(browser_context_id);
+        self.active_permits.lock().remove(browser_context_id);
+        self.warm_notify.notify_waiters();
         res.map(|_| ())
     }
 
     pub fn browser_context_id(&self, page_id: u64) -> Result<String, CdpError> {
         let page = self
-            .pages
-            .lock()
-            .get(&page_id)
-            .cloned()
+            .get_page(page_id)
             .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
         Ok(page.lock().browser_context_id.clone())
     }
@@ -1434,16 +1393,19 @@ impl CdpBrowserMux {
 
     pub fn main_session_id(&self, page_id: u64) -> Result<String, CdpError> {
         let page = self
-            .pages
-            .lock()
-            .get(&page_id)
-            .cloned()
+            .get_page(page_id)
             .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
         let g = page.lock();
         if g.closed || g.crashed {
             return Err(CdpError::ConnectionClosed);
         }
         Ok(g.main_session_id.clone())
+    }
+
+    pub fn is_page_crashed(&self, page_id: u64) -> bool {
+        self.get_page(page_id)
+            .map(|p| p.lock().crashed)
+            .unwrap_or(false)
     }
 
     pub fn page_notify(&self, page_id: u64) -> Option<Arc<Notify>> {
@@ -1456,32 +1418,37 @@ impl CdpBrowserMux {
 
     pub fn current_url(&self, page_id: u64) -> Result<String, CdpError> {
         let page = self
-            .pages
-            .lock()
-            .get(&page_id)
-            .cloned()
+            .get_page(page_id)
             .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
         Ok(page.lock().current_url.clone())
     }
 
     pub fn current_event_seq(&self, page_id: u64) -> u64 {
-        self.pages
-            .lock()
-            .get(&page_id)
+        self.get_page(page_id)
             .map(|p| p.lock().next_event_seq.saturating_sub(1))
             .unwrap_or(0)
     }
 
     pub fn events_since(&self, page_id: u64, since_seq: u64) -> Vec<PageEventRecord> {
-        let Some(page) = self.pages.lock().get(&page_id).cloned() else {
+        let Some(page) = self.get_page(page_id) else {
             return Vec::new();
         };
         let g = page.lock();
-        g.events
-            .iter()
-            .filter(|ev| ev.seq > since_seq)
-            .cloned()
-            .collect()
+        let mut out = Vec::new();
+        if let Some(first) = g.events.front()
+            && first.seq > since_seq.saturating_add(1)
+        {
+            out.push(PageEventRecord {
+                seq: first.seq - 1,
+                kind: "event_overrun".into(),
+                data: json!({
+                    "droppedFromSeq": since_seq + 1,
+                    "droppedToSeq": first.seq - 1,
+                }),
+            });
+        }
+        out.extend(g.events.iter().filter(|ev| ev.seq > since_seq).cloned());
+        out
     }
 
     pub async fn set_viewport(
@@ -1491,7 +1458,7 @@ impl CdpBrowserMux {
         height: u32,
     ) -> Result<(), CdpError> {
         let sid = self.main_session_id(page_id)?;
-        if let Some(p) = self.pages.lock().get(&page_id) {
+        if let Some(p) = self.get_page(page_id) {
             p.lock().viewport_size = (width, height);
         }
         self.transport
@@ -1512,7 +1479,7 @@ impl CdpBrowserMux {
 
     pub async fn set_offline(&self, page_id: u64, offline: bool) -> Result<(), CdpError> {
         let sid = self.main_session_id(page_id)?;
-        if offline && let Some(p) = self.pages.lock().get(&page_id) {
+        if offline && let Some(p) = self.get_page(page_id) {
             p.lock().offline_dirty = true;
         }
         self.transport
@@ -1539,7 +1506,7 @@ impl CdpBrowserMux {
     ) -> Result<(), CdpError> {
         let sid = self.main_session_id(page_id)?;
         if !color_scheme.is_empty()
-            && let Some(p) = self.pages.lock().get(&page_id)
+            && let Some(p) = self.get_page(page_id)
         {
             p.lock().media_dirty = true;
         }
@@ -1566,7 +1533,7 @@ impl CdpBrowserMux {
         timeout: Duration,
     ) -> Result<(), CdpError> {
         let sid = self.main_session_id(page_id)?;
-        if let Some(p) = self.pages.lock().get(&page_id) {
+        if let Some(p) = self.get_page(page_id) {
             p.lock().extra_headers_dirty = true;
         }
         self.transport
@@ -1580,22 +1547,36 @@ impl CdpBrowserMux {
             .map(|_| ())
     }
 
+    async fn ensure_blank_if_pending(&self, page_id: u64) -> Result<(), CdpError> {
+        let should_reset = self
+            .get_page(page_id)
+            .map(|p| std::mem::replace(&mut p.lock().pending_blank_reset, false))
+            .unwrap_or(false);
+        if should_reset {
+            let _ = self
+                .goto_inner(page_id, "about:blank", "load", Duration::from_secs(3), true)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn add_init_script(
         &self,
         page_id: u64,
         script: String,
         eval_immediately: bool,
     ) -> Result<(), CdpError> {
-        let sessions =
-            {
-                let page =
-                    self.pages.lock().get(&page_id).cloned().ok_or_else(|| {
-                        CdpError::InvalidInput(format!("unknown page_id {page_id}"))
-                    })?;
-                let mut g = page.lock();
-                g.init_scripts.push(script.clone());
-                g.sessions.iter().cloned().collect::<Vec<_>>()
-            };
+        if eval_immediately {
+            self.ensure_blank_if_pending(page_id).await?;
+        }
+        let page = self
+            .get_page(page_id)
+            .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
+        let sessions = {
+            let mut g = page.lock();
+            g.init_scripts.push(script.clone());
+            g.sessions.iter().cloned().collect::<Vec<_>>()
+        };
         for sid in sessions {
             self.transport
                 .send_command(
@@ -1630,52 +1611,45 @@ impl CdpBrowserMux {
         page_id: u64,
         enabled: bool,
     ) -> Result<(), CdpError> {
-        let (sessions, changed) =
-            {
-                let page =
-                    self.pages.lock().get(&page_id).cloned().ok_or_else(|| {
-                        CdpError::InvalidInput(format!("unknown page_id {page_id}"))
-                    })?;
-                let mut g = page.lock();
-                if g.route_enabled == enabled {
-                    (Vec::new(), false)
-                } else {
-                    g.route_enabled = enabled;
-                    if !enabled {
-                        g.paused_requests.clear();
-                    }
-                    (g.sessions.iter().cloned().collect::<Vec<_>>(), true)
+        let page = self
+            .get_page(page_id)
+            .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
+        let (sessions, changed) = {
+            let mut g = page.lock();
+            if g.route_enabled == enabled {
+                (Vec::new(), false)
+            } else {
+                g.route_enabled = enabled;
+                if !enabled {
+                    g.paused_requests.clear();
                 }
-            };
+                (g.sessions.iter().cloned().collect::<Vec<_>>(), true)
+            }
+        };
         if !changed {
             return Ok(());
         }
         let timeout = Some(Duration::from_secs(5));
         for sid in sessions {
-            let _ = self
-                .transport
-                .send_command(
-                    Some(&sid),
-                    "Network.setCacheDisabled",
-                    json!({ "cacheDisabled": enabled }),
-                    timeout,
-                )
-                .await;
+            let f_cache = self.transport.send_command(
+                Some(&sid),
+                "Network.setCacheDisabled",
+                json!({ "cacheDisabled": enabled }),
+                timeout,
+            );
             if enabled {
-                let _ = self
-                    .transport
-                    .send_command(
-                        Some(&sid),
-                        "Fetch.enable",
-                        json!({ "handleAuthRequests": true }),
-                        timeout,
-                    )
-                    .await;
+                let f_fetch = self.transport.send_command(
+                    Some(&sid),
+                    "Fetch.enable",
+                    json!({ "handleAuthRequests": true }),
+                    timeout,
+                );
+                let _ = tokio::join!(f_cache, f_fetch);
             } else {
-                let _ = self
-                    .transport
-                    .send_command(Some(&sid), "Fetch.disable", json!({}), timeout)
-                    .await;
+                let f_fetch =
+                    self.transport
+                        .send_command(Some(&sid), "Fetch.disable", json!({}), timeout);
+                let _ = tokio::join!(f_cache, f_fetch);
             }
         }
         Ok(())
@@ -1697,7 +1671,11 @@ impl CdpBrowserMux {
         let Some(guard) = guard else {
             return Ok(());
         };
-        if guard.settled.swap(true, Ordering::AcqRel) {
+        if guard
+            .state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return Ok(());
         }
 
@@ -1716,20 +1694,8 @@ impl CdpBrowserMux {
                     lower_headers.insert(k.to_ascii_lowercase(), v.clone());
                 }
 
-                if let Some(ref net_id) = guard.network_id {
-                    let mut g = page.lock();
-                    g.fulfilled_bodies.insert(
-                        net_id.clone(),
-                        FulfilledBody {
-                            status,
-                            headers: lower_headers.clone(),
-                            body: decoded_body,
-                        },
-                    );
-                }
-
-                let res = self
-                    .transport
+                // Send `Fetch.fulfillRequest` BEFORE marking settled or publishing synthetic events (`P1-10`).
+                self.transport
                     .send_command(
                         Some(&guard.session_id),
                         "Fetch.fulfillRequest",
@@ -1741,17 +1707,28 @@ impl CdpBrowserMux {
                         }),
                         timeout,
                     )
-                    .await;
+                    .await?;
+                guard.state.store(2, Ordering::Release);
 
-                if let Some(ref net_id) = guard.network_id {
+                if let Some(ref raw_net_id) = guard.network_id {
                     let mut g = page.lock();
+                    let cur_hop = g.active_hop_by_cdp_id.get(raw_net_id).copied().unwrap_or(0);
+                    let wire_id = hop_wire_id(raw_net_id, cur_hop);
+                    g.fulfilled_bodies.insert(
+                        wire_id.clone(),
+                        FulfilledBody {
+                            status,
+                            headers: lower_headers.clone(),
+                            body: decoded_body,
+                        },
+                    );
                     let should_emit_resp = g
                         .network_tracks
-                        .get(net_id)
+                        .get(&wire_id)
                         .map(|t| !t.response_emitted)
                         .unwrap_or(true);
                     if should_emit_resp {
-                        if let Some(t) = g.network_tracks.get_mut(net_id) {
+                        if let Some(t) = g.network_tracks.get_mut(&wire_id) {
                             t.status = Some(status);
                             t.headers = lower_headers.clone();
                             t.response_emitted = true;
@@ -1759,7 +1736,7 @@ impl CdpBrowserMux {
                         g.push_event(
                             "response",
                             json!({
-                                "networkId": net_id,
+                                "networkId": wire_id,
                                 "url": guard.url,
                                 "status": status,
                                 "headers": lower_headers,
@@ -1768,22 +1745,21 @@ impl CdpBrowserMux {
                     }
                     let should_emit_fin = g
                         .network_tracks
-                        .get(net_id)
+                        .get(&wire_id)
                         .map(|t| !t.finished_emitted)
                         .unwrap_or(true);
                     if should_emit_fin {
-                        if let Some(t) = g.network_tracks.get_mut(net_id) {
+                        if let Some(t) = g.network_tracks.get_mut(&wire_id) {
                             t.finished_emitted = true;
                         }
-                        g.inflight_requests.remove(net_id);
+                        g.inflight_requests.remove(raw_net_id);
                         g.last_network_activity = Instant::now();
-                        g.push_event("requestfinished", json!({ "networkId": net_id }));
+                        g.push_event("requestfinished", json!({ "networkId": wire_id }));
+                        g.record_track_completed(&wire_id);
                     }
                 }
-                if let Some(n) = self.page_notifies.lock().get(&page_id) {
-                    n.notify_waiters();
-                }
-                res.map(|_| ())
+                self.notify_page(page_id);
+                Ok(())
             }
             RouteDecision::Continue {
                 url,
@@ -1819,8 +1795,9 @@ impl CdpBrowserMux {
                         Value::Object(params),
                         timeout,
                     )
-                    .await
-                    .map(|_| ())
+                    .await?;
+                guard.state.store(2, Ordering::Release);
+                Ok(())
             }
             RouteDecision::Abort { error_reason } => {
                 let reason = error_reason.unwrap_or_else(|| "Failed".to_string());
@@ -1834,8 +1811,9 @@ impl CdpBrowserMux {
                         }),
                         timeout,
                     )
-                    .await
-                    .map(|_| ())
+                    .await?;
+                guard.state.store(2, Ordering::Release);
+                Ok(())
             }
         }
     }
@@ -1905,12 +1883,17 @@ impl CdpBrowserMux {
             .await;
         };
 
+        let raw_cdp_id = network_id
+            .split_once("@h")
+            .map(|(base, _)| base)
+            .unwrap_or(network_id);
+
         let res = match self
             .transport
             .send_command(
                 Some(&sid),
                 "Network.getResponseBody",
-                json!({ "requestId": network_id }),
+                json!({ "requestId": raw_cdp_id }),
                 Some(Duration::from_secs(5)),
             )
             .await
@@ -1983,37 +1966,40 @@ impl CdpBrowserMux {
         wait_until: &str,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
+        let was_pending_blank = self
+            .get_page(page_id)
+            .map(|p| std::mem::replace(&mut p.lock().pending_blank_reset, false))
+            .unwrap_or(false);
+        self.goto_inner(page_id, url, wait_until, timeout, was_pending_blank)
+            .await
+    }
+
+    async fn goto_inner(
+        &self,
+        page_id: u64,
+        url: &str,
+        wait_until: &str,
+        timeout: Duration,
+        reset_prior_history: bool,
+    ) -> Result<Value, CdpError> {
         let deadline = Instant::now() + timeout;
-        let (sid, ctx_id, notify, baseline_dcl, baseline_load) =
-            {
-                let page =
-                    self.pages.lock().get(&page_id).cloned().ok_or_else(|| {
-                        CdpError::InvalidInput(format!("unknown page_id {page_id}"))
-                    })?;
-                let g = page.lock();
-                let n = self
-                    .page_notifies
-                    .lock()
-                    .get(&page_id)
-                    .cloned()
-                    .ok_or(CdpError::ConnectionClosed)?;
-                (
-                    g.main_session_id.clone(),
-                    g.browser_context_id.clone(),
-                    n,
-                    g.dom_content_loaded_seq,
-                    g.load_seq,
-                )
-            };
-        if url != "about:blank"
-            && let Some(sgen) = self.shared_generations.lock().get(&ctx_id).cloned()
-        {
-            let navs = sgen.nav_count.fetch_add(1, Ordering::Relaxed) + 1;
-            if navs >= 2 && sgen.bytes_loaded.load(Ordering::Relaxed) >= SHARED_GEN_HEAVY_THRESHOLD
-            {
-                sgen.retired.store(true, Ordering::Release);
+        let page = self
+            .get_page(page_id)
+            .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
+        let notify = self
+            .page_notify(page_id)
+            .ok_or(CdpError::ConnectionClosed)?;
+        let (sid, baseline_dcl, baseline_load) = {
+            let mut g = page.lock();
+            for t in g.network_tracks.values_mut() {
+                t.is_main_document = false;
             }
-        }
+            (
+                g.main_session_id.clone(),
+                g.dom_content_loaded_seq,
+                g.load_seq,
+            )
+        };
 
         let nav_res = self
             .transport
@@ -2038,87 +2024,230 @@ impl CdpBrowserMux {
         let loader_id = nav_res
             .get("loaderId")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let is_same_doc = loader_id.is_none();
 
-        if !is_same_doc {
-            match wait_until {
-                "commit" => {}
-                "domcontentloaded" => {
-                    self.wait_page_predicate(
-                        page_id,
-                        &notify,
-                        deadline,
-                        "goto(domcontentloaded)",
-                        |g| g.dom_content_loaded_seq > baseline_dcl || g.load_seq > baseline_load,
+        if let Some(ref lid) = loader_id {
+            self.wait_navigation_lifecycle(
+                page_id,
+                &notify,
+                deadline,
+                wait_until,
+                Some(lid.as_str()),
+                baseline_dcl,
+                baseline_load,
+            )
+            .await?;
+        }
+
+        if reset_prior_history {
+            let transport = Arc::clone(&self.transport);
+            let sid_owned = sid.clone();
+            self.rt_handle.spawn(async move {
+                let _ = transport
+                    .send_command(
+                        Some(&sid_owned),
+                        "Page.resetNavigationHistory",
+                        json!({}),
+                        Some(Duration::from_secs(2)),
                     )
+                    .await;
+            });
+        }
+
+        Ok(self.collect_navigation_response(page_id, loader_id.as_deref()))
+    }
+
+    pub async fn reload(
+        &self,
+        page_id: u64,
+        wait_until: &str,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        self.ensure_blank_if_pending(page_id).await?;
+        let deadline = Instant::now() + timeout;
+        let page = self
+            .get_page(page_id)
+            .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
+        let notify = self
+            .page_notify(page_id)
+            .ok_or(CdpError::ConnectionClosed)?;
+        let (sid, baseline_dcl, baseline_load) = {
+            let mut g = page.lock();
+            for t in g.network_tracks.values_mut() {
+                t.is_main_document = false;
+            }
+            (
+                g.main_session_id.clone(),
+                g.dom_content_loaded_seq,
+                g.load_seq,
+            )
+        };
+
+        self.transport
+            .send_command(
+                Some(&sid),
+                "Page.reload",
+                json!({}),
+                Some(deadline.saturating_duration_since(Instant::now())),
+            )
+            .await?;
+
+        self.wait_navigation_lifecycle(
+            page_id,
+            &notify,
+            deadline,
+            wait_until,
+            None,
+            baseline_dcl,
+            baseline_load,
+        )
+        .await?;
+
+        Ok(self.collect_navigation_response(page_id, None))
+    }
+
+    pub async fn wait_for_load_state(
+        &self,
+        page_id: u64,
+        state: &str,
+        timeout: Duration,
+    ) -> Result<(), CdpError> {
+        let deadline = Instant::now() + timeout;
+        let notify = self
+            .page_notify(page_id)
+            .ok_or(CdpError::ConnectionClosed)?;
+        match state {
+            "domcontentloaded" => {
+                self.wait_page_predicate(
+                    page_id,
+                    &notify,
+                    deadline,
+                    "waitForLoadState(domcontentloaded)",
+                    |g| g.dom_content_loaded_seq >= 1 || g.load_seq >= 1,
+                )
+                .await
+            }
+            "networkidle" => {
+                self.wait_page_predicate(
+                    page_id,
+                    &notify,
+                    deadline,
+                    "waitForLoadState(load)",
+                    |g| g.load_seq >= 1,
+                )
+                .await?;
+                self.wait_for_network_idle(page_id, deadline).await
+            }
+            _ => {
+                self.wait_page_predicate(
+                    page_id,
+                    &notify,
+                    deadline,
+                    "waitForLoadState(load)",
+                    |g| g.load_seq >= 1,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_navigation_lifecycle(
+        &self,
+        page_id: u64,
+        notify: &Notify,
+        deadline: Instant,
+        wait_until: &str,
+        loader_id: Option<&str>,
+        baseline_dcl: u64,
+        baseline_load: u64,
+    ) -> Result<(), CdpError> {
+        let has_dcl = |g: &PageState| {
+            loader_id
+                .map(|lid| g.dcl_loaders.contains(lid) || g.load_loaders.contains(lid))
+                .unwrap_or(false)
+                || g.dom_content_loaded_seq > baseline_dcl
+                || g.load_seq > baseline_load
+        };
+        let has_load = |g: &PageState| {
+            loader_id
+                .map(|lid| g.load_loaders.contains(lid))
+                .unwrap_or(false)
+                || g.load_seq > baseline_load
+        };
+        match wait_until {
+            "commit" => Ok(()),
+            "domcontentloaded" => {
+                self.wait_page_predicate(
+                    page_id,
+                    notify,
+                    deadline,
+                    "goto(domcontentloaded)",
+                    has_dcl,
+                )
+                .await
+            }
+            "networkidle" => {
+                self.wait_page_predicate(page_id, notify, deadline, "goto(load)", has_load)
                     .await?;
-                }
-                "networkidle" => {
-                    self.wait_page_predicate(page_id, &notify, deadline, "goto(load)", |g| {
-                        g.load_seq > baseline_load
-                    })
-                    .await?;
-                    self.wait_for_network_idle(page_id, deadline).await?;
-                }
-                _ => {
-                    self.wait_page_predicate(page_id, &notify, deadline, "goto(load)", |g| {
-                        g.load_seq > baseline_load
-                    })
-                    .await?;
+                self.wait_for_network_idle(page_id, deadline).await
+            }
+            _ => {
+                self.wait_page_predicate(page_id, notify, deadline, "goto(load)", has_load)
+                    .await
+            }
+        }
+    }
+
+    fn collect_navigation_response(&self, page_id: u64, loader_id: Option<&str>) -> Value {
+        let Some(page) = self.get_page(page_id) else {
+            return json!({ "url": "", "hasResponse": false, "networkId": null });
+        };
+        let g = page.lock();
+        let mut doc_resp: Option<(&String, &NetworkTrack, u16)> = None;
+        if let Some(lid) = loader_id {
+            for (wid, t) in &g.network_tracks {
+                if (wid == lid || t.loader_id.as_deref() == Some(lid))
+                    && t.is_main_document
+                    && let Some(st) = t.status
+                    && doc_resp.is_none_or(|(_, prev_t, _)| t.hop_index >= prev_t.hop_index)
+                {
+                    doc_resp = Some((wid, t, st));
                 }
             }
         }
-
-        let page = self
-            .pages
-            .lock()
-            .get(&page_id)
-            .cloned()
-            .ok_or(CdpError::ConnectionClosed)?;
-        let g = page.lock();
-        // Find the latest main-document network track matching loader_id or most recent main doc
-        let mut doc_resp: Option<(String, u16, HashMap<String, String>, String)> = None;
-        if let Some(ref lid) = loader_id
-            && let Some(t) = g.network_tracks.get(lid)
-        {
-            doc_resp = Some((
-                lid.clone(),
-                t.status.unwrap_or(200),
-                t.headers.clone(),
-                t.url.clone(),
-            ));
-        }
         if doc_resp.is_none() {
-            for (nid, t) in &g.network_tracks {
+            for (wid, t) in &g.network_tracks {
                 if t.is_main_document
                     && let Some(st) = t.status
+                    && doc_resp.is_none_or(|(_, prev_t, _)| t.hop_index >= prev_t.hop_index)
                 {
-                    doc_resp = Some((nid.clone(), st, t.headers.clone(), t.url.clone()));
+                    doc_resp = Some((wid, t, st));
                 }
             }
         }
 
         match doc_resp {
-            Some((nid, status, headers, final_url)) => {
+            Some((wid, track, status)) => {
                 let resolved_url = if g.current_url.is_empty() {
-                    final_url
+                    track.url.clone()
                 } else {
                     g.current_url.clone()
                 };
-                Ok(json!({
+                json!({
                     "url": resolved_url,
+                    "hasResponse": true,
                     "status": status,
-                    "headers": headers,
-                    "networkId": nid,
-                }))
+                    "headers": track.headers,
+                    "networkId": wid,
+                })
             }
-            None => Ok(json!({
+            None => json!({
                 "url": g.current_url,
-                "status": 200,
-                "headers": {},
+                "hasResponse": false,
                 "networkId": null,
-            })),
+            }),
         }
     }
 
@@ -2128,27 +2257,18 @@ impl CdpBrowserMux {
         delta: isize,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
+        self.ensure_blank_if_pending(page_id).await?;
         let deadline = Instant::now() + timeout;
-        let (sid, notify, base_load, base_within) =
-            {
-                let page =
-                    self.pages.lock().get(&page_id).cloned().ok_or_else(|| {
-                        CdpError::InvalidInput(format!("unknown page_id {page_id}"))
-                    })?;
-                let g = page.lock();
-                let n = self
-                    .page_notifies
-                    .lock()
-                    .get(&page_id)
-                    .cloned()
-                    .ok_or(CdpError::ConnectionClosed)?;
-                (
-                    g.main_session_id.clone(),
-                    n,
-                    g.load_seq,
-                    g.within_doc_nav_seq,
-                )
-            };
+        let page = self
+            .get_page(page_id)
+            .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
+        let notify = self
+            .page_notify(page_id)
+            .ok_or(CdpError::ConnectionClosed)?;
+        let (sid, base_load, base_within) = {
+            let g = page.lock();
+            (g.main_session_id.clone(), g.load_seq, g.within_doc_nav_seq)
+        };
 
         let hist = self
             .transport
@@ -2297,70 +2417,189 @@ impl CdpBrowserMux {
         return_by_value: bool,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
-        let (sid, main_fid, maybe_ctx) =
-            {
-                let page =
-                    self.pages.lock().get(&page_id).cloned().ok_or_else(|| {
-                        CdpError::InvalidInput(format!("unknown page_id {page_id}"))
-                    })?;
-                let g = page.lock();
-                if g.closed || g.crashed {
-                    return Err(CdpError::ConnectionClosed);
+        self.eval_in_frame(
+            page_id,
+            None,
+            isolated,
+            expression,
+            return_by_value,
+            timeout,
+        )
+        .await
+    }
+
+    pub async fn eval_in_frame(
+        &self,
+        page_id: u64,
+        frame_id: Option<&str>,
+        isolated: bool,
+        expression: &str,
+        return_by_value: bool,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        self.ensure_blank_if_pending(page_id).await?;
+        self.eval_in_frame_inner(
+            page_id,
+            frame_id,
+            isolated,
+            expression,
+            return_by_value,
+            timeout,
+        )
+        .await
+    }
+
+    async fn resolve_world_context(
+        &self,
+        page_id: u64,
+        frame_id: Option<&str>,
+        isolated: bool,
+        timeout: Duration,
+    ) -> Result<(String, Option<i64>), CdpError> {
+        let page = self
+            .get_page(page_id)
+            .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
+        let (sid, target_fid, is_child_frame, maybe_ctx) = {
+            let g = page.lock();
+            if g.closed || g.crashed {
+                return Err(CdpError::ConnectionClosed);
+            }
+            match frame_id.filter(|f| !f.is_empty() && *f != g.main_frame_id) {
+                None => {
+                    let key = (g.main_session_id.clone(), g.main_frame_id.clone());
+                    let ctx = if isolated {
+                        g.isolated_contexts.get(&key).copied()
+                    } else {
+                        g.main_contexts.get(&key).copied()
+                    };
+                    (
+                        g.main_session_id.clone(),
+                        g.main_frame_id.clone(),
+                        false,
+                        ctx,
+                    )
                 }
-                let key = (g.main_session_id.clone(), g.main_frame_id.clone());
-                let ctx = if isolated {
-                    g.isolated_contexts.get(&key).copied()
-                } else {
-                    g.main_contexts.get(&key).copied()
-                };
-                (g.main_session_id.clone(), g.main_frame_id.clone(), ctx)
-            };
+                Some(fid) => {
+                    let map = if isolated {
+                        &g.isolated_contexts
+                    } else {
+                        &g.main_contexts
+                    };
+                    if let Some(((found_sid, _), &cid)) =
+                        map.iter().find(|((_, f), _)| f.as_str() == fid)
+                    {
+                        (found_sid.clone(), fid.to_string(), true, Some(cid))
+                    } else if let Some(((found_sid, _), _)) =
+                        g.main_contexts.iter().find(|((_, f), _)| f.as_str() == fid)
+                    {
+                        (found_sid.clone(), fid.to_string(), true, None)
+                    } else {
+                        (g.main_session_id.clone(), fid.to_string(), true, None)
+                    }
+                }
+            }
+        };
 
         let ctx_id = if isolated {
             match maybe_ctx {
                 Some(id) => Some(id),
                 None => {
-                    let world = self
-                        .transport
-                        .send_command(
-                            Some(&sid),
-                            "Page.createIsolatedWorld",
-                            json!({
-                                "frameId": main_fid,
-                                "worldName": ISOLATED_WORLD_NAME,
-                                "grantUniveralAccess": true,
-                            }),
-                            Some(timeout),
-                        )
-                        .await?;
+                    let world = {
+                        let _iso_guard = ManualIsoCreationGuard::enter(Arc::clone(&page));
+                        self.transport
+                            .send_command(
+                                Some(&sid),
+                                "Page.createIsolatedWorld",
+                                json!({
+                                    "frameId": target_fid,
+                                    "worldName": ISOLATED_WORLD_NAME,
+                                    "grantUniveralAccess": true,
+                                }),
+                                Some(timeout),
+                            )
+                            .await?
+                    };
                     let id = world
                         .get("executionContextId")
                         .and_then(Value::as_i64)
                         .ok_or_else(|| {
                             CdpError::InvalidInput("missing isolated contextId".into())
                         })?;
-                    self.register_exec_context(&sid, id, page_id, &main_fid, true);
-                    if !self.microkernel_source.is_empty() {
-                        let _ = self
-                            .transport
-                            .send_command(
-                                Some(&sid),
-                                "Runtime.evaluate",
-                                json!({
-                                    "contextId": id,
-                                    "expression": self.microkernel_source,
-                                    "returnByValue": true,
-                                }),
-                                Some(timeout),
-                            )
-                            .await;
-                    }
+                    let _iso_reg_guard = ManualIsoCreationGuard::enter(Arc::clone(&page));
+                    self.register_exec_context(&sid, id, page_id, &target_fid, true);
                     Some(id)
                 }
             }
+        } else if is_child_frame && maybe_ctx.is_none() {
+            // Never fall back to evaluating without `contextId` on a child frame (`P2-06`)!
+            let world = self
+                .transport
+                .send_command(
+                    Some(&sid),
+                    "Page.createIsolatedWorld",
+                    json!({
+                        "frameId": target_fid,
+                        "worldName": format!("{ISOLATED_WORLD_NAME}_child"),
+                        "grantUniveralAccess": true,
+                    }),
+                    Some(timeout),
+                )
+                .await
+                .map_err(|e| {
+                    CdpError::InvalidInput(format!(
+                        "child frame {target_fid} execution context unavailable: {e}"
+                    ))
+                })?;
+            let id = world
+                .get("executionContextId")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| {
+                    CdpError::InvalidInput(format!(
+                        "child frame {target_fid} execution context missing"
+                    ))
+                })?;
+            Some(id)
         } else {
             maybe_ctx
         };
+
+        if isolated
+            && !self.microkernel_source.is_empty()
+            && let Some(cid) = ctx_id
+            && page.lock().injected_iso_contexts.insert((sid.clone(), cid))
+        {
+            // Evaluate as an identical fixed string so V8's per-Isolate CompilationCache
+            // hits 100% across recycled navigations without allocating new bytecode!
+            let _ = self
+                .transport
+                .send_command(
+                    Some(&sid),
+                    "Runtime.evaluate",
+                    json!({
+                        "contextId": cid,
+                        "expression": self.microkernel_source,
+                        "returnByValue": true,
+                    }),
+                    Some(timeout),
+                )
+                .await;
+        }
+
+        Ok((sid, ctx_id))
+    }
+
+    async fn eval_in_frame_inner(
+        &self,
+        page_id: u64,
+        frame_id: Option<&str>,
+        isolated: bool,
+        expression: &str,
+        return_by_value: bool,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        let (sid, ctx_id) = self
+            .resolve_world_context(page_id, frame_id, isolated, timeout)
+            .await?;
 
         let mut params = Map::new();
         params.insert("expression".into(), Value::String(expression.to_string()));
@@ -2375,6 +2614,45 @@ impl CdpBrowserMux {
                 Some(&sid),
                 "Runtime.evaluate",
                 Value::Object(params),
+                Some(timeout),
+            )
+            .await
+    }
+
+    /// Invokes a microkernel method inside `__playweft_world__` via `Runtime.callFunctionOn`
+    /// with a single static `functionDeclaration` so V8 never parses/compiles per-call scripts.
+    pub async fn call_pw_fn(
+        &self,
+        page_id: u64,
+        fn_name: &str,
+        fn_args: &[Value],
+        return_by_value: bool,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        self.ensure_blank_if_pending(page_id).await?;
+        let (sid, ctx_id) = self
+            .resolve_world_context(page_id, None, true, timeout)
+            .await?;
+        let cid =
+            ctx_id.ok_or_else(|| CdpError::InvalidInput("missing isolated contextId".into()))?;
+
+        let mut cdp_args = Vec::with_capacity(1 + fn_args.len());
+        cdp_args.push(json!({ "value": fn_name }));
+        for a in fn_args {
+            cdp_args.push(json!({ "value": a }));
+        }
+
+        self.transport
+            .send_command(
+                Some(&sid),
+                "Runtime.callFunctionOn",
+                json!({
+                    "executionContextId": cid,
+                    "functionDeclaration": "function(fn, a, b, c, d) { return globalThis.__pw[fn](a, b, c, d); }",
+                    "arguments": cdp_args,
+                    "awaitPromise": true,
+                    "returnByValue": return_by_value,
+                }),
                 Some(timeout),
             )
             .await
@@ -2426,21 +2704,18 @@ impl CdpBrowserMux {
 
     /// Dispatches physical CDP input strictly aligned with `docs/03` §4.1.
     pub async fn dispatch_input(&self, page_id: u64, action: InputAction) -> Result<(), CdpError> {
-        let (sid, has_touch) =
-            {
-                let page =
-                    self.pages.lock().get(&page_id).cloned().ok_or_else(|| {
-                        CdpError::InvalidInput(format!("unknown page_id {page_id}"))
-                    })?;
-                let g = page.lock();
-                (g.main_session_id.clone(), g.has_touch)
-            };
+        let page = self
+            .get_page(page_id)
+            .ok_or_else(|| CdpError::InvalidInput(format!("unknown page_id {page_id}")))?;
+        let (sid, has_touch) = {
+            let g = page.lock();
+            (g.main_session_id.clone(), g.has_touch)
+        };
         let timeout = Some(Duration::from_secs(5));
 
         match action {
             InputAction::Click { x, y, button } => {
                 let btn_bit = mouse_button_bit(&button);
-                // Pipeline ordered mouseMoved -> mousePressed -> mouseReleased over the single FIFO FD3 pipe
                 let f_move = self.transport.send_command(
                     Some(&sid),
                     "Input.dispatchMouseEvent",
@@ -2464,8 +2739,25 @@ impl CdpBrowserMux {
                 r2?;
                 r3?;
             }
-            InputAction::DblClick { x, y, button } => {
+            InputAction::MousePressRelease { x, y, button } => {
                 let btn_bit = mouse_button_bit(&button);
+                let f_down = self.transport.send_command(
+                    Some(&sid),
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "buttons": btn_bit, "clickCount": 1 }),
+                    timeout,
+                );
+                let f_up = self.transport.send_command(
+                    Some(&sid),
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": 1 }),
+                    timeout,
+                );
+                let (r1, r2) = tokio::join!(f_down, f_up);
+                r1?;
+                r2?;
+            }
+            InputAction::DblClick { x, y, button } => {
                 self.transport
                     .send_command(
                         Some(&sid),
@@ -2474,6 +2766,28 @@ impl CdpBrowserMux {
                         timeout,
                     )
                     .await?;
+                let btn_bit = mouse_button_bit(&button);
+                for count in [1, 2] {
+                    self.transport
+                        .send_command(
+                            Some(&sid),
+                            "Input.dispatchMouseEvent",
+                            json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "buttons": btn_bit, "clickCount": count }),
+                            timeout,
+                        )
+                        .await?;
+                    self.transport
+                        .send_command(
+                            Some(&sid),
+                            "Input.dispatchMouseEvent",
+                            json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "buttons": 0, "clickCount": count }),
+                            timeout,
+                        )
+                        .await?;
+                }
+            }
+            InputAction::MouseDblPressRelease { x, y, button } => {
+                let btn_bit = mouse_button_bit(&button);
                 for count in [1, 2] {
                     self.transport
                         .send_command(
@@ -2656,22 +2970,20 @@ impl CdpBrowserMux {
                     .unwrap_or("")
                     .to_string();
 
-                let owner_page =
-                    self.target_to_page
-                        .lock()
-                        .get(&target_id)
-                        .copied()
-                        .or_else(|| {
-                            ev.session_id.as_ref().and_then(|parent_sid| {
-                                self.session_to_page.lock().get(parent_sid).copied()
-                            })
-                        });
+                let by_target = { self.target_to_page.lock().get(&target_id).copied() };
+                let owner_page = by_target.or_else(|| {
+                    ev.session_id
+                        .as_ref()
+                        .and_then(|parent_sid| self.lookup_session_page(parent_sid))
+                });
 
                 if let Some(pid) = owner_page {
-                    self.session_to_page
-                        .lock()
-                        .insert(child_sid.to_string(), pid);
-                    if let Some(page) = self.pages.lock().get(&pid).cloned() {
+                    {
+                        self.session_to_page
+                            .lock()
+                            .insert(child_sid.to_string(), pid);
+                    }
+                    if let Some(page) = self.get_page(pid) {
                         let mut g = page.lock();
                         g.sessions.insert(child_sid.to_string());
                         if target_type == "page" && g.main_session_id.is_empty() {
@@ -2697,49 +3009,50 @@ impl CdpBrowserMux {
                                 &target_type,
                                 tid_opt.as_deref(),
                                 owner_page,
+                                waiting,
                             )
                             .await;
                     });
                 }
             }
             "Target.detachedFromTarget" => {
-                if let Some(child_sid) = ev.params.get("sessionId").and_then(Value::as_str)
-                    && let Some(pid) = self.session_to_page.lock().remove(child_sid)
-                    && let Some(page) = self.pages.lock().get(&pid).cloned()
-                {
-                    let mut g = page.lock();
-                    g.sessions.remove(child_sid);
-                    if g.main_session_id == child_sid {
-                        g.closed = true;
-                        if let Some(n) = self.page_notifies.lock().get(&pid) {
-                            n.notify_waiters();
+                let Some(child_sid) = ev.params.get("sessionId").and_then(Value::as_str) else {
+                    return;
+                };
+                let removed_pid = { self.session_to_page.lock().remove(child_sid) };
+                if let Some(pid) = removed_pid {
+                    let mut main_closed = false;
+                    if let Some(page) = self.get_page(pid) {
+                        let mut g = page.lock();
+                        g.sessions.remove(child_sid);
+                        if g.main_session_id == child_sid {
+                            g.closed = true;
+                            main_closed = true;
                         }
-                        if let Some(n) = self.wake_notifies.lock().get(&pid) {
-                            n.notify_waiters();
-                        }
+                    }
+                    if main_closed {
+                        self.notify_page(pid);
+                        self.notify_wake(pid);
                     }
                 }
             }
             "Inspector.targetCrashed" => {
-                // Real crash (`docs/03` §2.2): affects ONLY the crashed page/context, never sibling contexts!
-                if let Some(ref sid) = ev.session_id
-                    && let Some(pid) = self.session_to_page.lock().get(sid).copied()
-                    && let Some(page) = self.pages.lock().get(&pid).cloned()
-                {
-                    page.lock().crashed = true;
-                    if let Some(n) = self.page_notifies.lock().get(&pid) {
-                        n.notify_waiters();
+                let Some(ref sid) = ev.session_id else {
+                    return;
+                };
+                if let Some(pid) = self.lookup_session_page(sid) {
+                    if let Some(page) = self.get_page(pid) {
+                        page.lock().crashed = true;
                     }
-                    if let Some(n) = self.wake_notifies.lock().get(&pid) {
-                        n.notify_waiters();
-                    }
+                    self.notify_page(pid);
+                    self.notify_wake(pid);
                 }
             }
             "Runtime.executionContextCreated" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
+                let Some(pid) = self.lookup_session_page(sid) else {
                     return;
                 };
                 let ctx = ev.params.get("context").cloned().unwrap_or(Value::Null);
@@ -2777,16 +3090,19 @@ impl CdpBrowserMux {
                     session_id: sid.clone(),
                     execution_context_id: ctx_id,
                 };
-                if let Some(origin) = self.exec_contexts.lock().remove(&key)
-                    && let Some(page) = self.pages.lock().get(&origin.page_id).cloned()
+                let removed_origin = { self.exec_contexts.lock().remove(&key) };
+                if let Some(origin) = removed_origin
+                    && let Some(page) = self.get_page(origin.page_id)
                 {
                     let mut g = page.lock();
+                    let map_key = (sid.clone(), origin.frame_id);
                     if origin.is_isolated {
-                        g.isolated_contexts
-                            .remove(&(sid.clone(), origin.frame_id.clone()));
-                    } else {
-                        g.main_contexts
-                            .remove(&(sid.clone(), origin.frame_id.clone()));
+                        if g.isolated_contexts.get(&map_key) == Some(&ctx_id) {
+                            g.isolated_contexts.remove(&map_key);
+                        }
+                        g.injected_iso_contexts.remove(&(sid.clone(), ctx_id));
+                    } else if g.main_contexts.get(&map_key) == Some(&ctx_id) {
+                        g.main_contexts.remove(&map_key);
                     }
                 }
             }
@@ -2794,20 +3110,21 @@ impl CdpBrowserMux {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                self.exec_contexts
-                    .lock()
-                    .retain(|k, _| k.session_id != *sid);
-                if let Some(pid) = self.session_to_page.lock().get(sid).copied()
-                    && let Some(page) = self.pages.lock().get(&pid).cloned()
+                {
+                    self.exec_contexts
+                        .lock()
+                        .retain(|k, _| k.session_id != *sid);
+                }
+                if let Some(pid) = self.lookup_session_page(sid)
+                    && let Some(page) = self.get_page(pid)
                 {
                     let mut g = page.lock();
                     g.isolated_contexts.retain(|(s, _), _| s != sid);
+                    g.injected_iso_contexts.retain(|(s, _)| s != sid);
                     g.main_contexts.retain(|(s, _), _| s != sid);
                 }
             }
             "Runtime.bindingCalled" => {
-                // Dual trusted-origin verification (`docs/03` §3.2):
-                // verify (conn_id, browser_epoch, session_id, executionContextId) hits a registered isolated world!
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
@@ -2825,23 +3142,22 @@ impl CdpBrowserMux {
                     session_id: sid.clone(),
                     execution_context_id: ctx_id,
                 };
-                let verified_page = self
-                    .exec_contexts
-                    .lock()
-                    .get(&key)
-                    .filter(|o| o.is_isolated)
-                    .map(|o| o.page_id);
-                if let Some(pid) = verified_page
-                    && let Some(w) = self.wake_notifies.lock().get(&pid)
-                {
-                    w.notify_waiters();
+                let verified_page = {
+                    self.exec_contexts
+                        .lock()
+                        .get(&key)
+                        .filter(|o| o.is_isolated)
+                        .map(|o| o.page_id)
+                };
+                if let Some(pid) = verified_page {
+                    self.notify_wake(pid);
                 }
             }
             "Page.frameNavigated" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
+                let Some(pid) = self.lookup_session_page(sid) else {
                     return;
                 };
                 let frame = ev.params.get("frame").cloned().unwrap_or(Value::Null);
@@ -2856,9 +3172,10 @@ impl CdpBrowserMux {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                if let Some(page) = self.pages.lock().get(&pid).cloned() {
+                if let Some(page) = self.get_page(pid) {
                     let mut g = page.lock();
-                    if is_main {
+                    let is_top_main = is_main && *sid == g.main_session_id;
+                    if is_top_main {
                         if !fid.is_empty() {
                             g.main_frame_id = fid;
                         }
@@ -2866,21 +3183,17 @@ impl CdpBrowserMux {
                     }
                     g.push_event(
                         "framenavigated",
-                        json!({ "url": url, "isMainFrame": is_main }),
+                        json!({ "url": url, "isMainFrame": is_top_main }),
                     );
                 }
-                if let Some(n) = self.page_notifies.lock().get(&pid) {
-                    n.notify_waiters();
-                }
-                if let Some(w) = self.wake_notifies.lock().get(&pid) {
-                    w.notify_waiters();
-                }
+                self.notify_page(pid);
+                self.notify_wake(pid);
             }
             "Page.navigatedWithinDocument" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
+                let Some(pid) = self.lookup_session_page(sid) else {
                     return;
                 };
                 let url = ev
@@ -2894,9 +3207,10 @@ impl CdpBrowserMux {
                     .get("frameId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if let Some(page) = self.pages.lock().get(&pid).cloned() {
+                if let Some(page) = self.get_page(pid) {
                     let mut g = page.lock();
-                    let is_main = fid == g.main_frame_id || g.main_frame_id.is_empty();
+                    let is_main = *sid == g.main_session_id
+                        && (fid == g.main_frame_id || g.main_frame_id.is_empty());
                     if is_main {
                         g.current_url = url.clone();
                         g.within_doc_nav_seq += 1;
@@ -2906,18 +3220,14 @@ impl CdpBrowserMux {
                         json!({ "url": url, "isMainFrame": is_main, "withinDocument": true }),
                     );
                 }
-                if let Some(n) = self.page_notifies.lock().get(&pid) {
-                    n.notify_waiters();
-                }
-                if let Some(w) = self.wake_notifies.lock().get(&pid) {
-                    w.notify_waiters();
-                }
+                self.notify_page(pid);
+                self.notify_wake(pid);
             }
             "Page.lifecycleEvent" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
+                let Some(pid) = self.lookup_session_page(sid) else {
                     return;
                 };
                 let name = ev.params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -2926,51 +3236,50 @@ impl CdpBrowserMux {
                     .get("frameId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if let Some(page) = self.pages.lock().get(&pid).cloned() {
+                let loader_id = ev
+                    .params
+                    .get("loaderId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(page) = self.get_page(pid) {
                     let mut g = page.lock();
-                    if fid == g.main_frame_id || g.main_frame_id.is_empty() {
+                    if *sid == g.main_session_id
+                        && (fid == g.main_frame_id || g.main_frame_id.is_empty())
+                    {
                         match name {
-                            "DOMContentLoaded" => g.dom_content_loaded_seq += 1,
-                            "load" => g.load_seq += 1,
+                            "DOMContentLoaded" => {
+                                g.dom_content_loaded_seq += 1;
+                                if !loader_id.is_empty() {
+                                    g.dcl_loaders.insert(loader_id.to_string());
+                                }
+                            }
+                            "load" => {
+                                g.load_seq += 1;
+                                if !loader_id.is_empty() {
+                                    g.load_loaders.insert(loader_id.to_string());
+                                }
+                            }
                             _ => {}
                         }
                     }
                 }
-                if matches!(name, "DOMContentLoaded" | "load" | "networkIdle")
-                    && let Some(n) = self.page_notifies.lock().get(&pid)
-                {
-                    n.notify_waiters();
+                if matches!(name, "DOMContentLoaded" | "load" | "networkIdle") {
+                    self.notify_page(pid);
                 }
             }
-            "Page.loadEventFired" => {
-                if let Some(ref sid) = ev.session_id
-                    && let Some(pid) = self.session_to_page.lock().get(sid).copied()
-                {
-                    if let Some(page) = self.pages.lock().get(&pid).cloned() {
-                        page.lock().load_seq += 1;
-                    }
-                    if let Some(n) = self.page_notifies.lock().get(&pid) {
-                        n.notify_waiters();
-                    }
-                }
-            }
-            "Page.domContentEventFired" => {
-                if let Some(ref sid) = ev.session_id
-                    && let Some(pid) = self.session_to_page.lock().get(sid).copied()
-                {
-                    if let Some(page) = self.pages.lock().get(&pid).cloned() {
-                        page.lock().dom_content_loaded_seq += 1;
-                    }
-                    if let Some(n) = self.page_notifies.lock().get(&pid) {
-                        n.notify_waiters();
-                    }
+            "Page.loadEventFired" | "Page.domContentEventFired" => {
+                let Some(ref sid) = ev.session_id else {
+                    return;
+                };
+                if let Some(pid) = self.lookup_session_page(sid) {
+                    self.notify_page(pid);
                 }
             }
             "Network.requestWillBeSent" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
+                let Some(pid) = self.lookup_session_page(sid) else {
                     return;
                 };
                 let net_id = ev
@@ -2979,6 +3288,12 @@ impl CdpBrowserMux {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let loader_id = ev
+                    .params
+                    .get("loaderId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
                 let req = ev.params.get("request").cloned().unwrap_or(Value::Null);
                 let url = req
                     .get("url")
@@ -3007,10 +3322,13 @@ impl CdpBrowserMux {
                     .and_then(Value::as_str)
                     .unwrap_or("");
 
-                if let Some(page) = self.pages.lock().get(&pid).cloned() {
+                if let Some(page) = self.get_page(pid) {
                     let mut g = page.lock();
-                    // Handle redirect chain: previous hop on same requestId finishes before new hop
+                    let mut cur_hop = g.active_hop_by_cdp_id.get(&net_id).copied().unwrap_or(0);
+                    let mut redirected_from: Option<String> = None;
+
                     if let Some(redirect_resp) = ev.params.get("redirectResponse") {
+                        let prev_wire = hop_wire_id(&net_id, cur_hop);
                         let redir_status = redirect_resp
                             .get("status")
                             .and_then(Value::as_u64)
@@ -3020,59 +3338,88 @@ impl CdpBrowserMux {
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         let redir_headers = extract_lowercase_headers(redirect_resp.get("headers"));
+                        if let Some(prev_track) = g.network_tracks.get_mut(&prev_wire) {
+                            prev_track.status = Some(redir_status);
+                            prev_track.headers = redir_headers.clone();
+                            prev_track.response_emitted = true;
+                            prev_track.finished_emitted = true;
+                        }
                         g.push_event(
                             "response",
                             json!({
-                                "networkId": net_id,
+                                "networkId": prev_wire,
                                 "url": redir_url,
                                 "status": redir_status,
                                 "headers": redir_headers,
                             }),
                         );
-                        g.push_event("requestfinished", json!({ "networkId": net_id }));
+                        g.push_event("requestfinished", json!({ "networkId": prev_wire }));
+                        g.record_track_completed(&prev_wire);
+                        cur_hop = cur_hop.saturating_add(1);
+                        g.active_hop_by_cdp_id.insert(net_id.clone(), cur_hop);
+                        redirected_from = Some(prev_wire);
                     }
 
-                    let is_main_doc = resource_type == "document"
+                    let wire_id = hop_wire_id(&net_id, cur_hop);
+                    let is_main_doc = *sid == g.main_session_id
+                        && resource_type == "document"
                         && (frame_id == g.main_frame_id || g.main_frame_id.is_empty());
                     if let Some(origin) = extract_http_origin(&url) {
                         g.visited_origins.insert(origin);
                     }
                     g.inflight_requests.insert(net_id.clone());
                     g.last_network_activity = Instant::now();
-                    g.network_tracks.insert(
-                        net_id.clone(),
-                        NetworkTrack {
-                            session_id: sid.clone(),
-                            url: url.clone(),
-                            is_main_document: is_main_doc,
-                            status: None,
-                            headers: HashMap::new(),
-                            response_emitted: false,
-                            finished_emitted: false,
-                            failed_error: None,
-                        },
-                    );
-                    g.push_event(
-                        "request",
-                        json!({
-                            "networkId": net_id,
-                            "url": url,
-                            "method": method,
-                            "headers": headers,
-                            "postData": post_data,
-                            "resourceType": resource_type,
-                        }),
-                    );
+
+                    let already_emitted = g
+                        .network_tracks
+                        .get(&wire_id)
+                        .map(|t| t.request_emitted)
+                        .unwrap_or(false);
+                    if already_emitted {
+                        if let Some(existing) = g.network_tracks.get_mut(&wire_id) {
+                            existing.is_main_document |= is_main_doc;
+                            if existing.loader_id.is_none() {
+                                existing.loader_id = loader_id;
+                            }
+                        }
+                    } else {
+                        g.network_tracks.insert(
+                            wire_id.clone(),
+                            NetworkTrack {
+                                session_id: sid.clone(),
+                                url: url.clone(),
+                                is_main_document: is_main_doc,
+                                loader_id,
+                                hop_index: cur_hop,
+                                request_emitted: true,
+                                status: None,
+                                headers: HashMap::new(),
+                                response_emitted: false,
+                                finished_emitted: false,
+                                failed_error: None,
+                            },
+                        );
+                        g.push_event(
+                            "request",
+                            json!({
+                                "networkId": wire_id,
+                                "redirectedFrom": redirected_from,
+                                "url": url,
+                                "method": method,
+                                "headers": headers,
+                                "postData": post_data,
+                                "resourceType": resource_type,
+                            }),
+                        );
+                    }
                 }
-                if let Some(n) = self.page_notifies.lock().get(&pid) {
-                    n.notify_waiters();
-                }
+                self.notify_page(pid);
             }
             "Network.responseReceived" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
+                let Some(pid) = self.lookup_session_page(sid) else {
                     return;
                 };
                 let net_id = ev
@@ -3081,6 +3428,12 @@ impl CdpBrowserMux {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let loader_id = ev
+                    .params
+                    .get("loaderId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
                 let resp = ev.params.get("response").cloned().unwrap_or(Value::Null);
                 let url = resp
                     .get("url")
@@ -3090,19 +3443,24 @@ impl CdpBrowserMux {
                 let status = resp.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
                 let headers = extract_lowercase_headers(resp.get("headers"));
 
-                if let Some(page) = self.pages.lock().get(&pid).cloned() {
+                if let Some(page) = self.get_page(pid) {
                     let mut g = page.lock();
+                    let cur_hop = g.active_hop_by_cdp_id.get(&net_id).copied().unwrap_or(0);
+                    let wire_id = hop_wire_id(&net_id, cur_hop);
                     let already = g
                         .network_tracks
-                        .get(&net_id)
+                        .get(&wire_id)
                         .map(|t| t.response_emitted)
                         .unwrap_or(false);
                     if !already {
-                        let track = g.network_tracks.entry(net_id.clone()).or_insert_with(|| {
+                        let track = g.network_tracks.entry(wire_id.clone()).or_insert_with(|| {
                             NetworkTrack {
                                 session_id: sid.clone(),
                                 url: url.clone(),
                                 is_main_document: false,
+                                loader_id: loader_id.clone(),
+                                hop_index: cur_hop,
+                                request_emitted: false,
                                 status: Some(status),
                                 headers: headers.clone(),
                                 response_emitted: true,
@@ -3111,13 +3469,16 @@ impl CdpBrowserMux {
                             }
                         });
                         track.session_id = sid.clone();
+                        if track.loader_id.is_none() {
+                            track.loader_id = loader_id;
+                        }
                         track.status = Some(status);
                         track.headers = headers.clone();
                         track.response_emitted = true;
                         g.push_event(
                             "response",
                             json!({
-                                "networkId": net_id,
+                                "networkId": wire_id,
                                 "url": url,
                                 "status": status,
                                 "headers": headers,
@@ -3125,15 +3486,13 @@ impl CdpBrowserMux {
                         );
                     }
                 }
-                if let Some(n) = self.page_notifies.lock().get(&pid) {
-                    n.notify_waiters();
-                }
+                self.notify_page(pid);
             }
             "Network.loadingFinished" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
+                let Some(pid) = self.lookup_session_page(sid) else {
                     return;
                 };
                 let net_id = ev
@@ -3148,61 +3507,46 @@ impl CdpBrowserMux {
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0)
                     .max(0.0) as u64;
-                if let Some(page) = self.pages.lock().get(&pid).cloned() {
-                    let ctx_id_for_bytes = {
-                        let mut g = page.lock();
-                        g.bytes_loaded = g.bytes_loaded.saturating_add(encoded_bytes);
-                        g.inflight_requests.remove(&net_id);
-                        g.last_network_activity = Instant::now();
-                        let already = g
-                            .network_tracks
-                            .get(&net_id)
-                            .map(|t| t.finished_emitted)
-                            .unwrap_or(false);
-                        if !already {
-                            let track =
-                                g.network_tracks.entry(net_id.clone()).or_insert_with(|| {
-                                    NetworkTrack {
-                                        session_id: sid.clone(),
-                                        url: String::new(),
-                                        is_main_document: false,
-                                        status: None,
-                                        headers: HashMap::new(),
-                                        response_emitted: false,
-                                        finished_emitted: true,
-                                        failed_error: None,
-                                    }
-                                });
-                            track.finished_emitted = true;
-                            g.push_event("requestfinished", json!({ "networkId": net_id }));
-                        }
-                        g.browser_context_id.clone()
-                    };
-                    if encoded_bytes > 0
-                        && let Some(sgen) = self
-                            .shared_generations
-                            .lock()
-                            .get(&ctx_id_for_bytes)
-                            .cloned()
-                    {
-                        let total = sgen
-                            .bytes_loaded
-                            .fetch_add(encoded_bytes, Ordering::Relaxed)
-                            + encoded_bytes;
-                        if total >= SHARED_GEN_ROTATE_BYTES {
-                            sgen.retired.store(true, Ordering::Release);
-                        }
+                if let Some(page) = self.get_page(pid) {
+                    let mut g = page.lock();
+                    g.bytes_loaded = g.bytes_loaded.saturating_add(encoded_bytes);
+                    g.inflight_requests.remove(&net_id);
+                    g.last_network_activity = Instant::now();
+                    let cur_hop = g.active_hop_by_cdp_id.remove(&net_id).unwrap_or(0);
+                    let wire_id = hop_wire_id(&net_id, cur_hop);
+                    let already = g
+                        .network_tracks
+                        .get(&wire_id)
+                        .map(|t| t.finished_emitted)
+                        .unwrap_or(false);
+                    if !already {
+                        let track = g.network_tracks.entry(wire_id.clone()).or_insert_with(|| {
+                            NetworkTrack {
+                                session_id: sid.clone(),
+                                url: String::new(),
+                                is_main_document: false,
+                                loader_id: None,
+                                hop_index: cur_hop,
+                                request_emitted: false,
+                                status: None,
+                                headers: HashMap::new(),
+                                response_emitted: false,
+                                finished_emitted: true,
+                                failed_error: None,
+                            }
+                        });
+                        track.finished_emitted = true;
+                        g.push_event("requestfinished", json!({ "networkId": wire_id }));
+                        g.record_track_completed(&wire_id);
                     }
                 }
-                if let Some(n) = self.page_notifies.lock().get(&pid) {
-                    n.notify_waiters();
-                }
+                self.notify_page(pid);
             }
             "Network.loadingFailed" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
+                let Some(pid) = self.lookup_session_page(sid) else {
                     return;
                 };
                 let net_id = ev
@@ -3227,17 +3571,22 @@ impl CdpBrowserMux {
                 } else {
                     error_text
                 };
-                if let Some(page) = self.pages.lock().get(&pid).cloned() {
+                if let Some(page) = self.get_page(pid) {
                     let mut g = page.lock();
                     g.inflight_requests.remove(&net_id);
                     g.last_network_activity = Instant::now();
+                    let cur_hop = g.active_hop_by_cdp_id.remove(&net_id).unwrap_or(0);
+                    let wire_id = hop_wire_id(&net_id, cur_hop);
                     let track =
                         g.network_tracks
-                            .entry(net_id.clone())
+                            .entry(wire_id.clone())
                             .or_insert_with(|| NetworkTrack {
                                 session_id: sid.clone(),
                                 url: String::new(),
                                 is_main_document: false,
+                                loader_id: None,
+                                hop_index: cur_hop,
+                                request_emitted: false,
                                 status: None,
                                 headers: HashMap::new(),
                                 response_emitted: false,
@@ -3249,21 +3598,19 @@ impl CdpBrowserMux {
                     g.push_event(
                         "requestfailed",
                         json!({
-                            "networkId": net_id,
+                            "networkId": wire_id,
                             "errorText": final_err,
                         }),
                     );
+                    g.record_track_completed(&wire_id);
                 }
-                if let Some(n) = self.page_notifies.lock().get(&pid) {
-                    n.notify_waiters();
-                }
+                self.notify_page(pid);
             }
             "Fetch.requestPaused" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
-                    // Unowned session: release immediately so request never hangs!
+                let Some(pid) = self.lookup_session_page(sid) else {
                     if let Some(fid) = ev.params.get("requestId").and_then(Value::as_str) {
                         let transport = Arc::clone(&self.transport);
                         let sid_c = sid.clone();
@@ -3315,6 +3662,11 @@ impl CdpBrowserMux {
                     .and_then(Value::as_str)
                     .unwrap_or("Other");
                 let resource_type = normalize_resource_type(raw_type);
+                let frame_id = ev
+                    .params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
 
                 let guard = Arc::new(PausedRequestGuard {
                     transport: Arc::clone(&self.transport),
@@ -3323,53 +3675,64 @@ impl CdpBrowserMux {
                     fetch_request_id: fetch_id.clone(),
                     network_id: network_id.clone(),
                     url: url.clone(),
-                    settled: AtomicBool::new(false),
+                    state: AtomicU8::new(0),
                 });
 
-                let auto_continue = if let Some(page) = self.pages.lock().get(&pid).cloned() {
+                let mut registered_pause_id: Option<u64> = None;
+                let auto_continue = if let Some(page) = self.get_page(pid) {
                     let mut g = page.lock();
                     if !g.route_enabled || g.closed {
                         true
                     } else {
-                        // Out-of-order correlation (`docs/03` §1.3): if `Fetch.requestPaused`
-                        // arrived before `Network.requestWillBeSent`, ensure request event exists.
-                        if let Some(ref nid) = network_id
-                            && !g.network_tracks.contains_key(nid)
-                        {
-                            g.inflight_requests.insert(nid.clone());
-                            g.network_tracks.insert(
-                                nid.clone(),
-                                NetworkTrack {
-                                    session_id: sid.clone(),
-                                    url: url.clone(),
-                                    is_main_document: resource_type == "document",
-                                    status: None,
-                                    headers: HashMap::new(),
-                                    response_emitted: false,
-                                    finished_emitted: false,
-                                    failed_error: None,
-                                },
-                            );
-                            g.push_event(
-                                "request",
-                                json!({
-                                    "networkId": nid,
-                                    "url": url,
-                                    "method": method,
-                                    "headers": headers,
-                                    "postData": post_data,
-                                    "resourceType": resource_type,
-                                }),
-                            );
-                        }
+                        let wire_net_id = if let Some(ref nid) = network_id {
+                            let cur_hop = g.active_hop_by_cdp_id.get(nid).copied().unwrap_or(0);
+                            let wid = hop_wire_id(nid, cur_hop);
+                            let is_main_doc = *sid == g.main_session_id
+                                && resource_type == "document"
+                                && (frame_id == g.main_frame_id || g.main_frame_id.is_empty());
+                            if !g.network_tracks.contains_key(&wid) {
+                                g.inflight_requests.insert(nid.clone());
+                                g.network_tracks.insert(
+                                    wid.clone(),
+                                    NetworkTrack {
+                                        session_id: sid.clone(),
+                                        url: url.clone(),
+                                        is_main_document: is_main_doc,
+                                        loader_id: None,
+                                        hop_index: cur_hop,
+                                        request_emitted: true,
+                                        status: None,
+                                        headers: HashMap::new(),
+                                        response_emitted: false,
+                                        finished_emitted: false,
+                                        failed_error: None,
+                                    },
+                                );
+                                g.push_event(
+                                    "request",
+                                    json!({
+                                        "networkId": wid,
+                                        "url": url,
+                                        "method": method,
+                                        "headers": headers,
+                                        "postData": post_data,
+                                        "resourceType": resource_type,
+                                    }),
+                                );
+                            }
+                            Some(wid)
+                        } else {
+                            None
+                        };
                         let pause_id = g.next_pause_id;
                         g.next_pause_id += 1;
                         g.paused_requests.insert(pause_id, Arc::clone(&guard));
+                        registered_pause_id = Some(pause_id);
                         g.push_event(
                             "route_paused",
                             json!({
                                 "pauseId": pause_id,
-                                "networkId": network_id,
+                                "networkId": wire_net_id,
                                 "url": url,
                                 "method": method,
                                 "headers": headers,
@@ -3384,7 +3747,7 @@ impl CdpBrowserMux {
                 };
 
                 if auto_continue {
-                    guard.settled.store(true, Ordering::Release);
+                    guard.state.store(2, Ordering::Release);
                     let transport = Arc::clone(&self.transport);
                     let sid_c = sid.clone();
                     tokio::spawn(async move {
@@ -3397,12 +3760,23 @@ impl CdpBrowserMux {
                             )
                             .await;
                     });
-                } else if let Some(n) = self.page_notifies.lock().get(&pid) {
-                    n.notify_waiters();
+                } else {
+                    if let Some(pause_id) = registered_pause_id {
+                        let mux_pause = Arc::clone(self);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(PAUSE_DEADLINE).await;
+                            let expired = mux_pause
+                                .get_page(pid)
+                                .and_then(|p| p.lock().paused_requests.remove(&pause_id));
+                            if expired.is_some() {
+                                mux_pause.notify_page(pid);
+                            }
+                        });
+                    }
+                    self.notify_page(pid);
                 }
             }
             "Fetch.authRequired" => {
-                // Closed-loop `authRequired` handling (`docs/03` §1.3): never hang auth challenge!
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
@@ -3415,11 +3789,8 @@ impl CdpBrowserMux {
                     return;
                 };
                 let creds = self
-                    .session_to_page
-                    .lock()
-                    .get(sid)
-                    .copied()
-                    .and_then(|pid| self.pages.lock().get(&pid).cloned())
+                    .lookup_session_page(sid)
+                    .and_then(|pid| self.get_page(pid))
                     .and_then(|page| {
                         let mut g = page.lock();
                         if g.auth_attempted.insert(fetch_id.clone()) {
@@ -3457,7 +3828,7 @@ impl CdpBrowserMux {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
+                let Some(pid) = self.lookup_session_page(sid) else {
                     return;
                 };
                 let details = ev
@@ -3472,19 +3843,17 @@ impl CdpBrowserMux {
                     .or_else(|| details.get("text").and_then(Value::as_str))
                     .unwrap_or("Uncaught page error")
                     .to_string();
-                if let Some(page) = self.pages.lock().get(&pid).cloned() {
+                if let Some(page) = self.get_page(pid) {
                     page.lock()
                         .push_event("pageerror", json!({ "message": msg }));
                 }
-                if let Some(n) = self.page_notifies.lock().get(&pid) {
-                    n.notify_waiters();
-                }
+                self.notify_page(pid);
             }
             "Runtime.consoleAPICalled" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
                 };
-                let Some(pid) = self.session_to_page.lock().get(sid).copied() else {
+                let Some(pid) = self.lookup_session_page(sid) else {
                     return;
                 };
                 let kind = ev
@@ -3513,13 +3882,11 @@ impl CdpBrowserMux {
                             .join(" ")
                     })
                     .unwrap_or_default();
-                if let Some(page) = self.pages.lock().get(&pid).cloned() {
+                if let Some(page) = self.get_page(pid) {
                     page.lock()
                         .push_event("console", json!({ "type": kind, "text": text }));
                 }
-                if let Some(n) = self.page_notifies.lock().get(&pid) {
-                    n.notify_waiters();
-                }
+                self.notify_page(pid);
             }
             _ => {}
         }
@@ -3954,8 +4321,12 @@ mod tests {
 
     #[tokio::test]
     async fn single_browser_multiplexes_isolated_contexts_and_enforces_physical_events() {
-        let Ok(bin) = resolve_headless_shell_binary() else {
-            return;
+        let bin = match resolve_headless_shell_binary() {
+            Ok(b) => b,
+            Err(_) if std::env::var_os("PLAYWEFT_ALLOW_NO_BROWSER").is_some() => return,
+            Err(e) => panic!(
+                "chromium_headless_shell required for real browser test (set PLAYWEFT_ALLOW_NO_BROWSER=1 to skip): {e}"
+            ),
         };
         let mux = CdpBrowserMux::launch(
             Some(bin),
@@ -4104,6 +4475,161 @@ mod tests {
 
         mux.release_context(&ctx_a).await.expect("release A");
         mux.release_context(&ctx_b).await.expect("release B");
+        mux.shutdown();
+    }
+
+    #[tokio::test]
+    async fn concurrent_detach_crash_clear_and_release_never_deadlocks() {
+        let epoch = Arc::new(AtomicU64::new(1));
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let transport = CdpPipeTransport::spawn(
+            std::path::Path::new("/bin/sh"),
+            &["-c".into(), "sleep 1".into()],
+            Arc::clone(&epoch),
+            ev_tx,
+        )
+        .expect("spawn sh");
+
+        let mux = Arc::new(CdpBrowserMux {
+            conn_id: NEXT_MUX_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            browser_epoch: Arc::clone(&epoch),
+            draining_unhealthy: AtomicBool::new(false),
+            transport,
+            rt_handle: tokio::runtime::Handle::current(),
+            microkernel_source: String::new(),
+            next_page_id: AtomicU64::new(1),
+            pages: Mutex::new(HashMap::new()),
+            page_notifies: Mutex::new(HashMap::new()),
+            wake_notifies: Mutex::new(HashMap::new()),
+            session_to_page: Mutex::new(HashMap::new()),
+            target_to_page: Mutex::new(HashMap::new()),
+            context_to_pages: Mutex::new(HashMap::new()),
+            exec_contexts: Mutex::new(HashMap::new()),
+            warm_pool: Mutex::new(VecDeque::new()),
+            warm_notify: Notify::new(),
+            slot_semaphore: Arc::new(Semaphore::new(2)),
+            created_semaphore: Arc::new(Semaphore::new(2)),
+            active_permits: Mutex::new(HashMap::new()),
+            created_permits: Mutex::new(HashMap::new()),
+            renderer_limit: 2,
+            warm_target: 0,
+            replenishing: AtomicBool::new(false),
+        });
+        let mux_ev = Arc::clone(&mux);
+        tokio::spawn(async move {
+            mux_ev.event_loop(ev_rx).await;
+        });
+
+        let stress = async {
+            for idx in 1u64..=64 {
+                let ctx_id = format!("ctx-{idx}");
+                let sid = format!("sid-{idx}");
+                let tid = format!("tid-{idx}");
+                let st = Arc::new(Mutex::new(PageState {
+                    browser_context_id: ctx_id.clone(),
+                    main_session_id: sid.clone(),
+                    main_frame_id: tid.clone(),
+                    sessions: HashSet::from([sid.clone()]),
+                    initialized_sessions: HashSet::new(),
+                    isolated_contexts: HashMap::new(),
+                    injected_iso_contexts: HashSet::new(),
+                    manual_iso_creations_inflight: 0,
+                    main_contexts: HashMap::new(),
+                    current_url: "about:blank".into(),
+                    viewport_size: (1280, 720),
+                    last_user_agent: None,
+                    last_timezone_id: None,
+                    bytes_loaded: 0,
+                    visited_origins: HashSet::new(),
+                    has_touch: false,
+                    extra_headers_dirty: false,
+                    media_dirty: false,
+                    offline_dirty: false,
+                    route_enabled: false,
+                    http_credentials: None,
+                    auth_attempted: HashSet::new(),
+                    init_scripts: Vec::new(),
+                    dom_content_loaded_seq: 1,
+                    load_seq: 1,
+                    within_doc_nav_seq: 0,
+                    dcl_loaders: HashSet::new(),
+                    load_loaders: HashSet::new(),
+                    active_hop_by_cdp_id: HashMap::new(),
+                    inflight_requests: HashSet::new(),
+                    last_network_activity: Instant::now(),
+                    next_event_seq: 1,
+                    events: VecDeque::new(),
+                    network_tracks: HashMap::new(),
+                    completed_track_order: VecDeque::new(),
+                    fulfilled_bodies: HashMap::new(),
+                    paused_requests: HashMap::new(),
+                    next_pause_id: 1,
+                    pending_blank_reset: false,
+                    recycle_count: 32,
+                    crashed: true,
+                    closed: false,
+                }));
+                mux.pages.lock().insert(idx, st);
+                mux.session_to_page.lock().insert(sid.clone(), idx);
+                mux.target_to_page.lock().insert(tid, idx);
+                mux.context_to_pages
+                    .lock()
+                    .insert(ctx_id.clone(), vec![idx]);
+                mux.register_exec_context(&sid, 100 + idx as i64, idx, "f1", true);
+
+                let m1 = Arc::clone(&mux);
+                let sid1 = sid.clone();
+                let t1 = tokio::spawn(async move {
+                    m1.handle_cdp_event(CdpEvent {
+                        browser_epoch: 1,
+                        session_id: Some(sid1.clone()),
+                        method: "Runtime.executionContextsCleared".into(),
+                        params: json!({}),
+                    })
+                    .await;
+                    m1.handle_cdp_event(CdpEvent {
+                        browser_epoch: 1,
+                        session_id: Some(sid1.clone()),
+                        method: "Inspector.targetCrashed".into(),
+                        params: json!({}),
+                    })
+                    .await;
+                    m1.handle_cdp_event(CdpEvent {
+                        browser_epoch: 1,
+                        session_id: None,
+                        method: "Target.detachedFromTarget".into(),
+                        params: json!({ "sessionId": sid1 }),
+                    })
+                    .await;
+                });
+
+                let m2 = Arc::clone(&mux);
+                let t2 = tokio::spawn(async move {
+                    let removed = { m2.pages.lock().remove(&idx) };
+                    if let Some(p) = removed {
+                        let (fid, sids) = {
+                            let mut g = p.lock();
+                            g.closed = true;
+                            (
+                                g.main_frame_id.clone(),
+                                g.sessions.iter().cloned().collect::<Vec<_>>(),
+                            )
+                        };
+                        m2.target_to_page.lock().remove(&fid);
+                        let mut s2p = m2.session_to_page.lock();
+                        for s in sids {
+                            s2p.remove(&s);
+                        }
+                    }
+                    m2.context_to_pages.lock().remove(&ctx_id);
+                });
+                let _ = tokio::join!(t1, t2);
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(3), stress)
+            .await
+            .expect("concurrent mux event and cleanup stress must not deadlock");
         mux.shutdown();
     }
 }

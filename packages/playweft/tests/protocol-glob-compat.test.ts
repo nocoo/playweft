@@ -39,7 +39,8 @@ describe("wire protocol framing", () => {
 
     expect(normalizeTimeoutRaw(undefined)).toBe(TIMEOUT_INHERIT);
     expect(normalizeTimeoutRaw(0)).toBe(TIMEOUT_DISABLED);
-    expect(normalizeTimeoutRaw(-5)).toBe(TIMEOUT_DISABLED);
+    expect(() => normalizeTimeoutRaw(-5)).toThrow(RangeError);
+    expect(normalizeTimeoutRaw(0.4)).toBe(1);
     expect(normalizeTimeoutRaw(1500)).toBe(1500);
     expect(encodeJsonPayload({ ok: true }).byteLength).toBeGreaterThan(5);
   });
@@ -194,5 +195,10 @@ describe("Safari / Edge shift-left static guard", () => {
 
     expect(() => parseCliArgs(["--shard=bad"])).toThrow(/Invalid --shard/);
     expect(() => parseCliArgs(["--shard=5/2"])).toThrow(/Out-of-range/);
+    expect(() => parseCliArgs(["--unknown-flag", "foo"])).toThrow(/Unknown CLI option/);
+    expect(
+      parseCliArgs(["--project", "setup", "--pass-with-no-tests"]).options.projectsFilter,
+    ).toEqual(["setup"]);
+    expect(parseCliArgs(["--pass-with-no-tests"]).options.passWithNoTests).toBe(true);
   });
 });

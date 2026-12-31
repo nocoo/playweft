@@ -25,7 +25,7 @@ export {
   type RouteFulfillOptions,
   type RouteHandler,
 } from "./network";
-export { BrowserContext, Clock, Keyboard, Mouse, Page } from "./page";
+export { BrowserContext, Clock, Frame, Keyboard, Mouse, Page } from "./page";
 export { type RunnerCliOptions, type RunSummary, runPlayweftSuite } from "./runner";
 export { defineConfig, devices, type TestInfo, test } from "./test-api";
 export type {
