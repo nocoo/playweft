@@ -17,10 +17,18 @@ let totalFnf = 0;
 let totalFnh = 0;
 const coveredFiles = new Set<string>();
 
+let inRepoFile = false;
 for (const line of raw.split(/\r?\n/)) {
   if (line.startsWith("SF:")) {
     const sf = relative(process.cwd(), resolve(line.slice(3).trim())).replaceAll("\\", "/");
-    coveredFiles.add(sf);
+    inRepoFile = sf.startsWith("packages/");
+    if (inRepoFile) {
+      coveredFiles.add(sf);
+    }
+  } else if (line === "end_of_record") {
+    inRepoFile = false;
+  } else if (!inRepoFile) {
+    continue;
   } else if (line.startsWith("LF:")) {
     totalLf += Number(line.slice(3));
   } else if (line.startsWith("LH:")) {

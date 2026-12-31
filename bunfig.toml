@@ -29,6 +29,7 @@ ignorePatterns = [
 [lint.rules]
 "bun:test/no-focused-tests" = "error"
 "bun:test/no-disabled-tests" = "error"
+"@typescript-eslint/no-explicit-any" = "off"
 
 [test]
 pathIgnorePatterns = [

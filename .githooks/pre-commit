@@ -43,6 +43,9 @@ done
 if [ -d "$repo/node_modules" ]; then
   ln -s "$repo/node_modules" "$snapshot/node_modules"
 fi
+if [ -d "$repo/target" ]; then
+  ln -s "$repo/target" "$snapshot/target"
+fi
 
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
 unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES

@@ -1,0 +1,120 @@
+export interface ViewportSize {
+  width: number;
+  height: number;
+}
+
+export interface DeviceDescriptor {
+  viewport: ViewportSize;
+  userAgent: string;
+  deviceScaleFactor: number;
+  isMobile: boolean;
+  hasTouch: boolean;
+  defaultBrowserType: "chromium" | "webkit" | "firefox";
+}
+
+export interface UseOptions {
+  baseURL?: string;
+  headless?: boolean;
+  viewport?: ViewportSize | null;
+  userAgent?: string;
+  deviceScaleFactor?: number;
+  isMobile?: boolean;
+  hasTouch?: boolean;
+  timezoneId?: string;
+  actionTimeout?: number;
+  navigationTimeout?: number;
+  extraHTTPHeaders?: Record<string, string>;
+  httpCredentials?: { username: string; password: string };
+  offline?: boolean;
+  colorScheme?: "light" | "dark" | "no-preference" | null;
+  defaultBrowserType?: string;
+  browserName?: string;
+}
+
+export interface PlaywrightProjectConfig {
+  name: string;
+  testDir?: string;
+  testMatch?: string | RegExp | Array<string | RegExp>;
+  workers?: number | string;
+  retries?: number;
+  timeout?: number;
+  dependencies?: string[];
+  use?: UseOptions;
+}
+
+export interface WebServerConfig {
+  command: string;
+  url?: string;
+  port?: number;
+  cwd?: string;
+  timeout?: number;
+  reuseExistingServer?: boolean;
+  env?: Record<string, string>;
+}
+
+export interface PlaywrightTestConfig {
+  testDir?: string;
+  testMatch?: string | RegExp | Array<string | RegExp>;
+  timeout?: number;
+  expect?: { timeout?: number };
+  fullyParallel?: boolean;
+  forbidOnly?: boolean;
+  retries?: number | "smart";
+  workers?: number | string;
+  reporter?: unknown;
+  use?: UseOptions;
+  projects?: PlaywrightProjectConfig[];
+  webServer?: WebServerConfig | WebServerConfig[];
+  failOnFlakyTests?: boolean;
+}
+
+export type SelectorStep =
+  | { kind: "css"; selector: string }
+  | { kind: "xpath"; expression: string }
+  | {
+      kind: "role";
+      role: string;
+      name?: string;
+      nameRegex?: { source: string; flags: string };
+      exact?: boolean;
+      level?: number;
+      checked?: boolean;
+      disabled?: boolean;
+      expanded?: boolean;
+      selected?: boolean;
+      pressed?: boolean;
+      includeHidden?: boolean;
+    }
+  | {
+      kind: "text";
+      text?: string;
+      textRegex?: { source: string; flags: string };
+      exact?: boolean;
+    }
+  | {
+      kind: "label";
+      text?: string;
+      textRegex?: { source: string; flags: string };
+      exact?: boolean;
+    }
+  | {
+      kind: "attr_match";
+      attr: "placeholder" | "data-testid" | "alt" | "title";
+      text?: string;
+      textRegex?: { source: string; flags: string };
+      exact?: boolean;
+    }
+  | { kind: "nth"; index: number } // 0 = first, -1 = last, >=0 = nth
+  | {
+      kind: "filter";
+      hasText?: string;
+      hasTextRegex?: { source: string; flags: string };
+      hasNotText?: string;
+      hasNotTextRegex?: { source: string; flags: string };
+      hasSteps?: SelectorStep[];
+      hasNotSteps?: SelectorStep[];
+    }
+  | { kind: "and"; otherSteps: SelectorStep[] }
+  | { kind: "or"; otherSteps: SelectorStep[] };
+
+export type UrlMatcher = string | RegExp | ((url: URL) => boolean);

@@ -1,0 +1,1036 @@
+/**
+ * Isolated-world DOM & ARIA microkernel (`__playweft_world__`, `docs/03` §3-4).
+ *
+ * Runs exclusively inside Chromium's isolated execution context so `window.__pw_wake`
+ * and `globalThis.__pw` remain completely invisible to the page's main world.
+ */
+export const MICROKERNEL_SOURCE = `(() => {
+  if (globalThis.__pw) return true;
+
+  const observedRoots = new WeakSet();
+  let wakeScheduled = false;
+
+  function triggerWake() {
+    if (wakeScheduled) return;
+    wakeScheduled = true;
+    queueMicrotask(() => {
+      wakeScheduled = false;
+      try {
+        if (typeof globalThis.__pw_wake === "function") {
+          globalThis.__pw_wake("dom");
+        }
+      } catch {}
+    });
+  }
+
+  function observeRoot(root) {
+    if (!root || observedRoots.has(root)) return;
+    observedRoots.add(root);
+    try {
+      const mo = new MutationObserver(() => triggerWake());
+      mo.observe(root, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        characterData: true,
+      });
+    } catch {}
+  }
+
+  if (typeof document !== "undefined") {
+    observeRoot(document);
+    addEventListener("load", triggerWake, { passive: true });
+    addEventListener("DOMContentLoaded", triggerWake, { passive: true });
+    addEventListener("hashchange", triggerWake, { passive: true });
+    addEventListener("popstate", triggerWake, { passive: true });
+    addEventListener("transitionend", triggerWake, { passive: true });
+    addEventListener("animationend", triggerWake, { passive: true });
+  }
+
+  function normWs(s) {
+    return String(s ?? "").replace(/\\s+/g, " ").trim();
+  }
+
+  function collectAllElements(root, out) {
+    if (!root) return;
+    observeRoot(root);
+    const children = root.children || root.childNodes;
+    if (!children) return;
+    for (let i = 0; i < children.length; i++) {
+      const node = children[i];
+      if (node.nodeType === 1) {
+        out.push(node);
+        if (node.shadowRoot) {
+          collectAllElements(node.shadowRoot, out);
+        }
+        collectAllElements(node, out);
+      }
+    }
+  }
+
+  function queryCssAll(roots, selector) {
+    const seen = new Set();
+    const out = [];
+    function scan(root) {
+      if (!root) return;
+      observeRoot(root);
+      if (typeof root.querySelectorAll === "function") {
+        const list = root.querySelectorAll(selector);
+        for (let i = 0; i < list.length; i++) {
+          if (!seen.has(list[i])) {
+            seen.add(list[i]);
+            out.push(list[i]);
+          }
+        }
+      }
+      const all = [];
+      collectAllElements(root, all);
+      for (let i = 0; i < all.length; i++) {
+        if (all[i].shadowRoot) {
+          const sList = all[i].shadowRoot.querySelectorAll(selector);
+          for (let j = 0; j < sList.length; j++) {
+            if (!seen.has(sList[j])) {
+              seen.add(sList[j]);
+              out.push(sList[j]);
+            }
+          }
+        }
+      }
+    }
+    for (const r of roots) scan(r);
+    return out;
+  }
+
+  function queryXpathAll(roots, expr) {
+    const seen = new Set();
+    const out = [];
+    for (const r of roots) {
+      const ctx = r === document ? document : r;
+      const snap = document.evaluate(
+        expr,
+        ctx,
+        null,
+        XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,
+        null,
+      );
+      for (let i = 0; i < snap.snapshotLength; i++) {
+        const node = snap.snapshotItem(i);
+        if (node && node.nodeType === 1 && !seen.has(node)) {
+          seen.add(node);
+          out.push(node);
+        }
+      }
+    }
+    return out;
+  }
+
+  function isCssHidden(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hasAttribute("hidden")) return true;
+      const st = getComputedStyle(cur);
+      if (st.display === "none") return true;
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    const selfSt = getComputedStyle(el);
+    return selfSt.visibility === "hidden" || selfSt.visibility === "collapse";
+  }
+
+  function isAriaHidden(el) {
+    if (isCssHidden(el)) return true;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.getAttribute("aria-hidden") === "true" || cur.hasAttribute("inert")) {
+        return true;
+      }
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    return false;
+  }
+
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    if (isCssHidden(el)) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function isElementDisabled(el) {
+    if (!el) return true;
+    if (el.getAttribute("aria-disabled") === "true") return true;
+    return isNativelyDisabled(el);
+  }
+
+  function isNativelyDisabled(el) {
+    if (!el) return true;
+    if (el.closest && el.closest("[inert]")) return true;
+    const tag = el.tagName.toLowerCase();
+    if (["button", "input", "select", "textarea", "option", "optgroup"].includes(tag)) {
+      if (el.disabled) return true;
+    }
+    const fs = el.closest && el.closest("fieldset[disabled]");
+    if (fs) {
+      const legend = fs.querySelector(":scope > legend");
+      if (!legend || !legend.contains(el)) return true;
+    }
+    return false;
+  }
+
+  function visibleSubtreeText(node) {
+    if (!node) return "";
+    if (node.nodeType === 3) return node.nodeValue || "";
+    if (node.nodeType !== 1) return "";
+    const tag = node.tagName.toLowerCase();
+    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") {
+      return "";
+    }
+    if (node.getAttribute("aria-hidden") === "true" || isCssHidden(node)) {
+      return "";
+    }
+    const ariaLabel = node.getAttribute("aria-label");
+    if (ariaLabel && (tag === "svg" || tag === "img")) {
+      return ariaLabel;
+    }
+    if (tag === "img") {
+      return node.getAttribute("alt") || "";
+    }
+    let acc = "";
+    const childNodes = node.childNodes;
+    for (let i = 0; i < childNodes.length; i++) {
+      acc += visibleSubtreeText(childNodes[i]);
+      if (childNodes[i].nodeType === 1) {
+        const cTag = childNodes[i].tagName.toLowerCase();
+        if (["div", "p", "li", "tr", "td", "th", "br", "section", "header", "footer", "h1", "h2", "h3", "h4", "h5", "h6"].includes(cTag)) {
+          acc += " ";
+        }
+      }
+    }
+    return acc;
+  }
+
+  function rawVisibleText(node) {
+    if (!node) return "";
+    if (node.nodeType === 3) return node.nodeValue || "";
+    if (node.nodeType !== 1) return "";
+    const tag = node.tagName.toLowerCase();
+    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") {
+      return "";
+    }
+    let acc = "";
+    for (let i = 0; i < node.childNodes.length; i++) {
+      acc += rawVisibleText(node.childNodes[i]);
+    }
+    return acc;
+  }
+
+  function computeRole(el) {
+    const explicit = el.getAttribute("role");
+    if (explicit) {
+      const first = explicit.trim().split(/\\s+/)[0];
+      if (first) return first.toLowerCase();
+    }
+    const tag = el.tagName.toLowerCase();
+    if (/^h[1-6]$/.test(tag)) return "heading";
+    if (tag === "button" || tag === "summary") return "button";
+    if (tag === "a" && el.hasAttribute("href")) return "link";
+    if (tag === "area" && el.hasAttribute("href")) return "link";
+    if (tag === "input") {
+      const t = (el.getAttribute("type") || "text").toLowerCase();
+      if (t === "button" || t === "submit" || t === "reset") return "button";
+      if (t === "checkbox") return "checkbox";
+      if (t === "radio") return "radio";
+      if (t === "range") return "slider";
+      if (t === "number") return "spinbutton";
+      if (t === "search") return "searchbox";
+      if (t === "hidden") return "";
+      return "textbox";
+    }
+    if (tag === "textarea") return "textbox";
+    if (tag === "select") {
+      return el.hasAttribute("multiple") || Number(el.getAttribute("size") || 1) > 1
+        ? "listbox"
+        : "combobox";
+    }
+    if (tag === "option") return "option";
+    if (tag === "img") {
+      const alt = el.getAttribute("alt");
+      if (alt === "" && !el.hasAttribute("aria-label") && !el.hasAttribute("aria-labelledby")) {
+        return "presentation";
+      }
+      return "img";
+    }
+    if (tag === "section") {
+      return el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby") ? "region" : "";
+    }
+    if (tag === "figure") return "figure";
+    if (tag === "dialog") return "dialog";
+    if (tag === "nav") return "navigation";
+    if (tag === "main") return "main";
+    if (tag === "aside") return "complementary";
+    if (tag === "ul" || tag === "ol" || tag === "menu") return "list";
+    if (tag === "li") return "listitem";
+    if (tag === "table") return "table";
+    if (tag === "tr") return "row";
+    if (tag === "td") return "cell";
+    if (tag === "th") return el.getAttribute("scope") === "row" ? "rowheader" : "columnheader";
+    if (tag === "fieldset") return "group";
+    if (tag === "output") return "status";
+    if (tag === "progress") return "progressbar";
+    if (tag === "hr") return "separator";
+    return "";
+  }
+
+  const NAME_FROM_CONTENT_ROLES = new Set([
+    "button",
+    "link",
+    "heading",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "radio",
+    "checkbox",
+    "switch",
+    "tab",
+    "tooltip",
+    "cell",
+    "gridcell",
+    "columnheader",
+    "rowheader",
+  ]);
+
+  function computeAccessibleName(el, role, visited = new Set()) {
+    if (!el || visited.has(el)) return "";
+    visited.add(el);
+
+    const labelledBy = el.getAttribute("aria-labelledby");
+    if (labelledBy) {
+      const parts = [];
+      for (const id of labelledBy.trim().split(/\\s+/)) {
+        const ref = document.getElementById(id);
+        if (ref) {
+          parts.push(normWs(ref.textContent || ""));
+        }
+      }
+      const joined = normWs(parts.join(" "));
+      if (joined) return joined;
+    }
+
+    const ariaLabel = el.getAttribute("aria-label");
+    if (ariaLabel && ariaLabel.trim()) {
+      return normWs(ariaLabel);
+    }
+
+    const tag = el.tagName.toLowerCase();
+    if (el.labels && el.labels.length > 0) {
+      const lparts = [];
+      for (let i = 0; i < el.labels.length; i++) {
+        lparts.push(normWs(visibleSubtreeText(el.labels[i])));
+      }
+      const ljoined = normWs(lparts.join(" "));
+      if (ljoined) return ljoined;
+    }
+
+    if (tag === "figure") {
+      const cap = el.querySelector("figcaption");
+      if (cap) return normWs(visibleSubtreeText(cap));
+    }
+    if (tag === "fieldset") {
+      const leg = el.querySelector(":scope > legend");
+      if (leg) return normWs(visibleSubtreeText(leg));
+    }
+    if (tag === "img") {
+      return normWs(el.getAttribute("alt") || el.getAttribute("title") || "");
+    }
+    if (tag === "input") {
+      const t = (el.getAttribute("type") || "text").toLowerCase();
+      if (t === "button" || t === "submit" || t === "reset") {
+        return normWs(el.value || t);
+      }
+    }
+
+    const r = role || computeRole(el);
+    if (NAME_FROM_CONTENT_ROLES.has(r)) {
+      const content = normWs(visibleSubtreeText(el));
+      if (content) return content;
+    }
+
+    return normWs(el.getAttribute("title") || el.getAttribute("placeholder") || "");
+  }
+
+  function matchStringOrRegex(actual, str, rxSpec, exact) {
+    if (rxSpec) {
+      return new RegExp(rxSpec.source, rxSpec.flags).test(actual);
+    }
+    if (str === undefined) return true;
+    const normActual = normWs(actual);
+    const normTarget = normWs(str);
+    if (exact) {
+      return normActual === normTarget;
+    }
+    return normActual.toLowerCase().includes(normTarget.toLowerCase());
+  }
+
+  function evalSteps(initialRoots, steps) {
+    let current = initialRoots;
+    for (const step of steps) {
+      if (current.length === 0) return [];
+      switch (step.kind) {
+        case "css": {
+          current = queryCssAll(current, step.selector);
+          break;
+        }
+        case "xpath": {
+          current = queryXpathAll(current, step.expression);
+          break;
+        }
+        case "role": {
+          const targetRole = step.role.toLowerCase();
+          const candidates = [];
+          const seen = new Set();
+          for (const root of current) {
+            const list = [];
+            if (root !== document && root.nodeType === 1) {
+              // Descendants only for scoped locator.getByRole(...)
+              collectAllElements(root, list);
+            } else {
+              collectAllElements(root, list);
+            }
+            for (const el of list) {
+              if (seen.has(el)) continue;
+              seen.add(el);
+              if (!step.includeHidden && isAriaHidden(el)) continue;
+              const r = computeRole(el);
+              if (r !== targetRole) continue;
+              if (step.level !== undefined) {
+                const tag = el.tagName.toLowerCase();
+                const ariaLvl = el.getAttribute("aria-level");
+                const lvl = ariaLvl
+                  ? Number(ariaLvl)
+                  : /^h([1-6])$/.test(tag)
+                    ? Number(tag.slice(1))
+                    : 0;
+                if (lvl !== step.level) continue;
+              }
+              if (step.checked !== undefined) {
+                const chk =
+                  Boolean(el.checked) || el.getAttribute("aria-checked") === "true";
+                if (chk !== step.checked) continue;
+              }
+              if (step.disabled !== undefined) {
+                if (isElementDisabled(el) !== step.disabled) continue;
+              }
+              if (step.expanded !== undefined) {
+                const exp = el.getAttribute("aria-expanded") === "true";
+                if (exp !== step.expanded) continue;
+              }
+              if (step.selected !== undefined) {
+                const sel =
+                  Boolean(el.selected) || el.getAttribute("aria-selected") === "true";
+                if (sel !== step.selected) continue;
+              }
+              if (step.pressed !== undefined) {
+                const prs = el.getAttribute("aria-pressed") === "true";
+                if (prs !== step.pressed) continue;
+              }
+              if (step.name !== undefined || step.nameRegex !== undefined) {
+                const accName = computeAccessibleName(el, r);
+                if (!matchStringOrRegex(accName, step.name, step.nameRegex, Boolean(step.exact))) {
+                  continue;
+                }
+              }
+              candidates.push(el);
+            }
+          }
+          current = candidates;
+          break;
+        }
+        case "text": {
+          const matchedSet = new Set();
+          const allCandidates = [];
+          const seen = new Set();
+          for (const root of current) {
+            const list = [];
+            collectAllElements(root, list);
+            for (const el of list) {
+              if (seen.has(el)) continue;
+              seen.add(el);
+              const tag = el.tagName.toLowerCase();
+              if (["script", "style", "noscript", "template", "html", "head"].includes(tag)) {
+                continue;
+              }
+              const txt = rawVisibleText(el);
+              if (matchStringOrRegex(txt, step.text, step.textRegex, Boolean(step.exact))) {
+                matchedSet.add(el);
+                allCandidates.push(el);
+              }
+            }
+          }
+          // Playwright innermost rule: exclude any element that has a descendant in matchedSet!
+          current = allCandidates.filter((el) => {
+            for (const other of allCandidates) {
+              if (other !== el && el.contains(other)) {
+                return false;
+              }
+            }
+            return true;
+          });
+          break;
+        }
+        case "label": {
+          const out = [];
+          const seen = new Set();
+          for (const root of current) {
+            const list = [];
+            collectAllElements(root, list);
+            for (const el of list) {
+              const tag = el.tagName.toLowerCase();
+              if (tag === "label") {
+                const lblText = rawVisibleText(el);
+                if (matchStringOrRegex(lblText, step.text, step.textRegex, Boolean(step.exact))) {
+                  const ctrl = el.control || (el.htmlFor ? document.getElementById(el.htmlFor) : el.querySelector("input,textarea,select,button"));
+                  if (ctrl && !seen.has(ctrl)) {
+                    seen.add(ctrl);
+                    out.push(ctrl);
+                  }
+                }
+              } else if (["input", "textarea", "select", "button"].includes(tag) || el.hasAttribute("role")) {
+                const al = el.getAttribute("aria-label") || "";
+                if (al && matchStringOrRegex(al, step.text, step.textRegex, Boolean(step.exact)) && !seen.has(el)) {
+                  seen.add(el);
+                  out.push(el);
+                }
+              }
+            }
+          }
+          current = out;
+          break;
+        }
+        case "attr_match": {
+          const out = [];
+          const seen = new Set();
+          for (const root of current) {
+            const list = [];
+            collectAllElements(root, list);
+            for (const el of list) {
+              if (seen.has(el)) continue;
+              const val = el.getAttribute(step.attr);
+              if (val !== null && matchStringOrRegex(val, step.text, step.textRegex, Boolean(step.exact))) {
+                seen.add(el);
+                out.push(el);
+              }
+            }
+          }
+          current = out;
+          break;
+        }
+        case "nth": {
+          if (step.index === -1) {
+            current = current.length > 0 ? [current[current.length - 1]] : [];
+          } else {
+            current = step.index >= 0 && step.index < current.length ? [current[step.index]] : [];
+          }
+          break;
+        }
+        case "filter": {
+          current = current.filter((el) => {
+            const txt = rawVisibleText(el);
+            if (step.hasText !== undefined || step.hasTextRegex !== undefined) {
+              if (!matchStringOrRegex(txt, step.hasText, step.hasTextRegex, false)) return false;
+            }
+            if (step.hasNotText !== undefined || step.hasNotTextRegex !== undefined) {
+              if (matchStringOrRegex(txt, step.hasNotText, step.hasNotTextRegex, false)) return false;
+            }
+            if (step.hasSteps && evalSteps([el], step.hasSteps).length === 0) {
+              return false;
+            }
+            if (step.hasNotSteps && evalSteps([el], step.hasNotSteps).length > 0) {
+              return false;
+            }
+            return true;
+          });
+          break;
+        }
+        case "and": {
+          const otherSet = new Set(evalSteps([document], step.otherSteps));
+          current = current.filter((el) => otherSet.has(el));
+          break;
+        }
+        case "or": {
+          const otherList = evalSteps([document], step.otherSteps);
+          const unionSet = new Set([...current, ...otherList]);
+          const allDoc = [];
+          collectAllElements(document, allDoc);
+          current = allDoc.filter((el) => unionSet.has(el));
+          break;
+        }
+      }
+    }
+    return current;
+  }
+
+  function deepElementFromPoint(x, y) {
+    let hit = document.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  }
+
+  function isInViewport(el) {
+    if (!isElementVisible(el)) return false;
+    const r = el.getBoundingClientRect();
+    return (
+      r.bottom > 0 &&
+      r.right > 0 &&
+      r.top < window.innerHeight &&
+      r.left < window.innerWidth
+    );
+  }
+
+  function isChecked(el) {
+    if (typeof el.checked === "boolean" && (el.tagName === "INPUT" || el.type === "checkbox" || el.type === "radio")) {
+      return el.checked;
+    }
+    return el.getAttribute("aria-checked") === "true";
+  }
+
+  async function prepareAction(steps, action, opts = {}) {
+    const els = evalSteps([document], steps);
+    if (els.length === 0) {
+      return { status: "retry", message: "waiting for element to be attached" };
+    }
+    if (els.length > 1) {
+      return {
+        status: "retry",
+        message: "StrictModeViolationError: locator resolved to " + els.length + " elements",
+      };
+    }
+    const el = els[0];
+    if (!el.isConnected) {
+      return { status: "retry", message: "element detached from DOM" };
+    }
+
+    if (action === "scrollIntoViewIfNeeded") {
+      if (!isInViewport(el)) {
+        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      }
+      return { status: "done" };
+    }
+
+    if (action === "focus") {
+      el.focus();
+      return { status: "done" };
+    }
+    if (action === "blur") {
+      el.blur();
+      return { status: "done" };
+    }
+
+    if (action === "press" || action === "type") {
+      el.focus();
+      return { status: "ready", x: 0, y: 0 };
+    }
+
+    if (!opts.force && !isElementVisible(el)) {
+      return { status: "retry", message: "element is not visible" };
+    }
+
+    if (action !== "hover" && !opts.force && isNativelyDisabled(el)) {
+      return { status: "retry", message: "element is disabled" };
+    }
+
+    if (action === "selectOption") {
+      if (el.tagName.toLowerCase() !== "select") {
+        return { status: "error", message: "locator.selectOption target is not a <select>" };
+      }
+      const wanted = Array.isArray(opts.values) ? opts.values : [opts.values];
+      const options = Array.from(el.options);
+      const chosen = [];
+      for (const w of wanted) {
+        const match = options.find((o) => o.value === String(w) || normWs(o.label || o.textContent) === String(w));
+        if (!match) {
+          return { status: "retry", message: "waiting for matching <option>" };
+        }
+        if (match.disabled) {
+          return { status: "retry", message: "matching <option> is disabled" };
+        }
+        chosen.push(match);
+      }
+      for (const o of options) {
+        o.selected = chosen.includes(o);
+      }
+      el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return { status: "done", values: chosen.map((c) => c.value) };
+    }
+
+    if (action === "fill" || action === "clear") {
+      if (el.readOnly) {
+        return { status: "retry", message: "element is readOnly (not editable)" };
+      }
+      const tag = el.tagName.toLowerCase();
+      const inputType = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : "";
+      if (["date", "time", "datetime-local", "month", "week", "color", "range"].includes(inputType)) {
+        const nextVal = action === "clear" ? "" : String(opts.text ?? "");
+        const proto = Object.getPrototypeOf(el);
+        const desc = Object.getOwnPropertyDescriptor(proto, "value");
+        if (desc && desc.set) {
+          desc.set.call(el, nextVal);
+        } else {
+          el.value = nextVal;
+        }
+        el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return { status: "done" };
+      }
+
+      if (!isInViewport(el)) {
+        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      }
+      el.focus();
+      if (typeof el.select === "function") {
+        el.select();
+      } else if (el.isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      }
+      const r = el.getBoundingClientRect();
+      return { status: "ready", x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }
+
+    if (action === "check" || action === "uncheck") {
+      const targetChecked = action === "check";
+      if (isChecked(el) === targetChecked) {
+        return { status: "done", noop: true };
+      }
+    }
+
+    if (!isInViewport(el)) {
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    }
+
+    // 2-rAF geometric stability check (docs/03 section 4.1)
+    const r1 = el.getBoundingClientRect();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    if (!el.isConnected) {
+      return { status: "retry", message: "element detached during stability check" };
+    }
+    const r2 = el.getBoundingClientRect();
+    if (
+      Math.abs(r1.left - r2.left) > 0.5 ||
+      Math.abs(r1.top - r2.top) > 0.5 ||
+      Math.abs(r1.width - r2.width) > 0.5 ||
+      Math.abs(r1.height - r2.height) > 0.5
+    ) {
+      return { status: "retry", message: "element is still animating" };
+    }
+    if (r2.width <= 0 || r2.height <= 0) {
+      return { status: "retry", message: "element has empty bounding box" };
+    }
+
+    const cx = r2.left + r2.width / 2;
+    const cy = r2.top + r2.height / 2;
+
+    if (!opts.force) {
+      const hit = deepElementFromPoint(cx, cy);
+      if (hit) {
+        const hitOk =
+          hit === el ||
+          el.contains(hit) ||
+          hit.contains(el) ||
+          (hit.tagName === "LABEL" && hit.control === el);
+        if (!hitOk) {
+          return {
+            status: "retry",
+            message: "element is obscured at click point by <" + hit.tagName.toLowerCase() + ">",
+          };
+        }
+      }
+    }
+
+    if (opts.trial) {
+      return { status: "done", trial: true };
+    }
+
+    return { status: "ready", x: cx, y: cy };
+  }
+
+  function matchExpectedValue(actual, item) {
+    if (item && typeof item === "object" && "source" in item) {
+      return new RegExp(item.source, item.flags || "").test(actual);
+    }
+    return actual === String(item ?? "");
+  }
+
+  function matchContainsValue(actual, item) {
+    if (item && typeof item === "object" && "source" in item) {
+      return new RegExp(item.source, item.flags || "").test(actual);
+    }
+    return actual.includes(String(item ?? ""));
+  }
+
+  /**
+   * Evaluates overloaded Playwright DOM assertions strictly following docs/04 section 2.2:
+   * - Scalar mode: strict = true (>1 -> strict_violation; 0 elements -> ONLY .not.toBeVisible,
+   *   toBeHidden, and .not.toBeInViewport pass!).
+   * - Array collection mode (toHaveText(arr), toContainText(arr) ordered subsequence,
+   *   toHaveClass(arr), toContainClass(arr), toHaveCount(n)): multi-element evaluation.
+   */
+  function evalAssertion(steps, spec) {
+    const els = evalSteps([document], steps);
+    const kind = spec.kind;
+    const isNot = Boolean(spec.isNot);
+
+    if (kind === "toHaveCount") {
+      const actual = els.length;
+      const expected = Number(spec.expected);
+      const ok = isNot ? actual !== expected : actual === expected;
+      return ok
+        ? { status: "pass", actual }
+        : {
+            status: "retry",
+            message: "Expected locator count " + (isNot ? "not " : "") + expected + ", got " + actual,
+          };
+    }
+
+    if (spec.isArray) {
+      const expectedArr = spec.expectedArray || [];
+      if (kind === "toContainText") {
+        // Ordered subsequence (docs/04 section 2.2)!
+        const actuals = els.map((e) => normWs(rawVisibleText(e)));
+        let eIdx = 0;
+        for (let aIdx = 0; aIdx < actuals.length && eIdx < expectedArr.length; aIdx++) {
+          if (matchContainsValue(actuals[aIdx], expectedArr[eIdx])) {
+            eIdx++;
+          }
+        }
+        const matched = eIdx === expectedArr.length;
+        const ok = isNot ? !matched : matched;
+        return ok
+          ? { status: "pass" }
+          : { status: "retry", message: "Ordered subsequence mismatch: got " + JSON.stringify(actuals) };
+      }
+
+      const actuals = els.map((e) =>
+        kind === "toHaveClass" || kind === "toContainClass"
+          ? (e.getAttribute("class") || "")
+          : normWs(rawVisibleText(e)),
+      );
+      let matched = actuals.length === expectedArr.length;
+      if (matched) {
+        for (let i = 0; i < expectedArr.length; i++) {
+          if (kind === "toContainClass") {
+            const reqTokens = String(expectedArr[i]).trim().split(/\\s+/).filter(Boolean);
+            const actTokens = new Set(actuals[i].trim().split(/\\s+/).filter(Boolean));
+            if (!reqTokens.every((t) => actTokens.has(t))) {
+              matched = false;
+              break;
+            }
+          } else if (!matchExpectedValue(actuals[i], expectedArr[i])) {
+            matched = false;
+            break;
+          }
+        }
+      }
+      const ok = isNot ? !matched : matched;
+      return ok
+        ? { status: "pass" }
+        : { status: "retry", message: "Array assertion mismatch: got " + JSON.stringify(actuals) };
+    }
+
+    // Scalar single-target mode: strict = true!
+    if (els.length > 1) {
+      return {
+        status: "strict_violation",
+        message: "locator resolved to " + els.length + " elements",
+      };
+    }
+
+    if (els.length === 0) {
+      // ONLY .not.toBeVisible(), toBeHidden() (non-negated), and .not.toBeInViewport() pass on 0 elements!
+      if (
+        (kind === "toBeVisible" && isNot) ||
+        (kind === "toBeHidden" && !isNot) ||
+        (kind === "toBeInViewport" && isNot)
+      ) {
+        return { status: "pass" };
+      }
+      return { status: "retry", message: "waiting for element (0 matched)" };
+    }
+
+    const el = els[0];
+    let rawPass = false;
+    let detail = "";
+
+    switch (kind) {
+      case "toBeVisible":
+        rawPass = isElementVisible(el);
+        detail = "visible=" + rawPass;
+        break;
+      case "toBeHidden":
+        rawPass = !isElementVisible(el);
+        detail = "hidden=" + rawPass;
+        break;
+      case "toBeInViewport":
+        rawPass = isInViewport(el);
+        detail = "inViewport=" + rawPass;
+        break;
+      case "toBeEnabled":
+        rawPass = !isElementDisabled(el);
+        detail = "enabled=" + rawPass;
+        break;
+      case "toBeDisabled":
+        rawPass = isElementDisabled(el);
+        detail = "disabled=" + rawPass;
+        break;
+      case "toBeEditable":
+        rawPass = !isElementDisabled(el) && !el.readOnly;
+        detail = "editable=" + rawPass;
+        break;
+      case "toBeChecked":
+        rawPass = isChecked(el);
+        detail = "checked=" + rawPass;
+        break;
+      case "toBeFocused":
+        rawPass = document.activeElement === el || (el.getRootNode && el.getRootNode().activeElement === el);
+        detail = "focused=" + rawPass;
+        break;
+      case "toHaveText": {
+        const txt = normWs(rawVisibleText(el));
+        rawPass = matchExpectedValue(txt, spec.expected);
+        detail = "text=" + JSON.stringify(txt);
+        break;
+      }
+      case "toContainText": {
+        const txt = normWs(rawVisibleText(el));
+        rawPass = matchContainsValue(txt, spec.expected);
+        detail = "text=" + JSON.stringify(txt);
+        break;
+      }
+      case "toHaveValue": {
+        const val = String(el.value ?? "");
+        rawPass = matchExpectedValue(val, spec.expected);
+        detail = "value=" + JSON.stringify(val);
+        break;
+      }
+      case "toHaveAttribute": {
+        const hasAttr = el.hasAttribute(spec.attrName);
+        if (spec.expected === undefined) {
+          rawPass = hasAttr;
+          detail = "hasAttribute(" + spec.attrName + ")=" + hasAttr;
+        } else {
+          const attrVal = el.getAttribute(spec.attrName);
+          rawPass = attrVal !== null && matchExpectedValue(attrVal, spec.expected);
+          detail = "attr=" + JSON.stringify(attrVal);
+        }
+        break;
+      }
+      case "toHaveCSS": {
+        const cssVal = getComputedStyle(el).getPropertyValue(spec.cssProp).trim();
+        rawPass = matchExpectedValue(cssVal, spec.expected);
+        detail = spec.cssProp + "=" + JSON.stringify(cssVal);
+        break;
+      }
+      case "toHaveClass": {
+        const cls = el.getAttribute("class") || "";
+        rawPass = matchExpectedValue(cls, spec.expected);
+        detail = "class=" + JSON.stringify(cls);
+        break;
+      }
+      case "toContainClass": {
+        const cls = el.getAttribute("class") || "";
+        const reqTokens = String(spec.expected ?? "").trim().split(/\\s+/).filter(Boolean);
+        const actTokens = new Set(cls.trim().split(/\\s+/).filter(Boolean));
+        rawPass = reqTokens.every((t) => actTokens.has(t));
+        detail = "class=" + JSON.stringify(cls);
+        break;
+      }
+      case "toMatchAriaSnapshot": {
+        const snap = captureAriaNodes(el, 4).join("\\n");
+        rawPass = matchContainsValue(snap, spec.expected);
+        detail = "aria=" + JSON.stringify(snap);
+        break;
+      }
+    }
+
+    const finalOk = isNot ? !rawPass : rawPass;
+    return finalOk
+      ? { status: "pass" }
+      : { status: "retry", message: "Assertion " + (isNot ? "not." : "") + kind + " failed (" + detail + ")" };
+  }
+
+  function captureAriaNodes(rootEl, maxDepth = 3) {
+    const out = [];
+    function walk(node, depth) {
+      if (!node || out.length >= 12 || depth > maxDepth) return;
+      if (node.nodeType !== 1 || isAriaHidden(node)) return;
+      const role = computeRole(node);
+      if (role && role !== "presentation" && role !== "none") {
+        const name = computeAccessibleName(node, role);
+        let line = role;
+        if (name) line += ' "' + name.slice(0, 80) + '"';
+        if (role === "heading") {
+          const tag = node.tagName.toLowerCase();
+          if (/^h[1-6]$/.test(tag)) line += " [level=" + tag.slice(1) + "]";
+        }
+        out.push(line);
+      }
+      for (let i = 0; i < node.children.length; i++) {
+        walk(node.children[i], role ? depth + 1 : depth);
+      }
+    }
+    walk(rootEl || document.querySelector("main") || document.body, 0);
+    return out;
+  }
+
+  globalThis.__pw = {
+    queryAll: (steps) => evalSteps([document], steps),
+    count: (steps) => evalSteps([document], steps).length,
+    prepareAction,
+    evalAssertion,
+    isCheckedBySteps: (steps, expected) => {
+      const els = evalSteps([document], steps);
+      return els.length === 1 && isChecked(els[0]) === expected;
+    },
+    queryProp: (steps, prop, attrName) => {
+      const els = evalSteps([document], steps);
+      if (prop === "allTextContents") return els.map((e) => e.textContent || "");
+      if (prop === "allInnerTexts") return els.map((e) => e.innerText || "");
+      if (els.length === 0) {
+        if (prop === "isVisible" || prop === "isChecked") return false;
+        return { __err: "element not found" };
+      }
+      if (els.length > 1) {
+        return { __err: "StrictModeViolationError: resolved to " + els.length + " elements" };
+      }
+      const el = els[0];
+      switch (prop) {
+        case "isVisible": return isElementVisible(el);
+        case "isEnabled": return !isElementDisabled(el);
+        case "isDisabled": return isElementDisabled(el);
+        case "isChecked": return isChecked(el);
+        case "isEditable": return !isElementDisabled(el) && !el.readOnly;
+        case "textContent": return el.textContent;
+        case "innerText": return el.innerText;
+        case "inputValue": return String(el.value ?? "");
+        case "getAttribute": return el.getAttribute(attrName);
+        case "boundingBox": {
+          if (!isElementVisible(el)) return null;
+          const r = el.getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        }
+        default: return null;
+      }
+    },
+    captureAriaNodes,
+  };
+  return true;
+})();`;

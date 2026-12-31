@@ -3,6 +3,7 @@ node_modules/
 dist/
 coverage/
 .playweft/
+packages/playweft/native/
 *.tsbuildinfo
 *.dylib
 *.so

@@ -464,7 +464,8 @@ type SupervisedFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> +
 pub struct Engine {
     pub id: u64,
     config: EngineConfig,
-    rt: tokio::runtime::Runtime,
+    rt: Mutex<Option<tokio::runtime::Runtime>>,
+    rt_handle: tokio::runtime::Handle,
     mux: tokio::sync::Mutex<Option<Arc<CdpBrowserMux>>>,
     ports: Mutex<HashMap<u64, Arc<Port>>>,
     next_port_id: AtomicU32,
@@ -522,11 +523,13 @@ impl Engine {
             }
         });
 
+        let rt_handle = rt.handle().clone();
         let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         let engine = Arc::new(Self {
             id,
             config: config.clone(),
-            rt,
+            rt: Mutex::new(Some(rt)),
+            rt_handle: rt_handle.clone(),
             mux: tokio::sync::Mutex::new(None),
             ports: Mutex::new(HashMap::new()),
             next_port_id: AtomicU32::new(1),
@@ -537,8 +540,7 @@ impl Engine {
 
         if !config.lazy_browser {
             let eng_c = Arc::clone(&engine);
-            engine
-                .rt
+            rt_handle
                 .block_on(async move { eng_c.ensure_mux().await })
                 .map_err(|e| e.to_string())?;
         }
@@ -585,7 +587,7 @@ impl Engine {
 
         let eng = Arc::clone(self);
         let port_worker = Arc::clone(&port);
-        self.rt.spawn(async move {
+        self.rt_handle.spawn(async move {
             loop {
                 let notified = port_worker.work_notify.notified();
                 while let Some(sub) = port_worker.pop_submission() {
@@ -667,9 +669,11 @@ impl Engine {
         port.work_notify.notify_waiters();
 
         if !leased_contexts.is_empty() {
-            let mux_opt = self.rt.block_on(async { self.mux.lock().await.clone() });
+            let mux_opt = self
+                .rt_handle
+                .block_on(async { self.mux.lock().await.clone() });
             if let Some(mux) = mux_opt {
-                self.rt.spawn(async move {
+                self.rt_handle.spawn(async move {
                     for cid in leased_contexts {
                         let _ = mux.release_context(&cid).await;
                     }
@@ -906,9 +910,14 @@ impl Engine {
         for h in handles {
             self.close_port(h);
         }
-        let mux_opt = self.rt.block_on(async { self.mux.lock().await.take() });
+        let mux_opt = self
+            .rt_handle
+            .block_on(async { self.mux.lock().await.take() });
         if let Some(mux) = mux_opt {
             mux.shutdown();
+        }
+        if let Some(rt) = self.rt.lock().take() {
+            rt.shutdown_timeout(Duration::from_millis(500));
         }
     }
 
