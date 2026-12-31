@@ -1,5 +1,5 @@
-import { scanDirectoryCompat } from "./compat-guard.ts";
-import { runPlayweftSuite, type RunnerCliOptions } from "./runner.ts";
+import { scanDirectoryCompat } from "./compat-guard";
+import { runPlayweftSuite, type RunnerCliOptions } from "./runner";
 
 export const PLAYWEFT_VERSION = "0.1.0";
 
@@ -128,8 +128,8 @@ function parseShardSpec(raw: string): { index: number; total: number } {
   return { index, total };
 }
 
-async function main(): Promise<void> {
-  const parsed = parseCliArgs(process.argv.slice(2));
+export async function runCliMain(argv: string[] = process.argv.slice(2)): Promise<void> {
+  const parsed = parseCliArgs(argv);
   if (parsed.command === "version") {
     console.log(`Version ${PLAYWEFT_VERSION}`);
     return;
@@ -159,7 +159,7 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) {
-  main().catch((err) => {
+  runCliMain().catch((err) => {
     console.error(err instanceof Error ? (err.stack ?? err.message) : String(err));
     process.exit(1);
   });

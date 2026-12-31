@@ -1,6 +1,6 @@
-import type { APIRequestContext } from "./network.ts";
-import type { BrowserContext, Page } from "./page.ts";
-import type { DeviceDescriptor, PlaywrightTestConfig, UseOptions } from "./types.ts";
+import type { APIRequestContext } from "./network";
+import type { BrowserContext, Page } from "./page";
+import type { DeviceDescriptor, PlaywrightTestConfig, UseOptions } from "./types";
 
 export function defineConfig(config: PlaywrightTestConfig): PlaywrightTestConfig {
   return config;

@@ -1,5 +1,5 @@
-import type { PortClient } from "./ffi-client.ts";
-import { matchesUrl, resolveWithBaseUrl } from "./glob.ts";
+import type { PortClient } from "./ffi-client";
+import { matchesUrl, resolveWithBaseUrl } from "./glob";
 import {
   JSHandle,
   Locator,
@@ -7,7 +7,7 @@ import {
   parseSelectorToStep,
   type RoleOptions,
   type TextMatchOptions,
-} from "./locator.ts";
+} from "./locator";
 import {
   APIRequestContext,
   executeRouteChain,
@@ -16,9 +16,9 @@ import {
   Response,
   Route,
   type RouteHandler,
-} from "./network.ts";
-import { Opcode } from "./protocol.ts";
-import type { UrlMatcher, UseOptions, ViewportSize } from "./types.ts";
+} from "./network";
+import { Opcode } from "./protocol";
+import type { UrlMatcher, UseOptions, ViewportSize } from "./types";
 
 let nextGlobalSubId = 1;
 
@@ -504,15 +504,27 @@ export class Page implements LocatorOwner {
   }
 
   private async fetchNetworkBody(networkId: string): Promise<Uint8Array> {
-    const { data } = await this.port.requestRaw({
-      opcode: Opcode.OpRouteDecision,
-      subcode: 2,
-      slotId: this.slotId,
-      slotGen: this.slotGen,
-      timeoutMs: this.defaultActionTimeoutMs,
-      payload: Buffer.from(JSON.stringify({ networkId }), "utf8"),
-    });
-    return data;
+    try {
+      const { data } = await this.port.requestRaw({
+        opcode: Opcode.OpRouteDecision,
+        subcode: 2,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        timeoutMs: this.defaultActionTimeoutMs,
+        payload: Buffer.from(JSON.stringify({ networkId }), "utf8"),
+      });
+      this.port.drainOnce();
+      return data;
+    } catch (err) {
+      // Ensure any preceding `requestfailed` event is drained and applied to `Request.failure()`
+      // before rejecting into user `response.body()` / `response.json()` catch blocks.
+      this.port.drainOnce();
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("net::ERR_ABORTED")) {
+        this.requestsByNetId.get(networkId)?._setFailure("net::ERR_ABORTED");
+      }
+      throw err;
+    }
   }
 
   private emit(event: string, ...args: any[]): void {

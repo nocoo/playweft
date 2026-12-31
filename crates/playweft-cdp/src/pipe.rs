@@ -433,6 +433,8 @@ impl CdpPipeTransport {
             "--headless".to_string(),
             "--remote-debugging-pipe".to_string(),
             "--disable-gpu".to_string(),
+            "--in-process-gpu".to_string(),
+            "--enable-features=NetworkServiceInProcess2".to_string(),
             "--disable-dev-shm-usage".to_string(),
             "--disable-background-networking".to_string(),
             "--disable-background-timer-throttling".to_string(),
@@ -442,7 +444,9 @@ impl CdpPipeTransport {
             "--disable-component-update".to_string(),
             "--disable-default-apps".to_string(),
             "--disable-extensions".to_string(),
-            "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints".to_string(),
+            "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,IsolateOrigins,site-per-process".to_string(),
+            "--disable-site-isolation-trials".to_string(),
+            "--process-per-site".to_string(),
             "--disable-hang-monitor".to_string(),
             "--disable-ipc-flooding-protection".to_string(),
             "--disable-popup-blocking".to_string(),
@@ -450,11 +454,19 @@ impl CdpPipeTransport {
             "--disable-renderer-backgrounding".to_string(),
             "--disable-sync".to_string(),
             "--force-color-profile=srgb".to_string(),
+            "--hide-scrollbars".to_string(),
             "--metrics-recording-only".to_string(),
+            "--mute-audio".to_string(),
             "--no-first-run".to_string(),
             "--password-store=basic".to_string(),
             "--use-mock-keychain".to_string(),
-            format!("--renderer-process-limit={}", renderer_limit.max(1)),
+            "--disk-cache-size=1".to_string(),
+            "--media-cache-size=1".to_string(),
+            "--aggressive-cache-discard".to_string(),
+            format!(
+                "--renderer-process-limit={}",
+                renderer_limit.saturating_add(6).max(8)
+            ),
         ];
         if cfg!(target_os = "linux") {
             args.push("--no-sandbox".to_string());

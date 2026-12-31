@@ -1,6 +1,6 @@
-import type { PortClient } from "./ffi-client.ts";
-import { Opcode } from "./protocol.ts";
-import type { SelectorStep } from "./types.ts";
+import type { PortClient } from "./ffi-client";
+import { Opcode } from "./protocol";
+import type { SelectorStep } from "./types";
 
 export interface RoleOptions {
   name?: string | RegExp;

@@ -18,4 +18,5 @@ if (!("bun" in process.versions)) {
   process.exit(res.status ?? 1);
 }
 
-await import(entry);
+const mod = await import(entry);
+await mod.runCliMain();

@@ -1,4 +1,4 @@
-import type { UrlMatcher } from "./types.ts";
+import type { UrlMatcher } from "./types";
 
 /**
  * Compiles a Playwright URL glob pattern into an equivalent `RegExp`.

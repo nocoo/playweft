@@ -1,5 +1,6 @@
 import { dlopen, FFIType, ptr, suffix } from "bun:ffi";
 import { existsSync } from "node:fs";
+import { Socket } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -12,7 +13,7 @@ import {
   type OpcodeValue,
   StorageMode,
   WireStatus,
-} from "./protocol.ts";
+} from "./protocol";
 
 const ERR_BACKPRESSURE = -2;
 const ISIZE_MIN_64 = -9223372036854775808n;
@@ -69,6 +70,10 @@ function loadSymbols() {
       returns: FFIType.i64,
     },
     pw_port_notify_fd: {
+      args: [FFIType.u64, FFIType.u64],
+      returns: FFIType.i32,
+    },
+    pw_port_dup_notify_fd: {
       args: [FFIType.u64, FFIType.u64],
       returns: FFIType.i32,
     },
@@ -191,15 +196,35 @@ export class PortClient {
   private readonly subs = new Map<number, SubscriptionListener>();
   private readonly backpressureQueue: BackpressureEntry[] = [];
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private notifySocket: Socket | null = null;
   private readonly onClosedHook: () => void;
 
   constructor(engineId: bigint, portHandle: bigint, onClosedHook: () => void) {
     this.engineId = engineId;
     this.portHandle = portHandle;
     this.onClosedHook = onClosedHook;
+    const dupFd = Number(getNative().symbols.pw_port_dup_notify_fd(engineId, portHandle));
+    if (dupFd >= 0) {
+      try {
+        const sock = new Socket({ fd: dupFd, readable: true, writable: false });
+        sock.on("data", () => this.drainOnce());
+        sock.on("error", () => {});
+        sock.unref();
+        this.notifySocket = sock;
+      } catch {
+        // Fallback to timer polling if fd socket wrapping is unavailable
+      }
+    }
   }
 
   private ensurePolling(): void {
+    if (this.notifySocket) {
+      this.notifySocket.ref();
+      if (this.pending.size === 0 && this.subs.size === 0 && this.backpressureQueue.length === 0) {
+        this.notifySocket.unref();
+      }
+      return;
+    }
     if (this.pollTimer || this.closed) {
       return;
     }
@@ -417,6 +442,14 @@ export class PortClient {
       if (sawWriteCredit) {
         this.flushBackpressureQueue();
       }
+      if (
+        this.notifySocket &&
+        this.pending.size === 0 &&
+        this.subs.size === 0 &&
+        this.backpressureQueue.length === 0
+      ) {
+        this.notifySocket.unref();
+      }
     }
   }
 
@@ -428,6 +461,10 @@ export class PortClient {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.notifySocket) {
+      this.notifySocket.destroy();
+      this.notifySocket = null;
     }
     getNative().symbols.pw_port_close(this.engineId, this.portHandle);
     const err = new Error("PlayweftPortClosedError: port closed");

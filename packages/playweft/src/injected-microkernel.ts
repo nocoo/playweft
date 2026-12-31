@@ -399,6 +399,7 @@ export const MICROKERNEL_SOURCE = `(() => {
             for (const el of list) {
               if (seen.has(el)) continue;
               seen.add(el);
+              if (el.closest && el.closest("head,script,style,noscript,template")) continue;
               if (!step.includeHidden && isAriaHidden(el)) continue;
               const r = computeRole(el);
               if (r !== targetRole) continue;
@@ -456,7 +457,10 @@ export const MICROKERNEL_SOURCE = `(() => {
               if (seen.has(el)) continue;
               seen.add(el);
               const tag = el.tagName.toLowerCase();
-              if (["script", "style", "noscript", "template", "html", "head"].includes(tag)) {
+              if (["script", "style", "noscript", "template", "html", "head", "title", "meta", "link"].includes(tag)) {
+                continue;
+              }
+              if (el.closest && el.closest("head,script,style,noscript,template")) {
                 continue;
               }
               const txt = rawVisibleText(el);
@@ -717,9 +721,44 @@ export const MICROKERNEL_SOURCE = `(() => {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     }
 
-    // 2-rAF geometric stability check (docs/03 section 4.1)
+    // Geometric stability check (docs/03 section 4.1):
+    // Only wait 2 rAF frames when an active CSS transition / keyframe / Web Animation is running
+    // on the element or its ancestor chain; otherwise headless software VSync wastes ~48ms per click!
     const r1 = el.getBoundingClientRect();
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    let animating = false;
+    let curAnim = el;
+    while (curAnim && curAnim.nodeType === 1) {
+      const cTag = curAnim.tagName;
+      if (
+        cTag === "DIALOG" ||
+        curAnim.getAttribute("role") === "dialog" ||
+        curAnim.hasAttribute("data-state")
+      ) {
+        animating = true;
+        break;
+      }
+      if (typeof curAnim.getAnimations === "function") {
+        const anims = curAnim.getAnimations();
+        if (anims.some((a) => a.playState === "running")) {
+          animating = true;
+          break;
+        }
+      }
+      const st = getComputedStyle(curAnim);
+      if (
+        (st.transitionDuration && st.transitionDuration !== "0s") ||
+        (st.animationName && st.animationName !== "none")
+      ) {
+        animating = true;
+        break;
+      }
+      curAnim = curAnim.parentElement;
+    }
+    if (animating) {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    } else {
+      await Promise.resolve();
+    }
     if (!el.isConnected) {
       return { status: "retry", message: "element detached during stability check" };
     }

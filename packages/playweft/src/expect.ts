@@ -1,8 +1,8 @@
-import { resolveWithBaseUrl } from "./glob.ts";
-import { Locator } from "./locator.ts";
-import { APIResponse, Response } from "./network.ts";
-import { Page } from "./page.ts";
-import { Opcode } from "./protocol.ts";
+import { resolveWithBaseUrl } from "./glob";
+import { Locator } from "./locator";
+import { APIResponse, Response } from "./network";
+import { Page } from "./page";
+import { Opcode } from "./protocol";
 
 export class ExpectError extends Error {
   constructor(message: string) {
@@ -678,7 +678,7 @@ export const expect: ExpectFunction = Object.assign(
         pollConfig: {
           fn,
           timeoutMs: options.timeout ?? globalDefaultExpectTimeoutMs,
-          intervals: options.intervals ?? [50, 100, 250, 500],
+          intervals: options.intervals ?? [10, 25, 50, 100, 250],
         },
       });
     },

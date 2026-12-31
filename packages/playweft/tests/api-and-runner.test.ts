@@ -67,11 +67,26 @@ beforeAll(() => {
       if (url.pathname === "/fail-500") {
         return new globalThis.Response("boom", { status: 500 });
       }
+      if (url.pathname === "/stream-json") {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          async start(controller) {
+            controller.enqueue(encoder.encode('{"streamed":'));
+            await Bun.sleep(45);
+            controller.enqueue(encoder.encode("true}"));
+            controller.close();
+          },
+        });
+        return new globalThis.Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
       if (url.pathname === "/app") {
         return new globalThis.Response(
           `<!doctype html>
           <html>
-            <head><title>Playweft Unit App</title></head>
+            <head><title>Playweft Unit App - Dashboard</title></head>
             <body>
               <main>
                 <h1>Dashboard</h1>
@@ -463,6 +478,25 @@ describe("Locator AST, fixture parser, dual worker caps, and full browser Runner
              const resp = await page.goto("/app");
              expect(resp?.status()).toBe(200);
 
+             // Regression test: reading response.json() inside page.on("response") before body stream completes
+             let streamedPayload: any = null;
+             const streamDone = new Promise<void>((resolveStream, rejectStream) => {
+               const onStreamResp = async (r: any) => {
+                 if (!r.url().includes("/stream-json")) return;
+                 page.off("response", onStreamResp);
+                 try {
+                   streamedPayload = await r.json();
+                   resolveStream();
+                 } catch (e) {
+                   rejectStream(e);
+                 }
+               };
+               page.on("response", onStreamResp);
+             });
+             await page.evaluate(() => fetch("/stream-json").then((r) => r.text()));
+             await streamDone;
+             expect(streamedPayload).toEqual({ streamed: true });
+
              await page.route("**/api/live-mock", async (route) => {
                await route.fulfill({ status: 200, json: { liveMock: 99 } });
              });
@@ -476,7 +510,8 @@ describe("Locator AST, fixture parser, dual worker caps, and full browser Runner
              await page.unrouteAll({ behavior: "wait" });
              expect(await page.evaluate(() => (window as any).__initRan)).toBe(true);
              expect((await page.content()).includes("Dashboard")).toBe(true);
-             await expect(page).toHaveTitle("Playweft Unit App");
+             await expect(page).toHaveTitle("Playweft Unit App - Dashboard");
+             await expect(page.getByText("Dashboard")).toBeVisible();
              await expect(page).toHaveURL(/\\/app$/);
 
              // Locator queries & matchers

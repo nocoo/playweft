@@ -154,6 +154,8 @@ pub struct Port {
     notify_read_fd: OwnedFd,
     notify_write_fd: Arc<OwnedFd>,
     work_notify: Arc<Notify>,
+    synthetic_barrier_tripped: AtomicBool,
+    synthetic_barrier: Notify,
     inbox: Mutex<PortInbox>,
     slots: Mutex<HashMap<u16, SlotLease>>,
     slot_gens: Mutex<HashMap<u16, u16>>,
@@ -172,6 +174,8 @@ impl Port {
             notify_read_fd: read_fd,
             notify_write_fd: Arc::new(write_fd),
             work_notify: Arc::new(Notify::new()),
+            synthetic_barrier_tripped: AtomicBool::new(false),
+            synthetic_barrier: Notify::new(),
             inbox: Mutex::new(PortInbox {
                 closing: false,
                 pipe_armed: false,
@@ -484,7 +488,7 @@ fn engine_registry() -> &'static Mutex<HashMap<u64, Arc<Engine>>> {
 impl Engine {
     pub fn init(config: EngineConfig) -> Result<Arc<Self>, String> {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(config.renderer_limit.clamp(2, 4))
             .enable_all()
             .thread_name("playweft-tokio")
             .build()
@@ -590,6 +594,8 @@ impl Engine {
         self.rt_handle.spawn(async move {
             loop {
                 let notified = port_worker.work_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 while let Some(sub) = port_worker.pop_submission() {
                     let eng_task = Arc::clone(&eng);
                     let port_task = Arc::clone(&port_worker);
@@ -655,27 +661,27 @@ impl Engine {
             );
         }
 
-        let leased_contexts: Vec<String> = {
+        let leased_slots: Vec<(u64, String)> = {
             let mut slots = port.slots.lock();
             slots
                 .drain()
                 .map(|(_, sl)| {
                     sl.sub_stop.store(true, Ordering::Release);
-                    sl.browser_context_id
+                    (sl.page_id, sl.browser_context_id)
                 })
                 .collect()
         };
 
         port.work_notify.notify_waiters();
 
-        if !leased_contexts.is_empty() {
+        if !leased_slots.is_empty() {
             let mux_opt = self
                 .rt_handle
                 .block_on(async { self.mux.lock().await.clone() });
             if let Some(mux) = mux_opt {
                 self.rt_handle.spawn(async move {
-                    for cid in leased_contexts {
-                        let _ = mux.release_context(&cid).await;
+                    for (pid, cid) in leased_slots {
+                        let _ = mux.release_leased_slot(pid, &cid).await;
                     }
                 });
             }
@@ -972,14 +978,33 @@ impl Engine {
             return;
         }
 
+        let outer_timeout = rem_budget.map(|ms| {
+            let grace = if matches!(
+                op,
+                RequestOpcode::OpLocatorAssert
+                    | RequestOpcode::OpPageAssert
+                    | RequestOpcode::OpLocatorAction
+            ) {
+                200
+            } else {
+                0
+            };
+            (ms, Duration::from_millis(ms.saturating_add(grace)))
+        });
+        let cancel_notified = sub.cancel_notify.notified();
+        tokio::pin!(cancel_notified);
+        cancel_notified.as_mut().enable();
+        if sub.cancel_flag.load(Ordering::Acquire) {
+            return;
+        }
         let exec_fut = self.execute_business_op(&port, op, hdr, &sub.payload, rem_budget);
         let result = tokio::select! {
-            _ = sub.cancel_notify.notified() => {
+            _ = &mut cancel_notified => {
                 return;
             }
             res = async {
-                match rem_budget {
-                    Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), exec_fut).await {
+                match outer_timeout {
+                    Some((ms, dur)) => match tokio::time::timeout(dur, exec_fut).await {
                         Ok(inner) => inner,
                         Err(_) => Err((WireStatus::Timeout, format!("operation {op:?} timed out after {ms}ms"))),
                     },
@@ -1028,17 +1053,25 @@ impl Engine {
         sub: &QueuedSubmission,
         rem_budget: Option<u64>,
     ) {
-        static BARRIER_NOTIFY: OnceLock<Notify> = OnceLock::new();
-        let barrier = BARRIER_NOTIFY.get_or_init(Notify::new);
         let hdr = sub.hdr;
 
         match hdr.subcode {
             // 0xFF01: Wait until 0xFF02 triggers barrier (tests capacity-1 SubmissionQueue vs InFlightTable!)
             0xFF01 => {
-                let wait_fut = barrier.notified();
+                let wait_barrier = async {
+                    loop {
+                        let notified = port.synthetic_barrier.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if port.synthetic_barrier_tripped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        notified.await;
+                    }
+                };
                 match rem_budget {
                     Some(ms) => {
-                        if tokio::time::timeout(Duration::from_millis(ms), wait_fut)
+                        if tokio::time::timeout(Duration::from_millis(ms), wait_barrier)
                             .await
                             .is_err()
                         {
@@ -1055,7 +1088,7 @@ impl Engine {
                             return;
                         }
                     }
-                    None => wait_fut.await,
+                    None => wait_barrier.await,
                 }
                 port.push_completion(
                     FrameKind::CommandResult,
@@ -1070,7 +1103,9 @@ impl Engine {
             }
             // 0xFF02: Trigger barrier releasing 0xFF01
             0xFF02 => {
-                barrier.notify_waiters();
+                port.synthetic_barrier_tripped
+                    .store(true, Ordering::Release);
+                port.synthetic_barrier.notify_waiters();
                 port.push_completion(
                     FrameKind::CommandResult,
                     WireStatus::Ok,
@@ -1194,7 +1229,7 @@ impl Engine {
                     && sl.slot_gen == hdr.slot_gen
                 {
                     sl.sub_stop.store(true, Ordering::Release);
-                    mux.release_context(&sl.browser_context_id)
+                    mux.release_leased_slot(sl.page_id, &sl.browser_context_id)
                         .await
                         .map_err(map_cdp_err)?;
                 }
@@ -1285,36 +1320,17 @@ impl Engine {
                         mux.set_viewport(page_id, w, h).await.map_err(map_cdp_err)?;
                     }
                     2 => {
-                        let sid = mux.main_session_id(page_id).map_err(map_cdp_err)?;
                         let scheme = args
                             .get("colorScheme")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let features = if scheme.is_empty() {
-                            vec![]
-                        } else {
-                            vec![json!({ "name": "prefers-color-scheme", "value": scheme })]
-                        };
-                        mux.transport()
-                            .send_command(
-                                Some(&sid),
-                                "Emulation.setEmulatedMedia",
-                                json!({ "features": features }),
-                                Some(timeout_dur),
-                            )
+                        mux.set_emulated_media(page_id, scheme, timeout_dur)
                             .await
                             .map_err(map_cdp_err)?;
                     }
                     3 => {
-                        let sid = mux.main_session_id(page_id).map_err(map_cdp_err)?;
                         let headers = args.get("headers").cloned().unwrap_or_else(|| json!({}));
-                        mux.transport()
-                            .send_command(
-                                Some(&sid),
-                                "Network.setExtraHTTPHeaders",
-                                json!({ "headers": headers }),
-                                Some(timeout_dur),
-                            )
+                        mux.set_extra_http_headers(page_id, headers, timeout_dur)
                             .await
                             .map_err(map_cdp_err)?;
                     }
@@ -1574,6 +1590,8 @@ impl Engine {
 
                     loop {
                         let notified = page_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
                         let cur_url = mux.current_url(page_id).map_err(map_cdp_err)?;
                         let matched = if is_regex {
                             let check_expr = format!(
@@ -1626,8 +1644,11 @@ impl Engine {
                     .and_then(Value::as_str)
                     .ok_or_else(|| (WireStatus::InputErr, "missing assert expression".into()))?;
                 let mut last_reason = String::from("assertion timed out");
+                let mut poll_step: u32 = 0;
                 loop {
                     let notified = wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     let eval_res = mux
                         .eval_in_world(
                             page_id,
@@ -1684,8 +1705,16 @@ impl Engine {
                     if now >= deadline {
                         return Err((WireStatus::AssertFail, last_reason));
                     }
+                    let backoff_ms = match poll_step {
+                        0 => 2,
+                        1 => 4,
+                        2 => 8,
+                        3 => 16,
+                        _ => 30,
+                    };
+                    poll_step = poll_step.saturating_add(1);
                     let _ = tokio::time::timeout(
-                        (deadline - now).min(Duration::from_millis(30)),
+                        (deadline - now).min(Duration::from_millis(backoff_ms)),
                         notified,
                     )
                     .await;
@@ -1707,8 +1736,11 @@ impl Engine {
                     .unwrap_or("click");
 
                 let mut last_reason = format!("waiting for locator.{action_kind} target");
+                let mut poll_step: u32 = 0;
                 let ready_val = loop {
                     let notified = wake.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
                     let eval_res = mux
                         .eval_in_world(
                             page_id,
@@ -1756,8 +1788,16 @@ impl Engine {
                     if now >= deadline {
                         return Err((WireStatus::Timeout, last_reason));
                     }
+                    let backoff_ms = match poll_step {
+                        0 => 2,
+                        1 => 4,
+                        2 => 8,
+                        3 => 16,
+                        _ => 30,
+                    };
+                    poll_step = poll_step.saturating_add(1);
                     let _ = tokio::time::timeout(
-                        (deadline - now).min(Duration::from_millis(30)),
+                        (deadline - now).min(Duration::from_millis(backoff_ms)),
                         notified,
                     )
                     .await;
@@ -1887,6 +1927,8 @@ impl Engine {
                     tokio::spawn(async move {
                         loop {
                             let notified = notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
                             if stop_flag.load(Ordering::Acquire) || port_sub.inbox.lock().closing {
                                 break;
                             }
@@ -2190,6 +2232,34 @@ pub extern "C" fn pw_port_notify_fd(engine_id: u64, port_handle: u64) -> i32 {
             return -1;
         };
         port.notify_read_fd.as_raw_fd()
+    }))
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pw_port_dup_notify_fd(engine_id: u64, port_handle: u64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(eng) = engine_registry().lock().get(&engine_id).cloned() else {
+            return -1;
+        };
+        let Some(port) = eng.ports.lock().get(&port_handle).cloned() else {
+            return -1;
+        };
+        // SAFETY: `notify_read_fd` is a valid open socket descriptor owned by `Arc<OwnedFd>`.
+        let dup_fd = unsafe { libc::dup(port.notify_read_fd.as_raw_fd()) };
+        if dup_fd >= 0 {
+            unsafe {
+                let fd_flags = libc::fcntl(dup_fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    let _ = libc::fcntl(dup_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+                let fl_flags = libc::fcntl(dup_fd, libc::F_GETFL);
+                if fl_flags >= 0 {
+                    let _ = libc::fcntl(dup_fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK);
+                }
+            }
+        }
+        dup_fd
     }))
     .unwrap_or(-1)
 }

@@ -1,10 +1,10 @@
-export { PLAYWEFT_VERSION } from "./cli-main.ts";
+export { PLAYWEFT_VERSION } from "./cli-main";
 export {
   type CompatFinding,
   scanDirectoryCompat,
   scanSourceForSafariEdgeIssues,
-} from "./compat-guard.ts";
-export { ExpectError, type ExpectFunction, expect } from "./expect.ts";
+} from "./compat-guard";
+export { ExpectError, type ExpectFunction, expect } from "./expect";
 export {
   type ActionOptions,
   ElementHandle,
@@ -13,7 +13,7 @@ export {
   Locator,
   type RoleOptions,
   type TextMatchOptions,
-} from "./locator.ts";
+} from "./locator";
 export {
   type APIFetchOptions,
   APIRequestContext,
@@ -24,10 +24,10 @@ export {
   type RouteContinueOptions,
   type RouteFulfillOptions,
   type RouteHandler,
-} from "./network.ts";
-export { BrowserContext, Clock, Keyboard, Mouse, Page } from "./page.ts";
-export { type RunnerCliOptions, type RunSummary, runPlayweftSuite } from "./runner.ts";
-export { defineConfig, devices, type TestInfo, test } from "./test-api.ts";
+} from "./network";
+export { BrowserContext, Clock, Keyboard, Mouse, Page } from "./page";
+export { type RunnerCliOptions, type RunSummary, runPlayweftSuite } from "./runner";
+export { defineConfig, devices, type TestInfo, test } from "./test-api";
 export type {
   DeviceDescriptor,
   PlaywrightProjectConfig,
@@ -36,4 +36,4 @@ export type {
   UseOptions,
   ViewportSize,
   WebServerConfig,
-} from "./types.ts";
+} from "./types";

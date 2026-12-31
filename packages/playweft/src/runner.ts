@@ -1,12 +1,12 @@
 import { existsSync, mkdirSync, appendFileSync } from "node:fs";
 import { cpus } from "node:os";
 import { dirname, relative, resolve } from "node:path";
-import { setDefaultExpectTimeout, withSoftErrorCollector } from "./expect.ts";
-import { encodeDiagnosticJsonlNative, NativeEngine, type PortClient } from "./ffi-client.ts";
-import { MICROKERNEL_SOURCE } from "./injected-microkernel.ts";
-import { APIRequestContext } from "./network.ts";
-import { BrowserContext, Page } from "./page.ts";
-import { Opcode } from "./protocol.ts";
+import { setDefaultExpectTimeout, withSoftErrorCollector } from "./expect";
+import { encodeDiagnosticJsonlNative, NativeEngine, type PortClient } from "./ffi-client";
+import { MICROKERNEL_SOURCE } from "./injected-microkernel";
+import { APIRequestContext } from "./network";
+import { BrowserContext, Page } from "./page";
+import { Opcode } from "./protocol";
 import {
   type CollectedTest,
   collectTestsFromFile,
@@ -16,13 +16,13 @@ import {
   type SuiteNode,
   type TestInfo,
   TestSkippedSignal,
-} from "./test-api.ts";
+} from "./test-api";
 import type {
   PlaywrightProjectConfig,
   PlaywrightTestConfig,
   UseOptions,
   WebServerConfig,
-} from "./types.ts";
+} from "./types";
 
 export interface RunnerCliOptions {
   configPath?: string;
@@ -413,6 +413,8 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
   }
 
   const runId = `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  // Reclaim TypeScript spec transpilation ASTs before spawning browser & measuring steady-state RSS
+  Bun.gc(true);
   const nonEmptyUnits = allUnits.filter((u) => u.tests.length > 0);
   if (nonEmptyUnits.length === 0) {
     return {
@@ -434,8 +436,8 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
   const stopWebServers = await startManagedWebServers(wsList, configDir, cwd);
 
   const engine = new NativeEngine({
-    renderer_limit: Math.min(8, Math.max(2, globalCap)),
-    warm_target: Math.min(4, Math.max(1, globalCap)),
+    renderer_limit: Math.min(6, Math.max(1, globalCap)),
+    warm_target: 0,
     default_timeout_ms: defaultTimeout,
     microkernel_source: MICROKERNEL_SOURCE,
     lazy_browser: false,
@@ -754,6 +756,26 @@ async function executeSingleCase(
     context: null,
   };
 
+  const allHookFns = [
+    ...t.suiteChain.flatMap((s) => [
+      ...s.beforeAll,
+      ...s.beforeEach,
+      ...s.afterEach,
+      ...s.afterAll,
+    ]),
+    t.fn,
+  ];
+  const requestsExplicitContext = allHookFns.some((fn) =>
+    extractFixtureNames(fn).includes("context"),
+  );
+  const canUseSharedPool =
+    !requestsExplicitContext &&
+    !mergedUse.httpCredentials &&
+    !mergedUse.offline &&
+    !mergedUse.hasTouch &&
+    !mergedUse.isMobile &&
+    !mergedUse.extraHTTPHeaders;
+
   const ensureContextAndPage = async (): Promise<{ context: BrowserContext; page: Page }> => {
     if (holder.context && holder.page) {
       return { context: holder.context, page: holder.page };
@@ -780,6 +802,7 @@ async function executeSingleCase(
         http_credentials: mergedUse.httpCredentials
           ? [mergedUse.httpCredentials.username, mergedUse.httpCredentials.password]
           : null,
+        shared_pool: canUseSharedPool,
       },
     });
 

@@ -1,7 +1,7 @@
-import type { PortClient } from "./ffi-client.ts";
-import { matchesUrl, resolveWithBaseUrl } from "./glob.ts";
-import { Opcode } from "./protocol.ts";
-import type { UrlMatcher } from "./types.ts";
+import type { PortClient } from "./ffi-client";
+import { matchesUrl, resolveWithBaseUrl } from "./glob";
+import { Opcode } from "./protocol";
+import type { UrlMatcher } from "./types";
 
 export interface HeaderEntry {
   name: string;

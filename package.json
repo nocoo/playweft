@@ -7,7 +7,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build:rust": "cargo build --release --workspace && mkdir -p packages/playweft/native && cp -f target/release/playweft-watchdog packages/playweft/native/ && (cp -f target/release/libplayweft.dylib packages/playweft/native/ 2>/dev/null || cp -f target/release/libplayweft.so packages/playweft/native/ 2>/dev/null || true)",
+    "build:rust": "cargo build --release --workspace && rm -rf packages/playweft/native && mkdir -p packages/playweft/native && cp target/release/playweft-watchdog packages/playweft/native/ && (cp target/release/libplayweft.dylib packages/playweft/native/ 2>/dev/null || cp target/release/libplayweft.so packages/playweft/native/ 2>/dev/null || true)",
     "build": "bun run build:rust",
     "test:rust": "cargo test --workspace",
     "test": "bun test",
