@@ -236,6 +236,8 @@ export async function executeSingleCaseInLane(
   beforeAllDone: Set<SuiteNode>,
   afterAllPending: SuiteNode[],
   writeDiagnostic: (frame: Record<string, unknown>) => void,
+  onDeadlineChange?: (nextTimeoutMs: number) => void,
+  onNeedsExternalAfterEach?: () => void,
 ): Promise<"passed" | "failed" | "skipped"> {
   if (t.skip) {
     return "skipped";
@@ -264,6 +266,7 @@ export async function executeSingleCaseInLane(
     setTimeout(ms: number) {
       testInfo.timeout = ms;
       deadlineCtrl.reschedule(ms);
+      onDeadlineChange?.(ms);
     },
   };
 
@@ -560,44 +563,53 @@ export async function executeSingleCaseInLane(
       await snapshotAriaBeforeClose(m);
     }
 
-    // ALWAYS run `afterEach` hooks with a bounded deadline (`P1-12` & `R2-P1-06`)!
-    if (enteredTestLifecycle) {
-      for (const s of [...t.suiteChain].reverse()) {
-        for (const hook of s.afterEach) {
-          try {
-            await withBoundedTeardown(
-              (async () => {
-                await prepareFixturesForFn(hook);
-                await hook(resolvedFixtures, testInfo);
-              })(),
-              TEARDOWN_TIMEOUT_MS,
-              "afterEach hook",
-            );
-          } catch (aeErr) {
-            cleanupErrors.push(aeErr);
-            if (aeErr instanceof Error && aeErr.message.includes("timed out after")) {
-              slot.quarantined = true;
+    // Non-cooperative timeout (`R4-P1-06`): the abandoned test body is still alive inside this
+    // Worker isolate, so do NOT run `afterEach` or fixture teardowns inside the poisoned isolate
+    // (where the abandoned body could wake up and interfere with slow cleanup). Quarantine now so
+    // the coordinator terminates this Worker immediately and runs `afterEach` on a clean isolate!
+    if (deadlineCtrl.timedOut && !bodySettled) {
+      slot.quarantined = true;
+      if (enteredTestLifecycle && t.suiteChain.some((s) => s.afterEach.length > 0)) {
+        onNeedsExternalAfterEach?.();
+      }
+    } else {
+      // Cooperative completion or failure: run `afterEach` & fixture teardowns with bounded deadlines (`P1-12`).
+      if (enteredTestLifecycle) {
+        for (const s of [...t.suiteChain].reverse()) {
+          for (const hook of s.afterEach) {
+            try {
+              await withBoundedTeardown(
+                (async () => {
+                  await prepareFixturesForFn(hook);
+                  await hook(resolvedFixtures, testInfo);
+                })(),
+                TEARDOWN_TIMEOUT_MS,
+                "afterEach hook",
+              );
+            } catch (aeErr) {
+              cleanupErrors.push(aeErr);
+              if (aeErr instanceof Error && aeErr.message.includes("timed out after")) {
+                slot.quarantined = true;
+              }
             }
           }
         }
       }
-    }
 
-    // ALWAYS run fixture teardowns with a bounded deadline (`P1-12` & `R2-P1-06`)!
-    for (const td of [...teardowns].reverse()) {
-      try {
-        await withBoundedTeardown(td(), TEARDOWN_TIMEOUT_MS, "Fixture teardown");
-      } catch (tdErr) {
-        cleanupErrors.push(tdErr);
-        if (tdErr instanceof Error && tdErr.message.includes("timed out after")) {
-          slot.quarantined = true;
+      for (const td of [...teardowns].reverse()) {
+        try {
+          await withBoundedTeardown(td(), TEARDOWN_TIMEOUT_MS, "Fixture teardown");
+        } catch (tdErr) {
+          cleanupErrors.push(tdErr);
+          if (tdErr instanceof Error && tdErr.message.includes("timed out after")) {
+            slot.quarantined = true;
+          }
         }
       }
-    }
 
-    // If the test body remained non-cooperatively pending after timeout, quarantine this WorkerSlot (`P1-13`)!
-    if (!bodySettled) {
-      slot.quarantined = true;
+      if (!bodySettled) {
+        slot.quarantined = true;
+      }
     }
   });
 
@@ -679,4 +691,44 @@ export async function executeSingleCaseInLane(
   }
 
   return "failed";
+}
+
+/**
+ * Runs a test's `afterEach` hooks inside a clean replacement Worker isolate after a
+ * non-cooperatively timed-out Worker has been hard-terminated (`R4-P1-06`).
+ */
+export async function runCaseAfterEachOnCleanLane(
+  t: CollectedTest,
+  unit: WorkUnitMeta,
+  attempt: number,
+  expectTimeout: number,
+): Promise<unknown | null> {
+  setDefaultExpectTimeout(expectTimeout);
+  let firstErr: unknown | null = null;
+  const testInfo: TestInfo = {
+    title: t.title,
+    titlePath: t.titlePath,
+    file: t.file,
+    retry: attempt - 1,
+    project: { name: unit.projectName },
+    timeout: unit.projectTimeout,
+    status: "timedOut",
+    setTimeout(ms: number) {
+      testInfo.timeout = ms;
+    },
+  };
+  for (const s of [...t.suiteChain].reverse()) {
+    for (const hook of s.afterEach) {
+      try {
+        await withBoundedTeardown(
+          Promise.resolve(hook({}, testInfo)),
+          TEARDOWN_TIMEOUT_MS,
+          "afterEach hook",
+        );
+      } catch (err) {
+        if (firstErr === null) firstErr = err;
+      }
+    }
+  }
+  return firstErr;
 }

@@ -1,6 +1,7 @@
 import { closeRawPortHandle, openWorkerPort, type PortClient } from "./ffi-client";
 import {
   executeSingleCaseInLane,
+  runCaseAfterEachOnCleanLane,
   runSuiteAfterAllHooks,
   TEARDOWN_TIMEOUT_MS,
   withBoundedTeardown,
@@ -32,6 +33,23 @@ export type LaneRequest =
       suiteScopeKey: string;
     }
   | {
+      type: "run_after_each";
+      reqId: number;
+      unit: WorkUnitMeta;
+      file: string;
+      testId: string;
+      attempt: number;
+      expectTimeout: number;
+    }
+  | {
+      type: "run_after_all_for_test";
+      reqId: number;
+      file: string;
+      testId: string;
+      projectName: string;
+      projectTimeout: number;
+    }
+  | {
       type: "finish_suite_scope";
       reqId: number;
       suiteScopeKey: string;
@@ -54,11 +72,23 @@ export type LaneResponse =
       portHandle: string;
     }
   | {
+      type: "deadline_update";
+      reqId: number;
+      timeoutMs: number;
+    }
+  | {
       type: "case_done";
       reqId: number;
       outcome: "passed" | "failed" | "skipped";
       quarantined: boolean;
+      needsAfterEach?: boolean;
+      hasAfterAll?: boolean;
       diagnostics: Array<Record<string, unknown>>;
+    }
+  | {
+      type: "after_each_done";
+      reqId: number;
+      error: string | null;
     }
   | {
       type: "scope_done";
@@ -148,6 +178,7 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
             scopeState.set(msg.suiteScopeKey, sc);
           }
           const diagnostics: Array<Record<string, unknown>> = [];
+          let needsAfterEach = false;
           const outcome = await executeSingleCaseInLane(
             target,
             msg.unit,
@@ -161,13 +192,70 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
             sc.beforeAllDone,
             sc.afterAllPending,
             (frame) => diagnostics.push(frame),
+            (timeoutMs) =>
+              postMessage({
+                type: "deadline_update",
+                reqId: msg.reqId,
+                timeoutMs,
+              }),
+            () => {
+              needsAfterEach = true;
+            },
           );
           postMessage({
             type: "case_done",
             reqId: msg.reqId,
             outcome,
             quarantined: slot.quarantined,
+            needsAfterEach,
+            hasAfterAll: sc.afterAllPending.length > 0,
             diagnostics,
+          });
+          break;
+        }
+        case "run_after_each": {
+          const tests = await loadTestsForFile(msg.file);
+          const target = tests.find((t) => t.id === msg.testId);
+          let errMsg: string | null = null;
+          if (target) {
+            const err = await runCaseAfterEachOnCleanLane(
+              target,
+              msg.unit,
+              msg.attempt,
+              msg.expectTimeout,
+            );
+            if (err) {
+              errMsg = err instanceof Error ? err.message : String(err);
+            }
+          }
+          postMessage({
+            type: "after_each_done",
+            reqId: msg.reqId,
+            error: errMsg,
+          });
+          break;
+        }
+        case "run_after_all_for_test": {
+          const tests = await loadTestsForFile(msg.file);
+          const target = tests.find((t) => t.id === msg.testId);
+          let errMsg: string | null = null;
+          if (target) {
+            const suitesWithAfterAll = target.suiteChain.filter((s) => s.afterAll.length > 0);
+            if (suitesWithAfterAll.length > 0) {
+              const err = await runSuiteAfterAllHooks(
+                suitesWithAfterAll,
+                msg.projectName,
+                msg.projectTimeout,
+              );
+              if (err) {
+                errMsg = err instanceof Error ? err.message : String(err);
+              }
+            }
+          }
+          postMessage({
+            type: "scope_done",
+            reqId: msg.reqId,
+            error: errMsg,
           });
           break;
         }

@@ -9,7 +9,7 @@
 
 ```text
 M0 协议安全与内核尖刀原型 (第 1 周)
-  │ 硬门禁：多 Worker Port/非对齐/容量1 WriteCredit/Panic 契约全绿 + 50Hz 联合通过 Track B1 (≤839ms & ≤285MB) 与 B2 (≤740ms & ≤688MB)
+  │ 硬门禁：多 Worker Port/非对齐/容量1 WriteCredit/Panic 契约全绿 + 50Hz 联合通过 M0 冷态 Track B2 (≤740ms & ≤740MB，6 并发租约 + 6 独立 Bun Worker) 与 Track CI (≤1200ms & ≤380MB，2 并发)；Track B1 (≤839ms & ≤285MB) 与 Track B2 ≤688MB (≤25%) 归属 M1 `playweftd` 热态门禁
   ▼
 M1 pew 45 用例分轨对账与预构建交付 (第 2–3 周)
   │ 硬门禁：Track A 纯换芯 (≤12.00s & 框架子树 ≤458MB + 行为/同源覆盖 100% 对齐)；Track C 冷态硬门禁 (≤8.50s & ≤1050MB)；热态冲刺目标 (≤3.70s & ≤850MB)

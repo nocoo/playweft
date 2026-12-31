@@ -1374,6 +1374,34 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
         bunExpect(responses.at(-1)?.type).toBe("error");
 
         await handler({
+          type: "run_after_each",
+          reqId: 195,
+          unit: {
+            projectIdx: 0,
+            projectName: "chromium",
+            projectTimeout: 5_000,
+            projectUse: {},
+            projectRetries: 0,
+            serialGroup: false,
+          },
+          file: specPath,
+          testId: collected.tests[0]!.id,
+          attempt: 1,
+          expectTimeout: 1_000,
+        });
+        bunExpect(responses.at(-1)?.type).toBe("after_each_done");
+
+        await handler({
+          type: "run_after_all_for_test",
+          reqId: 196,
+          file: specPath,
+          testId: collected.tests[0]!.id,
+          projectName: "chromium",
+          projectTimeout: 5_000,
+        });
+        bunExpect(responses.at(-1)?.type).toBe("scope_done");
+
+        await handler({
           type: "finish_suite_scope",
           reqId: 20,
           suiteScopeKey: "0:0",
@@ -1420,6 +1448,13 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
         bunExpect(drainErr).toBeInstanceOf(Error);
         bunExpect(drainErr?.message).toContain("RouteDrainTimeoutError");
 
+        // R4-P2-02: Late `route_paused` event arriving while `drainingRoutes` is true must be aborted, not admitted!
+        (page as any).handleBackendEvent({
+          seq: 999_000,
+          kind: "route_paused",
+          data: { networkId: "late-net", pauseId: 999, url: origin, method: "GET" },
+        });
+
         // 4. Exercise event_overrun, requestfailed, and crash backend event handlers
         let crashSeen = false;
         page.on("crash", () => {
@@ -1455,6 +1490,195 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
         port.close();
       } finally {
         engine.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  bunTest(
+    "R4-P0-01/P1-02/P1-05/P1-06: self-closing cross-origin popup forbids recycle below cap, duplicate project names isolate cleanly, dynamic setTimeout extends coordinator watchdog, and abandoned body cannot write during slow teardown",
+    async () => {
+      // 1. R4-P0-01: Fresh 1-slot engine (lease #1 -> #2, strictly below recycle_count cap=2!)
+      // Popup opens on a SECOND origin (`originB`), writes `localStorage`, and closes ITSELF
+      // BEFORE primary teardown; lease #2 at `originB` MUST observe `null`!
+      let popupSelfWrote = false;
+      const serverB = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          const u = new URL(req.url);
+          if (u.pathname === "/self-write") {
+            return new Response(
+              `<!doctype html><html><body><script>
+                localStorage.setItem("r4_popup_secret", "leaked_from_closed_popup");
+                fetch("/ack-write").then(() => window.close());
+              </script><h1>Origin B Writer</h1></body></html>`,
+              { headers: { "content-type": "text/html; charset=utf-8" } },
+            );
+          }
+          if (u.pathname === "/ack-write") {
+            popupSelfWrote = true;
+            return new Response("ok");
+          }
+          return new Response("<!doctype html><html><body><h1>Origin B</h1></body></html>", {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        },
+      });
+      const originB = `http://127.0.0.1:${serverB.port}`;
+      const eng = new NativeEngine({
+        renderer_limit: 1,
+        warm_target: 1,
+        microkernel_source: MICROKERNEL_SOURCE,
+      });
+      try {
+        const lease1 = await leaseDirectPage(eng);
+        await lease1.page.goto(`${origin}/page-cache-host`);
+        // Open popup at originB, let popup write originB localStorage and self-close BEFORE lease1 closes
+        const opened = await lease1.page.evaluate((bUrl: string) => {
+          const w = window.open(`${bUrl}/self-write`, "_blank");
+          return Boolean(w);
+        }, originB);
+        bunExpect(opened).toBe(true);
+        for (let i = 0; i < 40 && !popupSelfWrote; i++) {
+          await Bun.sleep(25);
+        }
+        bunExpect(popupSelfWrote).toBe(true);
+        await Bun.sleep(60); // allow popup's `window.close()` Target.targetDestroyed to arrive before release
+        await lease1.ctx.close();
+        lease1.port.close();
+
+        const lease2 = await leaseDirectPage(eng);
+        await lease2.page.goto(originB);
+        const leaked = await lease2.page.evaluate(() => localStorage.getItem("r4_popup_secret"));
+        bunExpect(leaked).toBeNull();
+        await lease2.ctx.close();
+        lease2.port.close();
+      } finally {
+        eng.shutdown();
+        serverB.stop(true);
+      }
+
+      // 2. R4-P1-02 + R4-P1-05 + R4-P1-06: Worker coordinator semantics
+      const dir = mkdtempSync(join(tmpdir(), "pw-r4-semantics-"));
+      const playweftEntry = join(import.meta.dir, "../src/index.ts");
+      try {
+        const subA = join(dir, "proj-a");
+        const subB = join(dir, "proj-b");
+        const { mkdirSync } = await import("node:fs");
+        mkdirSync(subA, { recursive: true });
+        mkdirSync(subB, { recursive: true });
+        const traceFile = join(dir, "dup-trace.txt");
+        writeFileSync(
+          join(subA, "a.spec.ts"),
+          `import { appendFileSync } from "node:fs";
+           import { test, expect } from ${JSON.stringify(playweftEntry)};
+           test("project A test runs", async () => {
+             appendFileSync(${JSON.stringify(traceFile)}, "A\\n");
+             expect(1).toBe(1);
+           });\n`,
+        );
+        writeFileSync(
+          join(subB, "b.spec.ts"),
+          `import { appendFileSync } from "node:fs";
+           import { test, expect } from ${JSON.stringify(playweftEntry)};
+           test("project B test runs", async () => {
+             appendFileSync(${JSON.stringify(traceFile)}, "B\\n");
+             expect(2).toBe(2);
+           });\n`,
+        );
+        writeFileSync(
+          join(dir, "playwright.config.ts"),
+          `export default {
+             workers: 1,
+             projects: [
+               { name: "dup", testDir: "./proj-a" },
+               { name: "dup", testDir: "./proj-b" },
+             ],
+           };\n`,
+        );
+        const dupSummary = await runPlayweftSuite({ cwd: dir });
+        bunExpect(dupSummary.passed).toBe(2);
+        bunExpect(dupSummary.failed).toBe(0);
+        const trace = readFileSync(traceFile, "utf8");
+        bunExpect(trace).toContain("A");
+        bunExpect(trace).toContain("B");
+
+        // R4-P1-05: Ambiguous dependency project name must throw explicitly
+        const ambDir = mkdtempSync(join(tmpdir(), "pw-r4-ambig-"));
+        try {
+          writeFileSync(
+            join(ambDir, "app.spec.ts"),
+            `import { test, expect } from ${JSON.stringify(playweftEntry)};
+             test("app", async () => { expect(1).toBe(1); });\n`,
+          );
+          writeFileSync(
+            join(ambDir, "playwright.config.ts"),
+            `export default {
+               testDir: ".",
+               projects: [
+                 { name: "setup", testMatch: "app.spec.ts" },
+                 { name: "setup", testMatch: "app.spec.ts" },
+                 { name: "app", testMatch: "app.spec.ts", dependencies: ["setup"] },
+               ],
+             };\n`,
+          );
+          let ambErr: Error | null = null;
+          try {
+            await runPlayweftSuite({ cwd: ambDir, projectsFilter: ["app"] });
+          } catch (e) {
+            ambErr = e as Error;
+          }
+          bunExpect(ambErr?.message).toContain("Ambiguous dependency project");
+        } finally {
+          rmSync(ambDir, { recursive: true, force: true });
+        }
+
+        // R4-P1-06: Delayed abandoned test body MUST NOT execute during a slow afterEach!
+        const poisonDir = mkdtempSync(join(tmpdir(), "pw-r4-slow-td-"));
+        try {
+          const poisonFlag = join(poisonDir, "abandoned-wrote.flag");
+          const afterEachFlag = join(poisonDir, "aftereach-ran.flag");
+          writeFileSync(
+            join(poisonDir, "playwright.config.ts"),
+            `export default { testDir: ".", workers: 1, timeout: 80, retries: 0 };\n`,
+          );
+          writeFileSync(
+            join(poisonDir, "slow-td.spec.ts"),
+            `import { writeFileSync } from "node:fs";
+             import { test } from ${JSON.stringify(playweftEntry)};
+             test.afterEach(async () => {
+               await new Promise((r) => setTimeout(r, 200));
+               writeFileSync(${JSON.stringify(afterEachFlag)}, "ok");
+             });
+             test("dynamic setTimeout extends short project timeout via deadline_update", async () => {
+               test.setTimeout(600);
+               await new Promise((r) => setTimeout(r, 120));
+             });
+             test("non-cooperative body cannot write during slow afterEach", async () => {
+               setTimeout(() => {
+                 writeFileSync(${JSON.stringify(poisonFlag)}, "POISONED");
+               }, 120);
+               await new Promise(() => {});
+             });
+             test.describe("serial quarantine cleanup", () => {
+               test.describe.configure({ mode: "serial" });
+               test.afterEach(() => {});
+               test.afterAll(() => {});
+               test("serial timeout triggers clean-lane afterEach and afterAll", async () => {
+                 await new Promise(() => {});
+               });
+             });\n`,
+          );
+          const pSum = await runPlayweftSuite({ cwd: poisonDir });
+          bunExpect(pSum.passed).toBe(1);
+          bunExpect(pSum.failed).toBe(2);
+          bunExpect(existsSync(afterEachFlag)).toBe(true);
+          bunExpect(existsSync(poisonFlag)).toBe(false);
+        } finally {
+          rmSync(poisonDir, { recursive: true, force: true });
+        }
+      } finally {
         rmSync(dir, { recursive: true, force: true });
       }
     },

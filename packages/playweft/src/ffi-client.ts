@@ -615,6 +615,9 @@ export class PortClient {
     timeoutMs?: number;
     body?: unknown;
   }): Promise<{ targetSeq: number; value: T; reqId: number }> {
+    // Establish absolute deadline BEFORE JSON serialization (`R4-P1-07`) so large-body encoding
+    // counts against the same end-to-end budget as chunk upload and CDP execution.
+    const deadlineAtMs = this.computeDeadlineAtMs(spec.timeoutMs);
     const payload = spec.body !== undefined ? encodeJsonPayload(spec.body) : new Uint8Array(0);
     return this.requestRaw({
       opcode: spec.opcode,
@@ -622,6 +625,7 @@ export class PortClient {
       slotId: spec.slotId,
       slotGen: spec.slotGen,
       timeoutMs: spec.timeoutMs,
+      deadlineAtMs,
       payload,
     }).then(({ targetSeq, data, reqId }) => {
       const value = (data.byteLength > 0 ? JSON.parse(textDecoder.decode(data)) : {}) as T;
@@ -630,7 +634,7 @@ export class PortClient {
   }
 
   async requestRaw(
-    spec: RawRequestSpec,
+    spec: RawRequestSpec & { deadlineAtMs?: number | null },
   ): Promise<{ targetSeq: number; data: Uint8Array; reqId: number }> {
     if (this.closed) {
       throw new Error("PlayweftPortClosedError: port is closed");
@@ -639,8 +643,11 @@ export class PortClient {
     if (rawPayload.byteLength > MAX_CHUNKED_REQ_BYTES) {
       throw new RangeError(`Payload length ${rawPayload.byteLength} exceeds 256 MiB limit`);
     }
-    // Establish the single absolute operation deadline BEFORE chunk upload (`R3-P1-08`)!
-    const deadlineAtMs = this.computeDeadlineAtMs(spec.timeoutMs);
+    // Establish the single absolute operation deadline BEFORE chunk upload (`R3-P1-08` & `R4-P1-07`)!
+    const deadlineAtMs =
+      spec.deadlineAtMs !== undefined
+        ? spec.deadlineAtMs
+        : this.computeDeadlineAtMs(spec.timeoutMs);
     if (
       rawPayload.byteLength > LARGE_UPLOAD_THRESHOLD_BYTES &&
       ((spec.hdrFlags ?? 0) & HDR_FLAG_TRANSPORT_CONTROL) === 0

@@ -138,6 +138,17 @@ struct InFlightEntry {
     cancel_notify: Arc<Notify>,
 }
 
+struct LargePayloadBudgetGuard {
+    bytes: usize,
+    live_bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for LargePayloadBudgetGuard {
+    fn drop(&mut self) {
+        self.live_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 struct QueuedSubmission {
     settle_token: u64,
     hdr: RequestHeader,
@@ -146,6 +157,7 @@ struct QueuedSubmission {
     submitted_at: Instant,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
+    _large_budget: Option<LargePayloadBudgetGuard>,
 }
 
 /// Tracks active operations and lease-wide cancellation so `OpCtxRelease` cancels and quiesces
@@ -261,6 +273,7 @@ pub struct Port {
     #[cfg(any(test, feature = "test-synthetic-ops"))]
     synthetic_barrier: Notify,
     inbox: Mutex<PortInbox>,
+    live_large_bytes: Arc<AtomicUsize>,
     slots: Mutex<HashMap<u16, SlotLease>>,
     slot_gens: Mutex<HashMap<u16, u16>>,
     retired_slots: Mutex<HashSet<u16>>,
@@ -303,6 +316,7 @@ impl Port {
                 chunk_uploads: HashMap::new(),
                 chunk_bytes_total: 0,
             }),
+            live_large_bytes: Arc::new(AtomicUsize::new(0)),
             slots: Mutex::new(HashMap::new()),
             slot_gens: Mutex::new(HashMap::new()),
             retired_slots: Mutex::new(HashSet::new()),
@@ -712,6 +726,7 @@ pub struct Engine {
     supervisor_exited: Arc<AtomicBool>,
     scheduler: Mutex<SchedulerRuntimeState>,
     live_tree_rss_kb: AtomicU64,
+    live_telemetry_ms: AtomicU64,
     live_control_rtt_us: AtomicU64,
     live_heartbeat_failed: AtomicBool,
     shutdown_flag: AtomicBool,
@@ -757,8 +772,9 @@ fn count_open_fds() -> usize {
     32
 }
 
-/// Samples current resident memory (KB) of `root_pid` and all descendant processes (`R3-P1-05`).
-fn sample_process_tree_rss_kb(root_pid: u32) -> u64 {
+/// Samples current resident memory (KB) of `root_pid` and all descendant processes (`R3-P1-05` & `R4-P2-01`).
+/// Returns `None` when sampling fails so callers never mistake errors for a healthy low-memory reading.
+fn sample_process_tree_rss_kb(root_pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64) / 1024;
@@ -802,7 +818,7 @@ fn sample_process_tree_rss_kb(root_pid: u32) -> u64 {
             }
         }
         if total_kb > 0 {
-            return total_kb;
+            return Some(total_kb);
         }
     }
 
@@ -842,12 +858,12 @@ fn sample_process_tree_rss_kb(root_pid: u32) -> u64 {
                 }
             }
             if total_kb > 0 {
-                return total_kb;
+                return Some(total_kb);
             }
         }
     }
 
-    64 * 1024
+    None
 }
 
 fn detect_container_or_env_caps(host_cpu: f64, host_mem_mb: f64) -> (f64, f64) {
@@ -997,13 +1013,14 @@ impl Engine {
                 tick_seq: 0,
                 started_at: Instant::now(),
             }),
-            live_tree_rss_kb: AtomicU64::new(64 * 1024),
-            live_control_rtt_us: AtomicU64::new(1000),
+            live_tree_rss_kb: AtomicU64::new(0),
+            live_telemetry_ms: AtomicU64::new(0),
+            live_control_rtt_us: AtomicU64::new(0),
             live_heartbeat_failed: AtomicBool::new(false),
             shutdown_flag: AtomicBool::new(false),
         });
 
-        // Background 500ms real process-tree RSS & control-plane heartbeat telemetry loop (`R3-P1-05`).
+        // Background 500ms real process-tree RSS & control-plane heartbeat telemetry loop (`R3-P1-05` & `R4-P2-01`).
         let eng_tel = Arc::downgrade(&engine);
         let self_pid = std::process::id();
         rt_handle.spawn(async move {
@@ -1019,10 +1036,18 @@ impl Engine {
                 if eng.shutdown_flag.load(Ordering::Acquire) {
                     break;
                 }
-                if let Ok(kb) =
-                    tokio::task::spawn_blocking(move || sample_process_tree_rss_kb(self_pid)).await
+                let elapsed_ms = { eng.scheduler.lock().started_at.elapsed().as_millis() as u64 };
+                match tokio::task::spawn_blocking(move || sample_process_tree_rss_kb(self_pid))
+                    .await
                 {
-                    eng.live_tree_rss_kb.store(kb, Ordering::Release);
+                    Ok(Some(kb)) => {
+                        eng.live_tree_rss_kb.store(kb, Ordering::Release);
+                        eng.live_telemetry_ms
+                            .store(elapsed_ms.max(1), Ordering::Release);
+                    }
+                    _ => {
+                        eng.live_tree_rss_kb.store(0, Ordering::Release);
+                    }
                 }
                 let mux_opt = { eng.mux.try_lock().ok().and_then(|g| g.clone()) };
                 if let Some(m) = mux_opt {
@@ -1071,7 +1096,8 @@ impl Engine {
 
         let rlimit_now = query_rlimit_nofile();
         let fd_used = count_open_fds();
-        let live_tree_rss_mb = (self.live_tree_rss_kb.load(Ordering::Acquire) as f64) / 1024.0;
+        let live_tree_rss_kb = self.live_tree_rss_kb.load(Ordering::Acquire);
+        let last_tel_ms = self.live_telemetry_ms.load(Ordering::Acquire);
         let rtt_cdp_ms = (self.live_control_rtt_us.load(Ordering::Acquire) as f64) / 1000.0;
         let heartbeat_failed = self.live_heartbeat_failed.load(Ordering::Acquire);
         let l_bun_ms = (bun_lag_us as f64) / 1000.0;
@@ -1089,12 +1115,20 @@ impl Engine {
             active_total.saturating_add(fd_slots)
         };
         let allowed = dyn_fd_total.min(st.controller.c_cap);
+        let real_elapsed_ms = st.started_at.elapsed().as_millis() as u64;
+        let telemetry_stale = real_elapsed_ms > 2_000
+            && (live_tree_rss_kb == 0 || real_elapsed_ms.saturating_sub(last_tel_ms) > 5_000);
         let m_ratio = if let Ok(force_m) = std::env::var("PLAYWEFT_FORCE_M_RATIO")
             && let Ok(v) = force_m.trim().parse::<f64>()
         {
             v
+        } else if live_tree_rss_kb > 0 && !telemetry_stale {
+            ((live_tree_rss_kb as f64 / 1024.0) / st.mem_budget_mb).clamp(0.0, 2.0)
+        } else if telemetry_stale {
+            // Degrade conservatively when telemetry is unavailable/stale (`R4-P2-01`) instead of assuming healthy low RSS.
+            0.78
         } else {
-            (live_tree_rss_mb / st.mem_budget_mb).clamp(0.0, 2.0)
+            0.0
         };
         let tick = st.tick_seq;
         let now_ms = if let Ok(step_str) = std::env::var("PLAYWEFT_SCHED_TICK_STEP_MS")
@@ -1297,19 +1331,21 @@ impl Engine {
         port.work_notify.notify_waiters();
 
         if !leased_slots.is_empty() {
+            // Abrupt/forced port closure (including Worker quarantine termination) ALWAYS prohibits
+            // recycling and disposes the context (`R4-P1-04`).
             if sync_release {
                 self.rt_handle.block_on(async move {
                     for (mux, _pid, cid, lc) in leased_slots {
-                        lc.await_quiesced(Duration::from_secs(2)).await;
-                        let _ = mux.release_context(&cid).await;
+                        let _ = lc.await_quiesced(Duration::from_secs(2)).await;
+                        let _ = mux.release_context_with_policy(&cid, false).await;
                     }
                 });
             } else {
                 for (mux, _pid, cid, lc) in leased_slots {
                     let mux_ref = Arc::clone(&mux);
                     mux_ref.spawn_tracked_cleanup(async move {
-                        lc.await_quiesced(Duration::from_secs(2)).await;
-                        let _ = mux.release_context(&cid).await;
+                        let _ = lc.await_quiesced(Duration::from_secs(2)).await;
+                        let _ = mux.release_context_with_policy(&cid, false).await;
                     });
                 }
             }
@@ -1350,6 +1386,7 @@ impl Engine {
                                     g.chunk_bytes_total.saturating_sub(removed.len());
                             }
                         } else {
+                            let live_large = port.live_large_bytes.load(Ordering::Acquire);
                             let next_total = g.chunk_bytes_total.saturating_add(chunk_data.len());
                             let cur_upload_len = g
                                 .chunk_uploads
@@ -1357,7 +1394,7 @@ impl Engine {
                                 .map(Vec::len)
                                 .unwrap_or(0)
                                 .saturating_add(chunk_data.len());
-                            if next_total > MAX_CHUNKED_REQ_BYTES
+                            if next_total.saturating_add(live_large) > MAX_CHUNKED_REQ_BYTES
                                 || cur_upload_len > MAX_CHUNKED_REQ_BYTES
                             {
                                 return ERR_BLOB_QUOTA;
@@ -1496,7 +1533,7 @@ impl Engine {
             let submitted_at = Instant::now();
             let cancel_flag = Arc::new(AtomicBool::new(false));
             let cancel_notify = Arc::new(Notify::new());
-            let (settle_token, final_payload) = {
+            let (settle_token, final_payload, large_budget) = {
                 let mut g = port.inbox.lock();
                 if g.closing {
                     return ERR_PORT_CLOSED;
@@ -1516,13 +1553,22 @@ impl Engine {
                     g.need_control_credit = true;
                     return ERR_BACKPRESSURE;
                 }
-                // Consume chunk upload ONLY AFTER control admission succeeds (`R3-P1-01`)!
-                let resolved = if let Some(cid) = chunk_ref_id {
+                // Transfer chunk upload bytes into RAII `LargePayloadBudgetGuard` (`R4-P1-08`) so
+                // memory stays accounted from staging through dispatch until the payload is dropped!
+                let (resolved, guard) = if let Some(cid) = chunk_ref_id {
                     let buf = g.chunk_uploads.remove(&cid).unwrap();
-                    g.chunk_bytes_total = g.chunk_bytes_total.saturating_sub(buf.len());
-                    Bytes::from(buf)
+                    let blen = buf.len();
+                    g.chunk_bytes_total = g.chunk_bytes_total.saturating_sub(blen);
+                    port.live_large_bytes.fetch_add(blen, Ordering::AcqRel);
+                    (
+                        Bytes::from(buf),
+                        Some(LargePayloadBudgetGuard {
+                            bytes: blen,
+                            live_bytes: Arc::clone(&port.live_large_bytes),
+                        }),
+                    )
                 } else {
-                    payload
+                    (payload, None)
                 };
                 let tok = g.next_settle_token;
                 g.next_settle_token = g.next_settle_token.wrapping_add(1).max(1);
@@ -1539,7 +1585,7 @@ impl Engine {
                         cancel_notify: Arc::clone(&cancel_notify),
                     },
                 );
-                (tok, resolved)
+                (tok, resolved, guard)
             };
             let port_c = Arc::clone(&port);
             let owner = TaskOwner {
@@ -1559,6 +1605,7 @@ impl Engine {
                 submitted_at,
                 cancel_flag,
                 cancel_notify,
+                _large_budget: large_budget,
             };
             let sender = { self.task_tx.lock().clone() };
             if let Some(eng) = engine_registry().lock().get(&self.id).cloned()
@@ -1606,13 +1653,21 @@ impl Engine {
                 g.need_inflight_credit = true;
                 return ERR_BACKPRESSURE;
             }
-            let final_payload = if let Some(cid) = chunk_ref_id {
-                // Consume the assembled upload ONLY AFTER admission succeeds so retries never lose it (`R2-P1-01`)!
+            let (final_payload, large_budget) = if let Some(cid) = chunk_ref_id {
+                // Transfer the assembled upload bytes into `LargePayloadBudgetGuard` (`R4-P1-08`)!
                 let buf = g.chunk_uploads.remove(&cid).unwrap();
-                g.chunk_bytes_total = g.chunk_bytes_total.saturating_sub(buf.len());
-                Bytes::from(buf)
+                let blen = buf.len();
+                g.chunk_bytes_total = g.chunk_bytes_total.saturating_sub(blen);
+                port.live_large_bytes.fetch_add(blen, Ordering::AcqRel);
+                (
+                    Bytes::from(buf),
+                    Some(LargePayloadBudgetGuard {
+                        bytes: blen,
+                        live_bytes: Arc::clone(&port.live_large_bytes),
+                    }),
+                )
             } else {
-                payload
+                (payload, None)
             };
             let tok = g.next_settle_token;
             g.next_settle_token = g.next_settle_token.wrapping_add(1).max(1);
@@ -1638,6 +1693,7 @@ impl Engine {
                 submitted_at,
                 cancel_flag,
                 cancel_notify,
+                _large_budget: large_budget,
             });
         }
 
@@ -2110,8 +2166,8 @@ impl Engine {
                     };
                     if should_release {
                         lifecycle.cancel();
-                        lifecycle.await_quiesced(Duration::from_secs(2)).await;
-                        let _ = mux.release_context(&ctx_id).await;
+                        let quiesced = lifecycle.await_quiesced(Duration::from_secs(2)).await;
+                        let _ = mux.release_context_with_policy(&ctx_id, quiesced).await;
                     }
                     return Err((WireStatus::Cancelled, "context lease cancelled".into()));
                 }

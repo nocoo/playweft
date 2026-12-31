@@ -553,6 +553,7 @@ export class Page implements LocatorOwner {
   private readonly activeWaiters = new Set<ActiveWaiter>();
   private readonly pageRoutes: RegisteredRoute[] = [];
   private readonly activeRouteTasks = new Set<Promise<void>>();
+  private drainingRoutes = false;
   private readonly unhandledRouteErrors: Error[] = [];
   private routeEnabledOnBackend = false;
   private readonly consoleBuffer: Array<{ type: () => string; text: () => string }> = [];
@@ -654,12 +655,24 @@ export class Page implements LocatorOwner {
 
   /** @internal */
   async _drainActiveRoutes(timeoutMs = 2_000): Promise<Error | undefined> {
-    if (this.activeRouteTasks.size > 0) {
+    // Close route handler admission immediately and drain until empty under a single absolute deadline (`R4-P2-02`).
+    this.drainingRoutes = true;
+    const deadlineAt = performance.now() + Math.max(10, timeoutMs);
+    while (this.activeRouteTasks.size > 0) {
+      const remaining = deadlineAt - performance.now();
+      if (remaining <= 0) {
+        return (
+          this._takeUnhandledRouteError() ??
+          new Error(
+            `RouteDrainTimeoutError: ${this.activeRouteTasks.size} route handler(s) did not settle within ${timeoutMs}ms`,
+          )
+        );
+      }
       let timer: ReturnType<typeof setTimeout> | null = null;
       const settled = await Promise.race([
         Promise.allSettled([...this.activeRouteTasks]).then(() => true),
         new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), Math.max(10, timeoutMs));
+          timer = setTimeout(() => resolve(false), Math.max(1, Math.ceil(remaining)));
         }),
       ]).finally(() => {
         if (timer !== null) clearTimeout(timer);
@@ -848,6 +861,17 @@ export class Page implements LocatorOwner {
           }
         }
         const route = new Route(this.port, this.slotId, this.slotGen, Number(d.pauseId), req);
+        if (this.drainingRoutes || this.closed) {
+          // Closing gate (`R4-P2-02`): never admit new user handlers during route drain; abort cleanly.
+          const settleTask = route
+            .abort("aborted")
+            .catch(() => {})
+            .finally(() => {
+              this.activeRouteTasks.delete(settleTask);
+            });
+          this.activeRouteTasks.add(settleTask);
+          break;
+        }
         const combined = [...this.ctx._contextRoutes(), ...this.pageRoutes];
         const task = executeRouteChain(combined, route, this.baseURL, (err) => {
           this.unhandledRouteErrors.push(err);
