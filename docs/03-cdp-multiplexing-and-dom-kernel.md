@@ -1,6 +1,6 @@
 # 03 · 单浏览器 CDP 多路复用、目标类型能力矩阵与 DOM 微内核
 
-> 状态：v1.2-draft（2026-12-31 · R2 审查修订）
+> 状态：v1.3-final（2026-12-31 · R3 终审收口）
 > 适用范围：多实例连接复合键、Target 类型初始化矩阵、有界预热池、一次性 Origin 状态还原、多信号唤醒与逐事件动作对齐
 
 ## 1. 全局唯一连接复合键与按 Target 类型分化的 Session 协议
@@ -15,7 +15,7 @@
    | `page` | `Page.enable`, `Page.setLifecycleEventsEnabled`, `Runtime.enable`, `Network.enable`, 按需 `Fetch.enable`, `Runtime.addBinding(__pw_wake, isolated)`, `addScriptToEvaluateOnNewDocument(worldName)`, `Emulation.*`, 递归 `Target.setAutoAttach` → `runIfWaitingForDebugger` | `context.route` 覆盖 Popup 首请求；`page.route` 在拿到新 `Page` 对象后生效 |
    | `iframe` (OOPIF) | 同 `page`（不重复设顶层视口 `Emulation`，继承父 Page 的路由表与隔离世界微内核） | 子帧请求由所属 Page + Context 路由链按优先级拦截 |
    | `worker` / `shared_worker` | **不发任何 `Page.*` / `Emulation.*`**！仅调 `Runtime.enable`, `Network.enable`, 按需 `Fetch.enable`, 递归 `Target.setAutoAttach` → `runIfWaitingForDebugger` | Worker 自身脚本的首包拉取由创建者 Frame 发起并受创建者会话拦截；内部 `fetch` 受本 Session 拦截 |
-   | `service_worker` | `Runtime.enable`, 按需 `Network`/`Fetch`（受控上下文级路由）→ `runIfWaitingForDebugger` | 遵循 Playwright 契约：`context.route` 默认拦截 SW 请求（或尊重 `serviceWorkers: 'block'` 配置） |
+   | `service_worker` | `Runtime.enable`, 按需 `Network`/`Fetch`（受控上下文级路由）→ `runIfWaitingForDebugger` | 严格区分两段：SW 自身外发网络请求可由 `context.route` 拦截（或尊重 `serviceWorkers: 'block'`）；已被活跃 SW 接管并在页面内直接由 SW 响应的请求按 Chromium 标准语义不重复走页面 `route` |
 
 3. **`Fetch` / `Network` 乱序配对与 `authRequired` 闭环**：
    `Fetch.requestPaused` 与 `Network.requestWillBeSent` 到达顺序不固定且部分拦截请求无 `networkId`；Rust 同时维护双键延时配对表（无 `networkId` 请求独立按 `fetch_request_id` 完结），并显式处理 `Fetch.authRequired`（若 Context 配置了 `httpCredentials` 则凭据响应一次，否则 `CancelAuth` 放行响应 401，绝不悬挂鉴权挑战）。内核状态机必需的 `Target.*`/`Page.*`/`Runtime.*`/`Network.*`/`Fetch.*`/`Inspector.*` 事件列入**不可裁剪内核白名单**，永不因无用户 JS 订阅而被信封扫描器丢弃。
@@ -66,11 +66,12 @@
 
 | 动作 | 前置校验项 | 物理事件序列与后置语义（对齐 PW Chromium 实现） |
 | --- | --- | --- |
-| `click` / `dblclick` | Attached + Visible + Stable(2-rAF, 滚动后复测) + Enabled/Non-Inert + 递归 Shadow/Frame `elementFromPoint` 无遮挡 | `Input.dispatchMouseEvent`: `mouseMoved`（二次复核浮层遮挡）→ `mousePressed` → `mouseReleased` + 同栈触发的导航屏障 |
+| `click` | Attached + Visible + Stable(2-rAF, 滚动后复测) + Enabled/Non-Inert + 递归 Shadow/Frame `elementFromPoint` 无遮挡 | `Input.dispatchMouseEvent`: `mouseMoved`（二次复核浮层遮挡）→ `mousePressed(clickCount: 1)` → `mouseReleased(clickCount: 1)` + 同栈触发的导航屏障 |
+| `dblclick` | 同 `click` 全部前置校验 | 连续两轮完整按下释放序列：`mouseMoved` → `mousePressed(clickCount: 1)` → `mouseReleased(clickCount: 1)` → `mousePressed(clickCount: 2)` → `mouseReleased(clickCount: 2)`（确保 `mousedown`/`mouseup`/`click` 触发两次且 `dblclick.detail === 2`） |
 | `tap` | 上述全部前置项 + **强制校验 Context 已开启 `hasTouch: true`**（未开启立即报错） | **`Input.dispatchTouchEvent`: `touchStart` → `touchEnd`**（绝不用鼠标事件冒充，保障 `pointerType === "touch"` 与 `touchstart` 组件语义一致！） |
 | `hover` | Attached + Visible + Stable(2-rAF) + 无遮挡（**不要求 Enabled**） | `Input.dispatchMouseEvent(mouseMoved)` |
-| `fill` / `clear` | Attached + Visible + Enabled + **Editable (`!readOnly`)** | 分类处理：① 标准文本 `input`/`textarea`：`focus` + 全选 + 非空调 `Input.insertText`、空串发 `Delete`/`Backspace`（由浏览器自然触发 `input`，**绝不提前伪造 `change`**）；② `date`/`time`/`color`/`range` 等非文本控件：设值并派发 `input` + `change`；③ `contenteditable`：选区清空后插入文本 |
-| `press` / `type` | Attached + 元素可聚焦（调 `focus()` 成功即可，**不强加额外 Visible/Enabled 门限**） | 逐键发送 `Input.dispatchKeyEvent` (`keyDown` / `keyUp`) |
+| `fill` / `clear` | Attached + Visible + Enabled + **Editable (`!readOnly`)** | 分类处理：① 标准文本 `input`/`textarea`：`focus` + 全选 + 非空调 `Input.insertText`、**空串固定发送 `Delete` 键**（对齐 PW `coreBundle.js`，由浏览器自然触发 `input`，绝不提前伪造 `change`）；② `date`/`time`/`color`/`range` 等非文本控件：设值并派发 `input` + `change`；③ `contenteditable`：选区清空后插入文本 |
+| `press` / `type` | Attached + 元素可聚焦（调 `focus()` 成功即可，**不强加额外 Visible/Enabled 门限**） | `press` 走 `Input.dispatchKeyEvent` (`keyDown` / `keyUp`)；`type` 逐字符判断：**位于美式标准键盘布局内的按键发 `keyDown`/`keyUp` 对，布局外字符（如中文、Emoji、非 ASCII 字符）调用 `Input.insertText`**（完全对齐 PW 键盘类型分流） |
 | `check` / `uncheck` | Attached + Visible + Stable(2-rAF) + Enabled + 无遮挡 | 先读当前勾选态（**已处于目标态则零事件幂等返回**）；否则执行物理点击 + **后置核验勾选态确实改变**（被 `preventDefault` 阻止则失败） |
 | `selectOption` | `<select>` 自身 Attached + Visible + Enabled（无隐藏或 Editable 特例）+ 等待匹配 `<option>` 存在且启用 | 更新选中项并派发冒泡 `input` 与 `change` 事件 |
 
@@ -78,5 +79,5 @@
 
 核查 `@axe-core/playwright@4.13.0` 源码确认：其跨 iframe 审计重度依赖 `frame.evaluateHandle` 返回远端句柄后调用 `handle.asElement()` 与 `elementHandle.contentFrame()`，且子帧注入异常在内部会被 `try/catch` 捕获（若未实现句柄链会导致子帧被静默跳过而假绿！），最后还会向临时空白页分块传输最高 `6e7` 字符的中间 JSON。为此：
 
-1. Playweft 完整实现 `JSHandle` 与 `ElementHandle` 核心引用链（`evaluateHandle`、`asElement`、`contentFrame`、`ownerFrame`、`jsonValue`、`dispose`）并支持 §2.2 所述 `<= 128 MiB` 分块大请求；
+1. Playweft 完整实现 `JSHandle` 与 `ElementHandle` 核心引用链（`evaluateHandle`、`asElement`、`contentFrame`、`ownerFrame`、`jsonValue`、`dispose`）并支持 `docs/02` §2.2 所述 `<= 256 MiB` UTF-8 字节分块大请求；
 2. M2 验收强制包含**嵌套子帧注入违规节点回归测试**，双引擎逐项比对审计覆盖的 Frame 数量、`violations`、`incomplete` 与目标节点路径，严禁“零子帧假绿”。
