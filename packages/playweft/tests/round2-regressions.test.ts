@@ -2035,25 +2035,68 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
           bunExpect(fSum.failed).toBe(1);
           bunExpect(fSum.passed).toBe(0);
           bunExpect(fSum.failureFramesPath).not.toBeNull();
-          bunExpect(readFileSync(fSum.failureFramesPath!, "utf8")).toContain("fixture:teardown");
+          bunExpect(readFileSync(fSum.failureFramesPath!, "utf8")).toContain(
+            "Indeterminate fixture teardown",
+          );
         } finally {
           rmSync(fixDir, { recursive: true, force: true });
         }
 
-        // R8-P1-02: Timeout inside clean-lane emergency afterEach quarantines that replacement Worker
-        // and hands remaining genuinely unstarted hooks to a bounded subsequent clean lane!
+        // R8-P1-02 & R9-P1-02 & R9-P3-02: Timeout inside clean-lane emergency afterEach quarantines that
+        // replacement Worker (preventing delayed poison write) and dispatches remaining hooks individually.
         const cleanTimeoutDir = mkdtempSync(join(tmpdir(), "pw-r8-clean-ae-"));
         try {
+          const cleanHook1Poison = join(cleanTimeoutDir, "clean-hook1-poison.flag");
           const cleanHook2Flag = join(cleanTimeoutDir, "clean-hook2.flag");
           writeFileSync(
             join(cleanTimeoutDir, "playwright.config.ts"),
-            `export default { testDir: ".", workers: 1, timeout: 80, retries: 0 };\n`,
+            `export default { testDir: ".", testMatch: [/clean-ae\\.spec\\.ts$/], workers: "1%", timeout: 80, retries: 0 };\n`,
           );
+          let missingCfgErr: Error | null = null;
+          try {
+            await runPlayweftSuite({ cwd: cleanTimeoutDir, configPath: "does-not-exist.ts" });
+          } catch (e) {
+            missingCfgErr = e as Error;
+          }
+          bunExpect(missingCfgErr?.message).toContain("Config file not found");
+          const emptyPass = await runPlayweftSuite({
+            cwd: cleanTimeoutDir,
+            passWithNoTests: true,
+            grep: /does_not_match_anything/,
+          });
+          bunExpect(emptyPass.passed).toBe(0);
+          bunExpect(emptyPass.failed).toBe(0);
+          let badProjErr: Error | null = null;
+          try {
+            await runPlayweftSuite({ cwd: cleanTimeoutDir, projectsFilter: ["no-such-proj"] });
+          } catch (e) {
+            badProjErr = e as Error;
+          }
+          bunExpect(badProjErr?.message).toContain("not found");
+          const nonChromeDir = mkdtempSync(join(tmpdir(), "pw-r9-nonchrome-"));
+          try {
+            writeFileSync(
+              join(nonChromeDir, "playwright.config.ts"),
+              `export default { testDir: ".", projects: [{ name: "safari", use: { browserName: "webkit" } }] };\n`,
+            );
+            let nonChromeErr: Error | null = null;
+            try {
+              await runPlayweftSuite({ cwd: nonChromeDir, projectsFilter: ["safari"] });
+            } catch (e) {
+              nonChromeErr = e as Error;
+            }
+            bunExpect(nonChromeErr?.message).toContain("non-Chromium");
+          } finally {
+            rmSync(nonChromeDir, { recursive: true, force: true });
+          }
           writeFileSync(
             join(cleanTimeoutDir, "clean-ae.spec.ts"),
             `import { writeFileSync } from "node:fs";
              import { test } from ${JSON.stringify(playweftEntry)};
              test.afterEach(async () => {
+               setTimeout(() => {
+                 writeFileSync(${JSON.stringify(cleanHook1Poison)}, "POISONED");
+               }, 5_250);
                await new Promise(() => {});
              });
              test.afterEach(async () => {
@@ -2066,6 +2109,8 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
           const cSum = await runPlayweftSuite({ cwd: cleanTimeoutDir });
           bunExpect(cSum.failed).toBe(1);
           bunExpect(readFileSync(cleanHook2Flag, "utf8")).toBe("ran-on-second-clean-lane");
+          await Bun.sleep(350);
+          bunExpect(existsSync(cleanHook1Poison)).toBe(false);
         } finally {
           rmSync(cleanTimeoutDir, { recursive: true, force: true });
         }

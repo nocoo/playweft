@@ -681,6 +681,13 @@ export async function executeSingleCaseInLane(
 
       if (!afterEachPoisoned) {
         for (const td of [...teardowns].reverse()) {
+          // Publish indeterminate fixture-teardown checkpoint BEFORE invoking `td()` (`R9-P1-01`)
+          // so even a coordinator watchdog kill during teardown preserves the obligation!
+          onLifecycleUpdate?.({
+            pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
+            pendingAfterEachKeys: [...remainingAfterEachKeys],
+            indeterminateHook: "fixture:teardown",
+          });
           let tdSettled = false;
           const tdPromise = Promise.resolve().then(() => td());
           void tdPromise.then(
@@ -696,16 +703,15 @@ export async function executeSingleCaseInLane(
           } catch (tdErr) {
             cleanupErrors.push(tdErr);
             if (!tdSettled) {
-              // Preserve indeterminate fixture teardown (`R8-P1-03`) so passing retries cannot hide it!
               slot.quarantined = true;
-              onLifecycleUpdate?.({
-                pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
-                pendingAfterEachKeys: [...remainingAfterEachKeys],
-                indeterminateHook: "fixture:teardown",
-              });
               break;
             }
           }
+          onLifecycleUpdate?.({
+            pendingAfterAllSuiteIds: computePendingAfterAllSuiteIds(),
+            pendingAfterEachKeys: [...remainingAfterEachKeys],
+            indeterminateHook: null,
+          });
         }
       }
 

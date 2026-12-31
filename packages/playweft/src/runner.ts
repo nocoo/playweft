@@ -1594,6 +1594,11 @@ async function executeWorkUnitInLanes(
     });
   };
 
+  const formatIndeterminateMsg = (hook: string, context: string): string =>
+    hook === "fixture:teardown"
+      ? `Indeterminate fixture teardown ${context}`
+      : `Indeterminate afterEach hook '${hook}' ${context}`;
+
   const runBoundedEmergencyAfterEach = async (
     initialLane: TerminableWorkerLane,
     t: CollectedTest,
@@ -1601,27 +1606,42 @@ async function executeWorkUnitInLanes(
     initialHookKeys: string[],
   ): Promise<{ lane: TerminableWorkerLane; error: string | null }> => {
     let lane = initialLane;
-    let remaining = [...initialHookKeys];
     let firstErr: string | null = null;
-    // Bounded replacement cap (max 3 clean-lane hops) prevents infinite replacement loops (`R8-P1-02`).
-    for (let hop = 0; hop < 3 && remaining.length > 0; hop++) {
+    let hops = 0;
+    // Dispatch ONE hook per RPC (`R9-P1-02`) so each hook gets its own independent `TEARDOWN_TIMEOUT_MS + 2s`
+    // watchdog budget, catch RPC watchdog rejections without cancelling sibling work, and cap replacements at 3 hops.
+    for (let i = 0; i < initialHookKeys.length; i++) {
+      const hookKey = initialHookKeys[i]!;
       if (isCancelled()) throw new RunCancelledError();
-      const res = await lane.runAfterEach({
-        unit: unitMeta,
-        file: t.file,
-        testId: t.id,
-        attempt,
-        expectTimeout,
-        hookKeys: remaining,
-      });
-      if (res.error && firstErr === null) {
-        firstErr = res.error;
+      let needReplace: boolean;
+      try {
+        const res = await lane.runAfterEach({
+          unit: unitMeta,
+          file: t.file,
+          testId: t.id,
+          attempt,
+          expectTimeout,
+          hookKeys: [hookKey],
+        });
+        firstErr ??= res.error;
+        needReplace = res.quarantined;
+      } catch (err) {
+        if (isCancelled() || err instanceof RunCancelledError) throw new RunCancelledError();
+        lane.quarantined = true;
+        needReplace = true;
+        firstErr ??= `Indeterminate afterEach hook '${hookKey}' failed during clean-lane recovery: ${err instanceof Error ? err.message : String(err)}`;
       }
-      if (!res.quarantined) {
-        break;
+      if (needReplace) {
+        if (hops >= 3) {
+          const remaining = initialHookKeys.slice(i + 1);
+          if (remaining.length > 0) {
+            firstErr ??= `Emergency cleanup hop limit exceeded; skipped remaining hooks [${remaining.join(", ")}]`;
+          }
+          break;
+        }
+        hops += 1;
+        lane = await replaceQuarantinedLane();
       }
-      lane = await replaceQuarantinedLane();
-      remaining = res.remainingHookKeys;
     }
     return { lane, error: firstErr };
   };
@@ -1674,7 +1694,7 @@ async function executeWorkUnitInLanes(
             reportCleanupFailure(
               t,
               attempt,
-              `Indeterminate afterEach hook '${res.indeterminateHook}' timed out inside poisoned Worker`,
+              formatIndeterminateMsg(res.indeterminateHook, "timed out inside poisoned Worker"),
             );
           }
           for (const sid of res.pendingAfterAllSuiteIds) {
@@ -1700,7 +1720,10 @@ async function executeWorkUnitInLanes(
               reportCleanupFailure(
                 t,
                 attempt,
-                `Indeterminate afterEach hook '${lc.indeterminateHook}' interrupted by hard Worker termination`,
+                formatIndeterminateMsg(
+                  lc.indeterminateHook,
+                  "interrupted by hard Worker termination",
+                ),
               );
               pendingAfterEachKeys = lc.pendingAfterEachKeys.filter(
                 (k) => k !== lc.indeterminateHook,
@@ -1853,7 +1876,7 @@ async function executeWorkUnitInLanes(
           reportCleanupFailure(
             t,
             attempt,
-            `Indeterminate afterEach hook '${res.indeterminateHook}' timed out inside poisoned Worker`,
+            formatIndeterminateMsg(res.indeterminateHook, "timed out inside poisoned Worker"),
           );
         }
         for (const sid of res.pendingAfterAllSuiteIds) {
@@ -1879,7 +1902,10 @@ async function executeWorkUnitInLanes(
             reportCleanupFailure(
               t,
               attempt,
-              `Indeterminate afterEach hook '${lc.indeterminateHook}' interrupted by hard Worker termination`,
+              formatIndeterminateMsg(
+                lc.indeterminateHook,
+                "interrupted by hard Worker termination",
+              ),
             );
             pendingAfterEachKeys = lc.pendingAfterEachKeys.filter(
               (k) => k !== lc.indeterminateHook,
