@@ -1,77 +1,75 @@
-# 07 · 分阶段实施路线图、基准门禁与生死线验收
+# 07 · 分阶段实施路线图、同分母门禁与对账验收
 
-> 状态：v1.0-draft（2026-12-31）
-> 适用范围：里程碑划分、硬性量化止损线（Kill Criteria）、自举质量体系与开源发布规范
+> 状态：v1.1-draft（2026-12-31 · R1 审查修订）
+> 适用范围：M0–M3 里程碑、与 `docs/01` 严格同源的四轨硬门禁、≥50 仓兼容矩阵与代码覆盖率对账
 
-## 1. 总体推进策略：以 `pew` 为磨刀石，设硬性生死线
+## 1. 总体推进策略：同分母硬阻断，严禁混测或跳检充数
 
-Playweft 不做漫无目的的大而全铺摊子开发，而是采用**“实测基准驱动、不达标即停机重构”**的四阶段推进路线。全盘用例最多、架构最典型的 **`pew`（45 个全栈浏览器用例）** 作为全程一号验收标杆。
+Playweft 按 **M0 → M1 → M2 → M3** 四阶段推进，所有性能与资源验收严格引用 **`docs/01` §3 单一权威四轨基准表**（同一运行必须同时通过速度与全树峰值 RSS 门禁，同时上报累计 CPU 核·秒与进程/FD 峰值；任一硬门禁未过立即阻断进入下一阶段，**严禁通过跳过可交互性校验或混入未声明的服务改造来虚增跑分**）。
 
 ```text
-M0 内核尖刀原型 (第 1 周)
-  │ 生死线：纯框架层 ≥ 4.5× 提速、内存 ≤ 20%、真 CDP 6 步可交互校验跑通 pew 首个 spec
+M0 内核与安全协议尖刀原型 (第 1 周)
+  │ 硬门禁：FFI 压力零内存错误 + 完整分动作校验下同时过 Track B1 (≤839ms & ≤285MB) 与 Track B2 (≤740ms & ≤688MB)
   ▼
-M1 pew 45 用例零改全通与 10× 热态冲刺 (第 2–3 周)
-  │ 生死线：pew 45/45 零改全绿；冷态 ≤ 8.5s (>4.3×)，playweftd 热态+预构建 ≤ 3.7s (10×)，RSS < 850MB
+M1 pew 45 用例分轨对账与 10× 热态冲刺 (第 2–3 周)
+  │ 硬门禁：Track A 纯换芯 100% 行为/覆盖集合一致；Track C 冷态 ≤8.50s & ≤1050MB，热态冲刺 ≤3.70s (10×) & ≤850MB
   ▼
-M2 全盘 50 仓兼容扩展与双极端 AIMD 调度 (第 4–5 周)
-  │ 生死线：GHA 4 核 L4 P50 ≤ 20s 零抖动；内置 Rust SPA 服、WebSocket 路由与 @axe-core 垫片就绪
+M2 全盘 ≥50 仓兼容矩阵与双极端 AIMD 调度 (第 4–5 周)
+  │ 硬门禁：≥50 仓清单逐仓跑通对账；10 代表仓 GHA Track D 测试步骤净提速 ≥3.0×、全作业 P50 ≤22s、0 重试雪崩
   ▼
-M3 AI 因果诊断协议、5 套官方 Skills 与 MIT v0.1 开源发布 (第 6 周)
-  │ 生死线：check-compat Safari/Edge 静态审查器 < 80ms；双平台预编译二进制发布 + base-ci 集成
+M3 AI 诊断 Schema、5 套官方 Skills 与 MIT v0.1 双平台发布 (第 6 周)
+  │ 硬门禁：失败帧 ≤2048B 100% 解析通过；check-compat P95 <80ms；空缓存仅换依赖双平台安装运行全绿
 ```
 
 ---
 
-## 2. 四大里程碑详细交付物与验收标准
+## 2. 四大里程碑交付物与硬性验收门禁
 
-### 2.1 M0 · 内核尖刀原型（Kernel Spike）
+### 2.1 M0 · 内核与安全协议尖刀原型（Kernel & Safety Spike）
 
 - **核心交付**：
-  1. 初始化 Cargo Workspace（Rust 1.97+，`edition = "2024"`）与 Bun 1.5 Workspace。
-  2. 实现 `playweft-cdp`（`--remote-debugging-pipe` 裸管道 + `simd-json` 零拷贝分发）与 `WarmContextPool` 预热环形池。
-  3. 裁剪打包 `< 30 KB` 的 `injected/` 页面微内核（含 Apache-2.0 ARIA Role/Name 计算核、6 步物理可交互性检查、`MutationObserver` + `__pw_wake` 零睡眠推送唤醒）。
-  4. 打通 `bun:ffi` 二进制指令帧，跑通 `goto`、`getByRole`、`click`、`fill`、`toBeVisible`、`toContainText`。
+  1. 初始化 Cargo Workspace（Rust 1.97+，`edition = "2024"`）与 Bun 1.5.0 Workspace，落地 24 字节自然对齐 `#[repr(C)]` FFI 协议、同步拷贝 `pw_submit`、`socketpair` Dekker 无漏唤醒与 `panic = "unwind"` `catch_unwind` 边界保护。
+  2. 实现 `playweft-cdp`（FD3/FD4 NUL 分帧器、转义与层级感知信封扫描器、五级 `BrowserEpoch → ContextLease → Target → FlattenedSession → Frame` 递归 Auto-Attach 状态机）及双重硬限额 `WarmContextPool`。
+  3. 交付 `< 30 KB` 隔离世界微内核（`executionContextName` 严格隐藏 `__pw_wake`、分动作完整可交互性矩阵、多信号唤醒 + 50ms 兜底节拍）。
 - **硬性止损门禁（Kill Gate）**：
-  - 在包含完整 6 步可交互性校验与真实 CDP `Input.dispatchMouseEvent` 的前提下，45 用例标准基准耗时必须 **≤ 750 ms**（即相对 Playwright 默认 `w=2` 3,359 ms 提速 **≥ 4.48×**），全树峰值内存 **≤ 380 MB**。若加入完整校验后退化至 `< 3.5×`，必须先优化 FFI 批处理与静态元素稳定性快速跳过逻辑，严禁带病进入 M1。
+  - **协议安全与反例回归**：通过强制 GC + 提交后立即覆写 `Uint8Array`、容量 1 背压、并发取消与槽位重租代际碰撞、管道拆帧/粘包/嵌套同名字段、主世界 `window.__pw_wake === undefined`、旧帧迟到唤醒作废、Shadow DOM 遮挡与 `hover` 禁用态等全部契约测试；
+  - **同分母性能与资源硬门禁（N=20 轮 P50，含完整双帧稳定性检查与真 CDP `Input`）**：
+    - **Track B1（对标 PW `w=2`: 3,359ms / 1,140.5MB）**：单次运行同时达成 **耗时 ≤ 839 ms（≥ 4.00×）且全树峰值 RSS ≤ 285 MB（≤ 25.0%）**；
+    - **Track B2（对标 PW `w=6`: 1,861ms / 2,753.5MB）**：单次运行同时达成 **耗时 ≤ 740 ms（≥ 2.51×）且全树峰值 RSS ≤ 688 MB（≤ 25.0%）**。
 
-### 2.2 M1 · `pew` 全量 45 用例 Drop-in 通关与 10× 冲刺
+### 2.2 M1 · `pew` 全量 45 用例分轨对账与预构建/热池 10× 冲刺
 
 - **核心交付**：
-  1. 补齐 Tier-1 核心 API（`page.route` 静态短路与动态回调、`APIRequestContext` Rust `reqwest` Cookie 同步、`page.clock` 虚拟时钟、19 个异步 DOM 断言 + `bun:test` 同步断言透传）。
-  2. 实现 `playweft-network` 跨无痕 Context 的不可变静态资源 RAM 缓存（`/_next/static/**` 零拷贝秒回）。
-  3. 实现 `playweft-server` 确定性进程组收割器（`< 20 ms` `killpg`）与 `playweftd` 本机热驻留守护进程。
+  1. 补齐 Tier-1 核心 API（18 个异步 DOM 断言 + `toBeOK`、Strict Mode 与 `.not` 逐次求反、单调序列 `OP_SUBSCRIBE` 事件屏障、双轨 `request` vs `page.request` Cookie 罐、`page.route` 函数回调完整语义与声明式静态短路、`page.clock`、`projects.dependencies` + `storageState` DAG 屏障、轻量 Bun `Worker` 模块隔离车道）。
+  2. 交付 `playweft-server`（Teardown 后置确定性进程组收割器）、受控构建清单静态资源加速模式、`playweftd` 本机单实例锁租约守护进程，以及 **M1 先行版最小预构建接线配方**（不推迟到 M3）。
+- **分轨独立验收门禁（拒绝混算收益）**：
+  - **Track A（纯换芯，原 `pew` 脚本 + 原 `next dev` 0 修改）**：核对用例发现数（45/45）、执行顺序、跳过数、退出码以及**相同源码映射下的前端/服务端代码覆盖集合**与原装 Playwright **100% 一致**；框架+浏览器子树峰值 RSS `≤ 475 MB（≤ 25%）`；连续 20 轮 0 Flaky；
+  - **双引擎故障差分对账**：注入 5 类破坏（弹窗遮罩挡按钮、接口 500、列表少渲染 1 项、按钮 `disabled`、重定向目标错误）及合法负向用例（404/403 边界页），在 Playwright 与 Playweft 下逐例核对**同一用例、在同一步骤、以相同断言类别失败/通过**（证明不是靠粗暴全局守卫顶替断言！）；
+  - **Track C（预构建生产服 + Playweft 全链路）**：同时报告同预构建下的 Playwright 配对耗时，并验证 Playweft 冷态 **≤ 8.50 s & 全树峰值 RSS ≤ 1,050 MB（≤ 22.4%）**，冲刺 `playweftd` 热态（含常驻 daemon 全树 RSS）**≤ 3.70 s（10.0×）& ≤ 850 MB（18.2%）**。
+
+### 2.3 M2 · 全盘 ≥50 仓兼容矩阵与双极端 AIMD 调度验收
+
+- **核心交付**：
+  1. 落地 `playweft-scheduler`（祖先链 `cgroup v2` / Apple Silicon 探针、`response.timing` 校准采样、完备四态 AIMD 状态机、500ms 独立定时器防停摆 `DRAIN`、导航并发信号量+速率令牌桶双闸、DRR 多租户防饥饿公平调度）。
+  2. 交付内置 2MB Rust `hyper` SPA 静态服、`routeWebSocket` 帧级代理，并验证上游 `@axe-core/playwright`（`4.10.x–4.13.x`）原包直跑。
 - **验收门禁**：
-  - `pew` 仓库业务测试代码 **0 行修改**（仅切换依赖 + 用 `playweft-prebuilt-wiring` 将开发态 `next dev` 切为预构建服务），**45/45 连续跑 20 轮 100% 全绿零 Flaky**；
-  - 有效性与故障注入对账：故意注入 5 处业务破坏（弹窗遮罩挡住按钮、API 返 500、列表少渲染 1 项、按钮设 `disabled`、路由重定向错误），Playweft 必须 **5/5 100% 精准标红拦截**（与 Playwright 有效性完全一致）；
-  - 本机冷启动全命令总墙钟 **≤ 8.5 s**（相对 37.0s 达 **4.35×+**），`playweftd` 热池模式总墙钟 **≤ 3.7 s（达成 10.0× 目标！）**，全树总内存 **≤ 850 MB**（≤ 原 4,678 MB 的 **18.2%**）。
+  - **≥50 仓显式兼容清单（`compat-matrix.json`）**：逐仓列出仓库名、锁定 commit、项目/分片结构、排除的纯非 Chrome 项（如 `sleepy` 的 `webkit-mobile` project 明确记为范围外排除，绝不计入已覆盖分母），逐仓实跑核对发现用例 ID 集合与通过率；
+  - **Track D（10 代表仓 GitHub Actions `ubuntu-latest` 同 commit 双引擎配对验收）**：测试步骤净耗时 **≥ 3.0× 提速**，全作业 P50 **≤ 22 s**，峰值 RSS **≤ 550 MB**，连续 10 轮 **0 次超时重试放大**；并在本机 M5 Max 上通过 8 仓同时并发启动、同固定端口冲突排队、强杀客户端断联回收与低 `RLIMIT_NOFILE` 压力测试，验证结束后守护进程资源 100% 回归空闲基线。
 
-### 2.3 M2 · 双极端自适应调度与 50 仓批量验证
+### 2.4 M3 · AI 诊断协议、5 套官方 Skills 与开源合规发布
 
 - **核心交付**：
-  1. 实现 `playweft-scheduler`（Linux `cgroup v2` / PSI 与 macOS Mach 内存探针 + TTFB/RTT 四态 AIMD 控制器 + 导航洪峰整形令牌桶 + 智能故障分类 `deferred` 重试 + `{ lock }` 命名锁）。
-  2. 实现 `playweft-server` 内置 2 MB Rust `hyper` 极速 SPA 静态服务器（直接替代 30+ 个 Vite/React 仓的 `vite preview`）。
-  3. 补齐 `routeWebSocket`（覆盖 `eagle` / `mico` / `roso`）与内置 `@axe-core/playwright` 零拷贝字节码注入垫片（覆盖 8 个无障碍审计仓）。
+  1. 交付 `playweft-recorder`（2,048 字节硬限长、凭据脱敏、50ms 采树超时降级、JSONL 原子单行 + 合法 YAML 终端摘要）。
+  2. 交付 `playweft check-compat` 与全部 **5 套官方 Skills**（`playweft-safari-edge-guard`、`playweft-author`、`playweft-prebuilt-wiring`、`playweft-validity`、`playweft-migrate`）。
+  3. 发布 `@nocoo/playweft` 及 `optionalDependencies` 原生包（`@nocoo/playweft-darwin-arm64`、`@nocoo/playweft-linux-x64-gnu`），附完整 `THIRD_PARTY_NOTICES.md` 与锁定 SHA-256 的 `browsers.json`。
 - **验收门禁**：
-  - 选取 10 个代表性个人仓（重型 Next.js `pew`/`zhe`/`ai-arsenal`、重型 Worker+SPA `otter`/`roso`/`xray`、组件库/静态站 `lizheng.dev`/`mao`、无障碍审计仓 `archy`/`geekhub`）在 GitHub Actions `ubuntu-latest` 实跑：L4 净执行耗时中位数 **下降 ≥ 60%**，连续 10 次触发 **0 次超时重试放大**。
-
-### 2.4 M3 · AI 诊断协议、5 套官方 Skills 与开源发布
-
-- **核心交付**：
-  1. 落地 `playweft-recorder` 内存环形黑匣子与 `< 2 KB` YAML/JSONL 因果失败帧。
-  2. 交付 `playweft check-compat` 极速跨浏览器（Safari/WebKit/Edge）静态扫描命令及全部 **5 套官方 Skills**（`safari-edge-guard`、`author`、`prebuilt-wiring`、`validity`、`migrate`）。
-  3. 完成双平台原生包构建与发布流水线（`@nocoo/playweft` + `@nocoo/playweft-darwin-arm64` + `@nocoo/playweft-linux-x64-gnu`），接入 `base-ci` `setup-playweft` 薄动作。
+  - 多字节超长文本、含冒号/引号特殊字符、并行失败与渲染崩溃场景下，输出的 YAML/JSONL **100% 通过 `Bun.YAML.parse` / `JSON.parse` 往返解析且字节数 `<= 2048`**；
+  - `playweft check-compat` 在 M5 Max 热缓存 ≤500 源文件基准上 **P95 < 80 ms**，正反例语料库（含无时区日期、异步剪贴板、`sticky` 滚动容器等语义陷阱）零错误改写建议；
+  - 在 macOS arm64 与 Linux x64 干净空缓存及旧版异构缓存环境下，仅替换 `package.json` 依赖执行 `bun install && bunx playwright test --shard=1/2` 一次通关。
 
 ---
 
-## 3. Playweft 自身仓库的质量与工程标准
+## 3. Playweft 自身仓库的质量门禁
 
-作为一个测试框架开源项目，`nocoo/playweft` 自身必须执行最严苛的现代工具链标准：
-
-1. **纯血工具链**：
-   - TypeScript 侧 100% 采用 **Bun 1.5.0+** 原生 `bun fmt`、`bun lint --max-warnings=0`、`bun check`、`bun test --coverage` 与 `bun build --library`（零 ESLint、零 Prettier、零 tsc 运行时转译依赖）。
-   - Rust 侧 100% 采用 **Rust 2024 Edition**（`rustc >= 1.97`），开启 `#![deny(clippy::all, unsafe_op_in_unsafe_fn)]`（仅 `playweft-ffi` 边界允许经 `miri` / 契约测试核验的最小 `unsafe extern "C"` 块），`cargo nextest` / `cargo test` 核心状态机覆盖率 ≥ 90%。
-2. **性能回归硬门禁（Benchmark Gate）**：
-   - 仓库内置 `benches/` 45 用例标准微基准套件；任何 PR 若导致单 Context 调度开销回退 `> 10%` 或空闲内存增长 `> 15 MB`，CI 直接阻断合并。
-3. **浏览器二进制零重复下载**：
-   - 默认直接识别并复用本机及 CI 现有的 `PLAYWRIGHT_BROWSERS_PATH`（macOS `~/Library/Caches/ms-playwright`、Linux `~/.cache/ms-playwright`）中的 `chromium_headless_shell-*`；缺失时由 `playweft install` 仅拉取单一精简版 `chromium_headless_shell`（体积比完整 Chrome + FFmpeg 小 50%+，彻底不装 WebKit/Firefox）。
+1. **纯血工具链**：TypeScript 侧统一使用 Bun 1.5.0+ 原生 `bun fmt --check --no-script`、`bun lint --no-script --max-warnings=0`、`bun check --no-script`、`bun test --coverage`（单测覆盖率 ≥ 90%，含全套同步/异步 `expect` 边缘差异单测）；Rust 侧统一使用 Rust 2024 Edition（`rustc >= 1.97`），`cargo clippy --all-targets -- -D warnings`，Rust 纯算法与二进制编解码层跑 `cargo miri test`，跨界层跑真实 Bun 1.5 + `libplayweft` 集成压力测试。
+2. **自动基准校验脚本**：所有门禁指标由 `scripts/verify-gates.ts` 读取原始采样 JSON 自动验算比值，任何硬门禁越界直接返回非 0 阻断 CI。
