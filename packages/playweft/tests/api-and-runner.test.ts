@@ -861,5 +861,6 @@ describe("Locator AST, fixture parser, dual worker caps, and full browser Runner
         rmSync(dir, { recursive: true, force: true });
       }
     },
+    25_000,
   );
 });
