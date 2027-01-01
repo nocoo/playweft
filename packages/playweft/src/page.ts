@@ -2,10 +2,10 @@ import { PlayweftWireError, type PortClient } from "./ffi-client";
 import { matchesUrl, resolveWithBaseUrl } from "./glob";
 import {
   ElementHandle,
+  type FilterOptions,
   JSHandle,
   Locator,
   type LocatorOwner,
-  parseSelectorToStep,
   type ResolvedElementFrames,
   type RoleOptions,
   type TextMatchOptions,
@@ -137,11 +137,20 @@ interface CdpFrameTreeNode {
   childFrames?: CdpFrameTreeNode[];
 }
 
+function routeMatchersEqual(a: UrlMatcher, b: UrlMatcher): boolean {
+  if (a === b) return true;
+  if (a instanceof RegExp && b instanceof RegExp) {
+    return a.source === b.source && a.flags === b.flags;
+  }
+  return false;
+}
+
 export class Frame implements LocatorOwner {
   readonly pageObj: Page;
   readonly frameId: string | null;
   private parentFrameObj: Frame | null = null;
   private childFramesList: Frame[] = [];
+  private childFrameUrl = "about:blank";
 
   constructor(page: Page, frameId: string | null) {
     this.pageObj = page;
@@ -149,9 +158,12 @@ export class Frame implements LocatorOwner {
   }
 
   /** @internal */
-  _setHierarchy(parent: Frame | null, children: Frame[]): void {
+  _setHierarchy(parent: Frame | null, children: Frame[], url?: string): void {
     this.parentFrameObj = parent;
     this.childFramesList = children;
+    if (typeof url === "string") {
+      this.childFrameUrl = url;
+    }
   }
 
   parentFrame(): Frame | null {
@@ -182,15 +194,19 @@ export class Frame implements LocatorOwner {
     return this.pageObj;
   }
 
+  hasConsoleOrErrorListeners(): boolean {
+    return this.pageObj.hasConsoleOrErrorListeners();
+  }
+
   resolveElementFrames(objectId: string): Promise<ResolvedElementFrames<Frame>> {
     return this.pageObj.resolveElementFrames(objectId);
   }
 
-  async url(): Promise<string> {
+  url(): string {
     if (!this.frameId) {
       return this.pageObj.url();
     }
-    return this.evaluate(() => window.location.href);
+    return this.childFrameUrl;
   }
 
   async title(): Promise<string> {
@@ -205,11 +221,15 @@ export class Frame implements LocatorOwner {
     pageFunction: ((arg: Arg) => R | Promise<R>) | string,
     arg?: Arg,
   ): Promise<R> {
-    const expr =
+    const trackMainUrl = !this.frameId && typeof pageFunction === "function";
+    const callExpr =
       typeof pageFunction === "string"
         ? pageFunction
         : `(${pageFunction.toString()})(${arg === undefined ? "undefined" : JSON.stringify(arg)})`;
-    const { value } = await this.port.requestJson<{ result?: { value?: R } }>({
+    const expr = trackMainUrl
+      ? `Promise.resolve(${callExpr}).then((__v) => ({ __pwEvalEnvelope: true, __v, __u: typeof location === "object" && location && typeof location.href === "string" ? location.href : "" }))`
+      : callExpr;
+    const { value } = await this.port.requestJson<{ result?: { value?: any } }>({
       opcode: Opcode.OpEval,
       subcode: 1,
       slotId: this.slotId,
@@ -220,7 +240,15 @@ export class Frame implements LocatorOwner {
         ...(this.frameId ? { frameId: this.frameId } : {}),
       },
     });
-    return value.result?.value as R;
+    this.port.drainOnce();
+    const raw = value.result?.value;
+    if (trackMainUrl && raw && typeof raw === "object" && raw.__pwEvalEnvelope === true) {
+      if (typeof raw.__u === "string" && raw.__u.length > 0) {
+        this.pageObj._syncMainFrameUrlFromEval(raw.__u);
+      }
+      return raw.__v as R;
+    }
+    return raw as R;
   }
 
   async evaluateHandle<T = any, Arg = undefined>(
@@ -251,13 +279,64 @@ export class Frame implements LocatorOwner {
     return new JSHandle<T>(this, objId);
   }
 
-  locator(selector: string): Locator {
+  locator(selector: string, options?: FilterOptions): Locator {
     if (this.frameId) {
       throw new Error(
         "UnsupportedApiError: child-frame Locator queries require frame.evaluate() or main-frame locators",
       );
     }
-    return this.pageObj.locator(selector);
+    return this.pageObj.locator(selector, options);
+  }
+
+  getByRole(role: string, options: RoleOptions = {}): Locator {
+    if (this.frameId) {
+      throw new Error("UnsupportedApiError: child-frame getByRole requires main-frame locators");
+    }
+    return this.pageObj.getByRole(role, options);
+  }
+
+  getByText(text: string | RegExp, options: TextMatchOptions = {}): Locator {
+    if (this.frameId) {
+      throw new Error("UnsupportedApiError: child-frame getByText requires main-frame locators");
+    }
+    return this.pageObj.getByText(text, options);
+  }
+
+  getByLabel(text: string | RegExp, options: TextMatchOptions = {}): Locator {
+    if (this.frameId) {
+      throw new Error("UnsupportedApiError: child-frame getByLabel requires main-frame locators");
+    }
+    return this.pageObj.getByLabel(text, options);
+  }
+
+  getByPlaceholder(text: string | RegExp, options: TextMatchOptions = {}): Locator {
+    if (this.frameId) {
+      throw new Error(
+        "UnsupportedApiError: child-frame getByPlaceholder requires main-frame locators",
+      );
+    }
+    return this.pageObj.getByPlaceholder(text, options);
+  }
+
+  getByTestId(testId: string | RegExp): Locator {
+    if (this.frameId) {
+      throw new Error("UnsupportedApiError: child-frame getByTestId requires main-frame locators");
+    }
+    return this.pageObj.getByTestId(testId);
+  }
+
+  getByAltText(text: string | RegExp, options: TextMatchOptions = {}): Locator {
+    if (this.frameId) {
+      throw new Error("UnsupportedApiError: child-frame getByAltText requires main-frame locators");
+    }
+    return this.pageObj.getByAltText(text, options);
+  }
+
+  getByTitle(text: string | RegExp, options: TextMatchOptions = {}): Locator {
+    if (this.frameId) {
+      throw new Error("UnsupportedApiError: child-frame getByTitle requires main-frame locators");
+    }
+    return this.pageObj.getByTitle(text, options);
   }
 }
 
@@ -447,7 +526,7 @@ export class BrowserContext {
   async unroute(matcher: UrlMatcher, handler?: RouteHandler): Promise<void> {
     for (let i = this.contextRoutes.length - 1; i >= 0; i--) {
       const r = this.contextRoutes[i]!;
-      if (r.matcher === matcher && (!handler || r.handler === handler)) {
+      if (routeMatchersEqual(r.matcher, matcher) && (!handler || r.handler === handler)) {
         this.contextRoutes.splice(i, 1);
       }
     }
@@ -456,18 +535,84 @@ export class BrowserContext {
     }
   }
 
-  async cookies(): Promise<Array<{ name: string; value: string; domain: string; path: string }>> {
+  async cookies(urls?: string | string[]): Promise<
+    Array<{
+      name: string;
+      value: string;
+      domain: string;
+      path: string;
+      expires: number;
+      httpOnly: boolean;
+      secure: boolean;
+      sameSite: "Strict" | "Lax" | "None";
+    }>
+  > {
     const primary = this.pagesList[0];
     if (!primary) return [];
     const { value } = await this.port.requestJson<{
-      cookies?: Array<{ name: string; value: string; domain: string; path: string }>;
+      cookies?: Array<{
+        name: string;
+        value: string;
+        domain?: string;
+        path?: string;
+        expires?: number;
+        session?: boolean;
+        httpOnly?: boolean;
+        secure?: boolean;
+        sameSite?: string;
+      }>;
     }>({
       opcode: Opcode.OpCtxCookies,
       subcode: 1,
       slotId: primary.slotId,
       slotGen: primary.slotGen,
     });
-    return value.cookies ?? [];
+    const normalized = (value.cookies ?? []).map((c) => {
+      const sameSite: "Strict" | "Lax" | "None" =
+        c.sameSite === "Strict" || c.sameSite === "None" || c.sameSite === "Lax"
+          ? c.sameSite
+          : "Lax";
+      const expires =
+        c.session || c.expires === undefined || c.expires <= 0 ? -1 : Number(c.expires);
+      return {
+        name: c.name,
+        value: c.value,
+        domain: c.domain ?? "",
+        path: c.path ?? "/",
+        expires,
+        httpOnly: Boolean(c.httpOnly),
+        secure: Boolean(c.secure),
+        sameSite,
+      };
+    });
+    if (urls === undefined) {
+      return normalized;
+    }
+    const urlList = (Array.isArray(urls) ? urls : [urls]).map((u) => new URL(u));
+    if (urlList.length === 0) {
+      return [];
+    }
+    const nowMs = Date.now();
+    return normalized.filter((c) => {
+      const hostOnly = !c.domain.startsWith(".");
+      const cleanDomain = c.domain.replace(/^\.+/, "").toLowerCase();
+      const expiresAtMs = c.expires <= 0 ? null : c.expires * 1000;
+      return urlList.some((targetUrl) =>
+        cookieMatchesUrl(
+          {
+            domain: cleanDomain,
+            hostOnly,
+            path: c.path,
+            secure: c.secure,
+            expiresAtMs,
+          },
+          targetUrl,
+          nowMs,
+          registrableSiteOrigin(targetUrl),
+          false,
+        ),
+      );
+    });
   }
 
   async addCookies(cookies: Array<Record<string, unknown>>): Promise<void> {
@@ -661,7 +806,7 @@ export class Page implements LocatorOwner {
         }
         ordered.push(frameObj);
         const kids = walkChildren(frameObj, node.childFrames);
-        frameObj._setHierarchy(parentFrame, kids);
+        frameObj._setHierarchy(parentFrame, kids, node.frame?.url);
         direct.push(frameObj);
       }
       return direct;
@@ -834,6 +979,10 @@ export class Page implements LocatorOwner {
         break;
       }
       case "request": {
+        const reqUrl = String(d.url ?? "");
+        if (reqUrl.startsWith("data:")) {
+          break;
+        }
         const netId = String(d.networkId ?? "");
         const prevNetId = typeof d.redirectedFrom === "string" ? d.redirectedFrom : "";
         const prevReq = prevNetId ? (this.requestsByNetId.get(prevNetId) ?? null) : null;
@@ -841,11 +990,16 @@ export class Page implements LocatorOwner {
         if (!req) {
           req = new Request({
             networkId: netId,
-            url: String(d.url ?? ""),
+            url: reqUrl,
             method: String(d.method ?? "GET"),
             headers: d.headers ?? {},
             postData: d.postData ?? null,
             resourceType: d.resourceType ?? "other",
+            isNavigationRequest:
+              typeof d.isNavigationRequest === "boolean"
+                ? d.isNavigationRequest
+                : String(d.resourceType ?? "").toLowerCase() === "document",
+            frame: this.mainFrameObj,
             redirectedFrom: prevReq,
           });
           if (netId) {
@@ -858,13 +1012,18 @@ export class Page implements LocatorOwner {
         break;
       }
       case "response": {
+        const respUrl = String(d.url ?? "");
+        if (respUrl.startsWith("data:")) {
+          break;
+        }
         const netId = d.networkId ? String(d.networkId) : "";
         let req = netId ? this.requestsByNetId.get(netId) : undefined;
         if (!req) {
           req = new Request({
             networkId: netId,
-            url: String(d.url ?? ""),
+            url: respUrl,
             method: "GET",
+            frame: this.mainFrameObj,
           });
           if (netId) {
             this.requestsByNetId.set(netId, req);
@@ -917,6 +1076,11 @@ export class Page implements LocatorOwner {
             headers: d.headers ?? {},
             postData: d.postData ?? null,
             resourceType: d.resourceType ?? "other",
+            isNavigationRequest:
+              typeof d.isNavigationRequest === "boolean"
+                ? d.isNavigationRequest
+                : String(d.resourceType ?? "").toLowerCase() === "document",
+            frame: this.mainFrameObj,
             redirectedFrom: prevReq,
           });
           if (netId) {
@@ -1020,6 +1184,14 @@ export class Page implements LocatorOwner {
     return this.currentUrlValue;
   }
 
+  /** @internal */
+  _syncMainFrameUrlFromEval(nextUrl: string): void {
+    if (nextUrl && nextUrl !== this.currentUrlValue) {
+      this.currentUrlValue = nextUrl;
+      this.notifyUrlWaiters();
+    }
+  }
+
   viewportSize(): ViewportSize | null {
     return this.viewport ? { ...this.viewport } : null;
   }
@@ -1028,11 +1200,44 @@ export class Page implements LocatorOwner {
     return this.closed;
   }
 
+  hasConsoleOrErrorListeners(): boolean {
+    return (
+      (this.listeners.get("console")?.size ?? 0) > 0 ||
+      (this.listeners.get("pageerror")?.size ?? 0) > 0
+    );
+  }
+
   async consoleMessages(): Promise<Array<{ type: () => string; text: () => string }>> {
+    if (!this.closed) {
+      await this.port
+        .requestJson({
+          opcode: Opcode.OpEval,
+          subcode: 2,
+          slotId: this.slotId,
+          slotGen: this.slotGen,
+          timeoutMs: 250,
+          body: { expression: "true" },
+        })
+        .catch(() => {});
+      this.port.drainOnce();
+    }
     return [...this.consoleBuffer];
   }
 
   async pageErrors(): Promise<Error[]> {
+    if (!this.closed) {
+      await this.port
+        .requestJson({
+          opcode: Opcode.OpEval,
+          subcode: 2,
+          slotId: this.slotId,
+          slotGen: this.slotGen,
+          timeoutMs: 250,
+          body: { expression: "true" },
+        })
+        .catch(() => {});
+      this.port.drainOnce();
+    }
     return [...this.pageErrorsBuffer];
   }
 
@@ -1202,7 +1407,14 @@ export class Page implements LocatorOwner {
   }
 
   async goBack(options: { timeout?: number } = {}): Promise<Response | null> {
-    const { value } = await this.port.requestJson<{ url?: string } | null>({
+    await this._startEventSubscription();
+    const { value } = await this.port.requestJson<{
+      url?: string;
+      hasResponse?: boolean;
+      status?: number;
+      headers?: Record<string, string>;
+      networkId?: string | null;
+    } | null>({
       opcode: Opcode.OpNav,
       subcode: 3,
       slotId: this.slotId,
@@ -1210,15 +1422,25 @@ export class Page implements LocatorOwner {
       timeoutMs: options.timeout ?? this.defaultNavigationTimeoutMs,
     });
     this.port.drainOnce();
-    if (value && typeof value === "object" && value.url) {
+    if (!value || typeof value !== "object") {
+      return null;
+    }
+    if (value.url) {
       this.currentUrlValue = value.url;
       this.notifyUrlWaiters();
     }
-    return null;
+    return this.materializeNavigationResponse(value);
   }
 
   async goForward(options: { timeout?: number } = {}): Promise<Response | null> {
-    const { value } = await this.port.requestJson<{ url?: string } | null>({
+    await this._startEventSubscription();
+    const { value } = await this.port.requestJson<{
+      url?: string;
+      hasResponse?: boolean;
+      status?: number;
+      headers?: Record<string, string>;
+      networkId?: string | null;
+    } | null>({
       opcode: Opcode.OpNav,
       subcode: 4,
       slotId: this.slotId,
@@ -1226,11 +1448,14 @@ export class Page implements LocatorOwner {
       timeoutMs: options.timeout ?? this.defaultNavigationTimeoutMs,
     });
     this.port.drainOnce();
-    if (value && typeof value === "object" && value.url) {
+    if (!value || typeof value !== "object") {
+      return null;
+    }
+    if (value.url) {
       this.currentUrlValue = value.url;
       this.notifyUrlWaiters();
     }
-    return null;
+    return this.materializeNavigationResponse(value);
   }
 
   async setContent(html: string, options: { timeout?: number } = {}): Promise<void> {
@@ -1391,7 +1616,7 @@ export class Page implements LocatorOwner {
   async unroute(matcher: UrlMatcher, handler?: RouteHandler): Promise<void> {
     for (let i = this.pageRoutes.length - 1; i >= 0; i--) {
       const r = this.pageRoutes[i]!;
-      if (r.matcher === matcher && (!handler || r.handler === handler)) {
+      if (routeMatchersEqual(r.matcher, matcher) && (!handler || r.handler === handler)) {
         this.pageRoutes.splice(i, 1);
       }
     }
@@ -1584,8 +1809,8 @@ export class Page implements LocatorOwner {
     return Buffer.from(value.data ?? "", "base64");
   }
 
-  locator(selector: string): Locator {
-    return new Locator(this, [parseSelectorToStep(selector)]);
+  locator(selector: string, options?: FilterOptions): Locator {
+    return new Locator(this, []).locator(selector, options);
   }
 
   getByRole(role: string, options: RoleOptions = {}): Locator {

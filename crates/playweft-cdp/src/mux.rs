@@ -3180,6 +3180,13 @@ impl CdpBrowserMux {
             return json!({ "url": "", "hasResponse": false, "networkId": null });
         };
         let g = page.lock();
+        if g.current_url.starts_with("data:") || g.current_url.starts_with("about:") {
+            return json!({
+                "url": g.current_url,
+                "hasResponse": false,
+                "networkId": null,
+            });
+        }
         let mut doc_resp: Option<(&String, &NetworkTrack, u16)> = None;
         if let Some(lid) = loader_id {
             for (wid, t) in &g.network_tracks {
@@ -3271,6 +3278,13 @@ impl CdpBrowserMux {
             .and_then(Value::as_i64)
             .ok_or_else(|| CdpError::InvalidInput("missing history entry id".into()))?;
 
+        {
+            let mut g = page.lock();
+            for t in g.network_tracks.values_mut() {
+                t.is_main_document = false;
+            }
+        }
+
         self.transport
             .send_command(
                 Some(&sid),
@@ -3285,7 +3299,19 @@ impl CdpBrowserMux {
         })
         .await?;
 
-        Ok(json!({ "url": self.current_url(page_id)? }))
+        let cross_doc = {
+            let g = page.lock();
+            g.load_seq > base_load
+        };
+        if cross_doc {
+            Ok(self.collect_navigation_response(page_id, None))
+        } else {
+            Ok(json!({
+                "url": self.current_url(page_id)?,
+                "hasResponse": false,
+                "networkId": null,
+            }))
+        }
     }
 
     pub async fn wait_for_network_idle(
@@ -3657,6 +3683,255 @@ impl CdpBrowserMux {
                 Some(timeout),
             )
             .await
+    }
+
+    /// Evaluates a Locator callback (`evaluate`, `evaluateHandle`, or `evaluateAll`) in the page's
+    /// main world while running selector resolution strictly inside the hidden isolated world.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn eval_locator_in_main_world(
+        &self,
+        page_id: u64,
+        steps: Value,
+        function_declaration: &str,
+        has_arg: bool,
+        arg: Value,
+        is_all: bool,
+        return_by_value: bool,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        let query_res = self
+            .call_pw_fn(page_id, "queryAll", &[steps], false, timeout)
+            .await?;
+        if query_res.get("exceptionDetails").is_some() {
+            return Ok(query_res);
+        }
+        let Some(arr_obj_id) = query_res
+            .pointer("/result/objectId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+        else {
+            return Err(CdpError::InvalidInput(
+                "queryAll did not return an array objectId".into(),
+            ));
+        };
+
+        let (sid, main_ctx_opt) = self
+            .resolve_world_context(page_id, None, false, timeout)
+            .await?;
+
+        let props_res = self
+            .transport
+            .send_command(
+                Some(&sid),
+                "Runtime.getProperties",
+                json!({ "objectId": arr_obj_id, "ownProperties": true }),
+                Some(timeout),
+            )
+            .await;
+        let _ = self
+            .transport
+            .send_command(
+                Some(&sid),
+                "Runtime.releaseObject",
+                json!({ "objectId": arr_obj_id }),
+                Some(Duration::from_secs(2)),
+            )
+            .await;
+        let props_val = props_res?;
+
+        let mut indexed_iso_ids: Vec<(usize, String)> = Vec::new();
+        if let Some(arr) = props_val.get("result").and_then(Value::as_array) {
+            for entry in arr {
+                if let Some(name) = entry.get("name").and_then(Value::as_str)
+                    && let Ok(idx) = name.parse::<usize>()
+                    && let Some(oid) = entry.pointer("/value/objectId").and_then(Value::as_str)
+                {
+                    indexed_iso_ids.push((idx, oid.to_string()));
+                }
+            }
+        }
+        indexed_iso_ids.sort_by_key(|(idx, _)| *idx);
+
+        if !is_all && indexed_iso_ids.len() != 1 {
+            let matched_len = indexed_iso_ids.len();
+            for (_, oid) in indexed_iso_ids.drain(..) {
+                let _ = self
+                    .transport
+                    .send_command(
+                        Some(&sid),
+                        "Runtime.releaseObject",
+                        json!({ "objectId": oid }),
+                        Some(Duration::from_secs(2)),
+                    )
+                    .await;
+            }
+            return Err(CdpError::InvalidInput(format!(
+                "StrictModeViolationError: strict mode violation: resolved to {matched_len} elements",
+            )));
+        }
+
+        let mut main_obj_ids: Vec<String> = Vec::with_capacity(indexed_iso_ids.len());
+        for (_, iso_id) in indexed_iso_ids {
+            let desc = self
+                .transport
+                .send_command(
+                    Some(&sid),
+                    "DOM.describeNode",
+                    json!({ "objectId": iso_id, "depth": 0 }),
+                    Some(timeout),
+                )
+                .await;
+            let _ = self
+                .transport
+                .send_command(
+                    Some(&sid),
+                    "Runtime.releaseObject",
+                    json!({ "objectId": iso_id }),
+                    Some(Duration::from_secs(2)),
+                )
+                .await;
+            let backend_node_id = desc?
+                .pointer("/node/backendNodeId")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| {
+                    CdpError::InvalidInput("DOM.describeNode missing backendNodeId".into())
+                })?;
+            let mut resolve_params = json!({ "backendNodeId": backend_node_id });
+            if let Some(mc) = main_ctx_opt {
+                resolve_params["executionContextId"] = json!(mc);
+            }
+            let resolved = self
+                .transport
+                .send_command(Some(&sid), "DOM.resolveNode", resolve_params, Some(timeout))
+                .await?;
+            if let Some(moid) = resolved.pointer("/object/objectId").and_then(Value::as_str) {
+                main_obj_ids.push(moid.to_string());
+            }
+        }
+
+        let call_res = if !is_all {
+            let target_id = main_obj_ids
+                .first()
+                .cloned()
+                .ok_or_else(|| CdpError::InvalidInput("resolved main element missing".into()))?;
+            let wrapped_fn = if has_arg {
+                format!("function(__arg) {{ return ({function_declaration})(this, __arg); }}")
+            } else {
+                format!("function() {{ return ({function_declaration})(this); }}")
+            };
+            let arguments = if has_arg {
+                vec![json!({ "value": arg })]
+            } else {
+                vec![]
+            };
+            self.transport
+                .send_command(
+                    Some(&sid),
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": target_id,
+                        "functionDeclaration": wrapped_fn,
+                        "arguments": arguments,
+                        "awaitPromise": true,
+                        "returnByValue": return_by_value,
+                    }),
+                    Some(timeout),
+                )
+                .await
+        } else {
+            let wrapped_fn = if has_arg {
+                format!(
+                    "function(__arg, ...__els) {{ return ({function_declaration})(__els, __arg); }}"
+                )
+            } else {
+                format!("function(...__els) {{ return ({function_declaration})(__els); }}")
+            };
+            let mut arguments = Vec::with_capacity(main_obj_ids.len() + usize::from(has_arg));
+            if has_arg {
+                arguments.push(json!({ "value": arg }));
+            }
+            for mid in &main_obj_ids {
+                arguments.push(json!({ "objectId": mid }));
+            }
+            if let Some(mc) = main_ctx_opt {
+                self.transport
+                    .send_command(
+                        Some(&sid),
+                        "Runtime.callFunctionOn",
+                        json!({
+                            "executionContextId": mc,
+                            "functionDeclaration": wrapped_fn,
+                            "arguments": arguments,
+                            "awaitPromise": true,
+                            "returnByValue": return_by_value,
+                        }),
+                        Some(timeout),
+                    )
+                    .await
+            } else {
+                let win = self
+                    .transport
+                    .send_command(
+                        Some(&sid),
+                        "Runtime.evaluate",
+                        json!({ "expression": "globalThis", "returnByValue": false }),
+                        Some(timeout),
+                    )
+                    .await?;
+                let win_id = win
+                    .pointer("/result/objectId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        CdpError::InvalidInput("failed to resolve main globalThis".into())
+                    })?
+                    .to_string();
+                let r = self
+                    .transport
+                    .send_command(
+                        Some(&sid),
+                        "Runtime.callFunctionOn",
+                        json!({
+                            "objectId": win_id,
+                            "functionDeclaration": wrapped_fn,
+                            "arguments": arguments,
+                            "awaitPromise": true,
+                            "returnByValue": return_by_value,
+                        }),
+                        Some(timeout),
+                    )
+                    .await;
+                let _ = self
+                    .transport
+                    .send_command(
+                        Some(&sid),
+                        "Runtime.releaseObject",
+                        json!({ "objectId": win_id }),
+                        Some(Duration::from_secs(2)),
+                    )
+                    .await;
+                r
+            }
+        };
+
+        for mid in main_obj_ids {
+            let _ = self
+                .transport
+                .send_command(
+                    Some(&sid),
+                    "Runtime.releaseObject",
+                    json!({ "objectId": mid }),
+                    Some(Duration::from_secs(2)),
+                )
+                .await;
+        }
+
+        let res = call_res?;
+        if !return_by_value
+            && let Some(new_obj_id) = res.pointer("/result/objectId").and_then(Value::as_str)
+        {
+            self.register_main_handle(page_id, new_obj_id.to_string());
+        }
+        Ok(res)
     }
 
     /// Registers a main-session remote handle (e.g. returned from `Runtime.getProperties`)
@@ -4427,11 +4702,17 @@ impl CdpBrowserMux {
                 };
                 let frame = ev.params.get("frame").cloned().unwrap_or(Value::Null);
                 let is_main = frame.get("parentId").is_none();
-                let url = frame
+                let mut url = frame
                     .get("url")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if !url.contains('#')
+                    && let Some(frag) = frame.get("urlFragment").and_then(Value::as_str)
+                    && !frag.is_empty()
+                {
+                    url.push_str(frag);
+                }
                 let fid = frame
                     .get("id")
                     .and_then(Value::as_str)

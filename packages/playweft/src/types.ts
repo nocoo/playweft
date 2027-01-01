@@ -73,6 +73,7 @@ export interface PlaywrightTestConfig {
 export type SelectorStep =
   | { kind: "css"; selector: string }
   | { kind: "xpath"; expression: string }
+  | { kind: "invalid"; message: string }
   | {
       kind: "role";
       role: string;
@@ -80,11 +81,11 @@ export type SelectorStep =
       nameRegex?: { source: string; flags: string };
       exact?: boolean;
       level?: number;
-      checked?: boolean;
+      checked?: boolean | "mixed";
       disabled?: boolean;
       expanded?: boolean;
       selected?: boolean;
-      pressed?: boolean;
+      pressed?: boolean | "mixed";
       includeHidden?: boolean;
     }
   | {
@@ -117,6 +118,7 @@ export type SelectorStep =
       hasNotSteps?: SelectorStep[];
     }
   | { kind: "and"; otherSteps: SelectorStep[] }
-  | { kind: "or"; otherSteps: SelectorStep[] };
+  | { kind: "or"; otherSteps: SelectorStep[] }
+  | { kind: "scope"; innerSteps: SelectorStep[] };
 
 export type UrlMatcher = string | RegExp | ((url: URL) => boolean);

@@ -92,6 +92,17 @@ export type FixtureInputMap = Record<
 
 export type FixtureMap = Record<string, RegisteredFixtureDef>;
 
+export interface TestAnnotation {
+  type: string;
+  description?: string;
+}
+
+export interface TestDetails {
+  tag?: string | string[];
+  lock?: string;
+  annotation?: TestAnnotation | TestAnnotation[];
+}
+
 export interface TestInfo {
   title: string;
   titlePath: string[];
@@ -99,6 +110,7 @@ export interface TestInfo {
   retry: number;
   project: { name: string };
   timeout: number;
+  annotations: TestAnnotation[];
   status?: "passed" | "failed" | "skipped" | "timedOut";
   setTimeout: (ms: number) => void;
 }
@@ -120,6 +132,7 @@ export interface CollectedTest {
   only: boolean;
   fixme: boolean;
   lock?: string;
+  annotations?: TestAnnotation[];
   suiteChain: SuiteNode[];
   fixtures: FixtureMap;
   fixtureRegistryId: number;
@@ -318,7 +331,7 @@ function normalizeFixtures(inherited: FixtureMap, custom: FixtureInputMap): Fixt
 function makeTestObject(inheritedFixtures: FixtureMap, registryId = nextFixtureRegistryId++): any {
   const registerCase = (
     title: string,
-    detailsOrFn: { tag?: string | string[]; lock?: string } | TestBodyFn,
+    detailsOrFn: TestDetails | TestBodyFn,
     maybeFn?: TestBodyFn,
     flags: { skip?: boolean; only?: boolean; fixme?: boolean } = {},
   ) => {
@@ -327,8 +340,10 @@ function makeTestObject(inheritedFixtures: FixtureMap, registryId = nextFixtureR
       throw new Error(`test('${title}') called outside spec collection phase`);
     }
     const fn = typeof detailsOrFn === "function" ? detailsOrFn : maybeFn!;
-    const lock =
-      typeof detailsOrFn === "object" && detailsOrFn !== null ? detailsOrFn.lock : undefined;
+    const details = typeof detailsOrFn === "object" && detailsOrFn !== null ? detailsOrFn : null;
+    const lock = details?.lock;
+    const rawAnn = details?.annotation;
+    const annotations = rawAnn ? (Array.isArray(rawAnn) ? [...rawAnn] : [rawAnn]) : [];
     const currentSuite = col.stack[col.stack.length - 1]!;
     const suiteTitles = col.stack
       .slice(1)
@@ -347,6 +362,7 @@ function makeTestObject(inheritedFixtures: FixtureMap, registryId = nextFixtureR
       only: Boolean(flags.only),
       fixme: Boolean(flags.fixme),
       lock,
+      annotations,
       suiteChain: [...col.stack],
       fixtures: inheritedFixtures,
       fixtureRegistryId: registryId,
@@ -357,7 +373,7 @@ function makeTestObject(inheritedFixtures: FixtureMap, registryId = nextFixtureR
 
   const testFn: any = (
     title: string,
-    detailsOrFn: { tag?: string | string[]; lock?: string } | TestBodyFn,
+    detailsOrFn: TestDetails | TestBodyFn,
     maybeFn?: TestBodyFn,
   ) => registerCase(title, detailsOrFn, maybeFn);
 
@@ -535,7 +551,7 @@ export interface PlayweftTestType<Fixtures extends Record<string, any> = Builtin
   ): void;
   (
     title: string,
-    details: { tag?: string | string[]; lock?: string },
+    details: TestDetails,
     body: (fixtures: Fixtures, testInfo: TestInfo) => unknown | Promise<unknown>,
   ): void;
   describe: {
@@ -575,22 +591,25 @@ export interface PlayweftTestType<Fixtures extends Record<string, any> = Builtin
   setTimeout: (timeoutMs: number) => void;
   info: () => TestInfo;
   step: <T>(title: string, body: () => T | Promise<T>) => Promise<T>;
-  extend: <Extra extends Record<string, any>>(customFixtures: {
-    [K in keyof Extra]:
+  extend: <
+    Extra extends Record<string, any>,
+    WorkerExtra extends Record<string, any> = Record<string, never>,
+  >(customFixtures: {
+    [K in keyof (Extra & WorkerExtra)]:
       | ((
-          fixtures: Fixtures & Extra,
-          use: (value: Extra[K]) => Promise<void>,
+          fixtures: Fixtures & Extra & WorkerExtra,
+          use: (value: (Extra & WorkerExtra)[K]) => Promise<void>,
           testInfo: TestInfo,
         ) => Promise<void>)
       | [
           (
-            fixtures: Fixtures & Extra,
-            use: (value: Extra[K]) => Promise<void>,
+            fixtures: Fixtures & Extra & WorkerExtra,
+            use: (value: (Extra & WorkerExtra)[K]) => Promise<void>,
             testInfo: TestInfo,
           ) => Promise<void>,
           { scope?: "test" | "worker" },
         ];
-  }) => PlayweftTestType<Fixtures & Extra>;
+  }) => PlayweftTestType<Fixtures & Extra & WorkerExtra>;
 }
 
 export const test: PlayweftTestType<BuiltinTestFixtures> = makeTestObject({});

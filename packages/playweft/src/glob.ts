@@ -20,6 +20,12 @@ export function globToRegExp(glob: string, baseURL?: string): RegExp {
   let inGroup = false;
   while (i < pattern.length) {
     const ch = pattern[i]!;
+    if (ch === "\\" && i + 1 < pattern.length) {
+      const next = pattern[i + 1]!;
+      regex += "\\^$.|+()[]?*{}".includes(next) ? `\\${next}` : next;
+      i += 2;
+      continue;
+    }
     if (ch === "*") {
       if (pattern[i + 1] === "*") {
         while (pattern[i + 1] === "*") {

@@ -46,6 +46,143 @@ function serializeExpected(val: string | RegExp): string | { source: string; fla
   return String(val);
 }
 
+const ASYMMETRIC_SYM = Symbol.for("playweft.asymmetric_matcher");
+
+interface AsymmetricMatcher {
+  readonly [ASYMMETRIC_SYM]: true;
+  readonly label: string;
+  matches: (actual: unknown) => boolean;
+}
+
+function isAsymmetricMatcher(v: unknown): v is AsymmetricMatcher {
+  return Boolean(v && typeof v === "object" && ASYMMETRIC_SYM in (v as Record<symbol, unknown>));
+}
+
+function hasCustomMatcherNode(v: unknown, visited = new Set<unknown>()): boolean {
+  if (isAsymmetricMatcher(v)) return true;
+  if (v === null || typeof v !== "object") return false;
+  if (visited.has(v)) return false;
+  visited.add(v);
+  if (v instanceof Set) {
+    for (const item of v) {
+      if ((item !== null && typeof item === "object") || hasCustomMatcherNode(item, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (v instanceof Map) {
+    for (const [mk, mv] of v) {
+      if (hasCustomMatcherNode(mk, visited) || hasCustomMatcherNode(mv, visited)) return true;
+    }
+    return false;
+  }
+  if (Array.isArray(v)) {
+    return v.some((item) => hasCustomMatcherNode(item, visited));
+  }
+  if (
+    v instanceof Date ||
+    v instanceof RegExp ||
+    ArrayBuffer.isView(v) ||
+    v instanceof ArrayBuffer
+  ) {
+    return false;
+  }
+  for (const k of Object.keys(v)) {
+    if (hasCustomMatcherNode((v as Record<string, unknown>)[k], visited)) return true;
+  }
+  return false;
+}
+
+function deepEqualsWithMatchers(
+  actual: any,
+  expected: any,
+  strict: boolean,
+  seenPairs: WeakMap<object, WeakSet<object>> = new WeakMap(),
+): boolean {
+  if (isAsymmetricMatcher(expected)) {
+    return expected.matches(actual);
+  }
+  if (!hasCustomMatcherNode(expected)) {
+    return Bun.deepEquals(actual, expected, strict);
+  }
+  if (Object.is(actual, expected)) {
+    return true;
+  }
+  if (
+    actual === null ||
+    expected === null ||
+    typeof actual !== "object" ||
+    typeof expected !== "object"
+  ) {
+    return false;
+  }
+  let paired = seenPairs.get(actual);
+  if (paired?.has(expected)) {
+    return true;
+  }
+  if (!paired) {
+    paired = new WeakSet();
+    seenPairs.set(actual, paired);
+  }
+  paired.add(expected);
+
+  if (actual instanceof Date && expected instanceof Date) {
+    return actual.getTime() === expected.getTime();
+  }
+  if (actual instanceof RegExp && expected instanceof RegExp) {
+    return actual.source === expected.source && actual.flags === expected.flags;
+  }
+  if (actual instanceof Set && expected instanceof Set) {
+    if (actual.size !== expected.size) return false;
+    const actItems = [...actual];
+    const used = new Array<boolean>(actItems.length).fill(false);
+    for (const expItem of expected) {
+      let found = false;
+      for (let i = 0; i < actItems.length; i++) {
+        if (!used[i] && deepEqualsWithMatchers(actItems[i], expItem, strict, seenPairs)) {
+          used[i] = true;
+          found = true;
+          break;
+        }
+      }
+      if (!found) return false;
+    }
+    return true;
+  }
+  if (actual instanceof Map && expected instanceof Map) {
+    if (actual.size !== expected.size) return false;
+    for (const [ek, ev] of expected) {
+      if (!actual.has(ek) || !deepEqualsWithMatchers(actual.get(ek), ev, strict, seenPairs)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (Array.isArray(actual) !== Array.isArray(expected)) {
+    return false;
+  }
+  if (Array.isArray(actual)) {
+    if (actual.length !== expected.length) return false;
+    for (let i = 0; i < actual.length; i++) {
+      if (strict && i in actual !== i in expected) return false;
+      if (!deepEqualsWithMatchers(actual[i], expected[i], strict, seenPairs)) return false;
+    }
+    return true;
+  }
+  if (strict && Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) {
+    return false;
+  }
+  const actKeys = Object.keys(actual).filter((k) => strict || actual[k] !== undefined);
+  const expKeys = Object.keys(expected).filter((k) => strict || expected[k] !== undefined);
+  if (actKeys.length !== expKeys.length) return false;
+  for (const k of expKeys) {
+    if (strict && !Object.prototype.hasOwnProperty.call(actual, k)) return false;
+    if (!deepEqualsWithMatchers(actual[k], expected[k], strict, seenPairs)) return false;
+  }
+  return true;
+}
+
 interface MatcherContext {
   isNot: boolean;
   isSoft: boolean;
@@ -218,7 +355,7 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
     },
     toEqual(expected: unknown) {
       return runSyncCheck((val) => ({
-        pass: Bun.deepEquals(val, expected, false),
+        pass: deepEqualsWithMatchers(val, expected, false),
         actualVal: val,
         verb: "to equal",
         expectedVal: expected,
@@ -227,7 +364,7 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
     },
     toStrictEqual(expected: unknown) {
       return runSyncCheck((val) => ({
-        pass: Bun.deepEquals(val, expected, true),
+        pass: deepEqualsWithMatchers(val, expected, true),
         actualVal: val,
         verb: "to strictly equal",
         expectedVal: expected,
@@ -267,6 +404,13 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
         pass: val === undefined,
         actualVal: val,
         verb: "to be undefined",
+      }));
+    },
+    toBeInstanceOf(expected: any) {
+      return runSyncCheck((val) => ({
+        pass: typeof expected === "function" && val instanceof expected,
+        actualVal: val,
+        verb: `to be an instance of ${expected?.name ?? String(expected)}`,
       }));
     },
     toBeGreaterThan(expected: number) {
@@ -460,7 +604,12 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
     },
 
     // Async DOM / Page / Response matchers
-    toBeVisible(options?: { timeout?: number }) {
+    toBeVisible(options?: { visible?: boolean; timeout?: number }) {
+      if (options?.visible === false) {
+        return createMatchers(actual, { ...ctx, isNot: !ctx.isNot }).toBeVisible({
+          timeout: options.timeout,
+        });
+      }
       return runLocatorAssert({ kind: "toBeVisible" }, options);
     },
     toBeHidden(options?: { timeout?: number }) {
@@ -469,16 +618,40 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
     toBeInViewport(options?: { timeout?: number }) {
       return runLocatorAssert({ kind: "toBeInViewport" }, options);
     },
-    toBeEnabled(options?: { timeout?: number }) {
+    toBeEnabled(options?: { enabled?: boolean; timeout?: number }) {
+      if (options?.enabled === false) {
+        return createMatchers(actual, { ...ctx, isNot: !ctx.isNot }).toBeEnabled({
+          timeout: options.timeout,
+        });
+      }
       return runLocatorAssert({ kind: "toBeEnabled" }, options);
     },
     toBeDisabled(options?: { timeout?: number }) {
       return runLocatorAssert({ kind: "toBeDisabled" }, options);
     },
-    toBeEditable(options?: { timeout?: number }) {
+    toBeEditable(options?: { editable?: boolean; timeout?: number }) {
+      if (options?.editable === false) {
+        return createMatchers(actual, { ...ctx, isNot: !ctx.isNot }).toBeEditable({
+          timeout: options.timeout,
+        });
+      }
       return runLocatorAssert({ kind: "toBeEditable" }, options);
     },
-    toBeChecked(options?: { checked?: boolean; timeout?: number }) {
+    toBeChecked(options?: { checked?: boolean; indeterminate?: boolean; timeout?: number }) {
+      if (options?.indeterminate !== undefined && options?.checked !== undefined) {
+        return Promise.reject(
+          new ExpectError("Can't assert indeterminate and checked at the same time"),
+        );
+      }
+      if (options?.indeterminate !== undefined) {
+        if (options.indeterminate === false) {
+          return createMatchers(actual, { ...ctx, isNot: !ctx.isNot }).toBeChecked({
+            indeterminate: true,
+            timeout: options.timeout,
+          });
+        }
+        return runLocatorAssert({ kind: "toBeChecked", indeterminate: true }, options);
+      }
       if (options?.checked === false) {
         return createMatchers(actual, { ...ctx, isNot: !ctx.isNot }).toBeChecked({
           timeout: options.timeout,
@@ -486,31 +659,45 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
       }
       return runLocatorAssert({ kind: "toBeChecked" }, options);
     },
+    toBeEmpty(options?: { timeout?: number }) {
+      return runLocatorAssert({ kind: "toBeEmpty" }, options);
+    },
     toBeFocused(options?: { timeout?: number }) {
       return runLocatorAssert({ kind: "toBeFocused" }, options);
     },
     toHaveCount(expected: number, options?: { timeout?: number }) {
       return runLocatorAssert({ kind: "toHaveCount", expected }, options);
     },
-    toHaveText(expected: string | RegExp | Array<string | RegExp>, options?: { timeout?: number }) {
+    toHaveText(
+      expected: string | RegExp | Array<string | RegExp>,
+      options?: { timeout?: number; ignoreCase?: boolean; useInnerText?: boolean },
+    ) {
       if (Array.isArray(expected)) {
         return runLocatorAssert(
           {
             kind: "toHaveText",
             isArray: true,
             expectedArray: expected.map(serializeExpected),
+            ignoreCase: options?.ignoreCase,
+            useInnerText: options?.useInnerText,
           },
           options,
         );
       }
       return runLocatorAssert(
-        { kind: "toHaveText", isArray: false, expected: serializeExpected(expected) },
+        {
+          kind: "toHaveText",
+          isArray: false,
+          expected: serializeExpected(expected),
+          ignoreCase: options?.ignoreCase,
+          useInnerText: options?.useInnerText,
+        },
         options,
       );
     },
     toContainText(
       expected: string | RegExp | Array<string | RegExp>,
-      options?: { timeout?: number },
+      options?: { timeout?: number; ignoreCase?: boolean; useInnerText?: boolean },
     ) {
       if (Array.isArray(expected)) {
         return runLocatorAssert(
@@ -518,12 +705,20 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
             kind: "toContainText",
             isArray: true,
             expectedArray: expected.map(serializeExpected),
+            ignoreCase: options?.ignoreCase,
+            useInnerText: options?.useInnerText,
           },
           options,
         );
       }
       return runLocatorAssert(
-        { kind: "toContainText", isArray: false, expected: serializeExpected(expected) },
+        {
+          kind: "toContainText",
+          isArray: false,
+          expected: serializeExpected(expected),
+          ignoreCase: options?.ignoreCase,
+          useInnerText: options?.useInnerText,
+        },
         options,
       );
     },
@@ -589,6 +784,9 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
       return runLocatorAssert({ kind: "toContainClass", isArray: false, expected }, options);
     },
     toMatchAriaSnapshot(expected: string, options?: { timeout?: number }) {
+      if (actual instanceof Page) {
+        return createMatchers(actual.locator("body"), ctx).toMatchAriaSnapshot(expected, options);
+      }
       return runLocatorAssert({ kind: "toMatchAriaSnapshot", expected }, options);
     },
     async toHaveURL(expected: string | RegExp, options?: { timeout?: number }) {
@@ -713,6 +911,12 @@ export interface ExpectFunction {
     options?: { message?: string; timeout?: number; intervals?: number[] },
   ) => any;
   soft: (actual: any, message?: string) => any;
+  anything: () => AsymmetricMatcher;
+  any: (ctor: any) => AsymmetricMatcher;
+  objectContaining: (subset: Record<string, unknown>) => AsymmetricMatcher;
+  arrayContaining: (subset: unknown[]) => AsymmetricMatcher;
+  stringContaining: (substring: string) => AsymmetricMatcher;
+  stringMatching: (pattern: string | RegExp) => AsymmetricMatcher;
 }
 
 export const expect: ExpectFunction = Object.assign(
@@ -736,6 +940,68 @@ export const expect: ExpectFunction = Object.assign(
     },
     soft(actual: any, message?: string) {
       return createMatchers(actual, { isNot: false, isSoft: true, customMessage: message });
+    },
+    anything(): AsymmetricMatcher {
+      return {
+        [ASYMMETRIC_SYM]: true,
+        label: "Anything",
+        matches: (v) => v !== null && v !== undefined,
+      };
+    },
+    any(ctor: any): AsymmetricMatcher {
+      return {
+        [ASYMMETRIC_SYM]: true,
+        label: `Any<${ctor?.name ?? "unknown"}>`,
+        matches: (v) => {
+          if (ctor === String) return typeof v === "string" || v instanceof String;
+          if (ctor === Number) return typeof v === "number" || v instanceof Number;
+          if (ctor === Boolean) return typeof v === "boolean" || v instanceof Boolean;
+          if (ctor === Function) return typeof v === "function";
+          if (ctor === Object) return v !== null && typeof v === "object";
+          if (ctor === Array) return Array.isArray(v);
+          return v != null && v instanceof ctor;
+        },
+      };
+    },
+    objectContaining(subset: Record<string, unknown>): AsymmetricMatcher {
+      return {
+        [ASYMMETRIC_SYM]: true,
+        label: "ObjectContaining",
+        matches: (v) => {
+          if (v === null || typeof v !== "object") return false;
+          const rec = v as Record<string, unknown>;
+          return Object.keys(subset).every(
+            (k) => k in rec && deepEqualsWithMatchers(rec[k], subset[k], false),
+          );
+        },
+      };
+    },
+    arrayContaining(subset: unknown[]): AsymmetricMatcher {
+      return {
+        [ASYMMETRIC_SYM]: true,
+        label: "ArrayContaining",
+        matches: (v) =>
+          Array.isArray(v) &&
+          subset.every((expItem) =>
+            v.some((actItem) => deepEqualsWithMatchers(actItem, expItem, false)),
+          ),
+      };
+    },
+    stringContaining(substring: string): AsymmetricMatcher {
+      return {
+        [ASYMMETRIC_SYM]: true,
+        label: "StringContaining",
+        matches: (v) => typeof v === "string" && v.includes(substring),
+      };
+    },
+    stringMatching(pattern: string | RegExp): AsymmetricMatcher {
+      return {
+        [ASYMMETRIC_SYM]: true,
+        label: "StringMatching",
+        matches: (v) =>
+          typeof v === "string" &&
+          (pattern instanceof RegExp ? pattern.test(v) : v.includes(pattern)),
+      };
     },
   },
 );

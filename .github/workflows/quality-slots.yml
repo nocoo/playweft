@@ -302,7 +302,9 @@ jobs:
       - name: Mark native binaries executable
         run: chmod +x target/release/playweft-watchdog target/release/playweftd
       - name: Run self-hosted browser E2E suite
-        run: bun run test:e2e
+        run: |
+          bun run test:e2e
+          bun run test:upstream
       - name: Verify constrained-CI 50Hz paired benchmark gate (N=10, w=2)
         run: |
           PW_REF_DIR="$(mktemp -d)"

@@ -387,6 +387,8 @@ export class Request {
   private readonly headersMap: Record<string, string>;
   private readonly postDataValue: string | null;
   private readonly resourceTypeValue: string;
+  private readonly navigationRequestValue: boolean;
+  private readonly frameObj: any;
   private failureValue: { errorText: string } | null = null;
   private prevRedirect: Request | null = null;
   private nextRedirect: Request | null = null;
@@ -398,6 +400,8 @@ export class Request {
     headers?: Record<string, string>;
     postData?: string | null;
     resourceType?: string;
+    isNavigationRequest?: boolean;
+    frame?: any;
     redirectedFrom?: Request | null;
   }) {
     this.networkId = init.networkId;
@@ -409,6 +413,8 @@ export class Request {
     }
     this.postDataValue = init.postData ?? null;
     this.resourceTypeValue = (init.resourceType ?? "other").toLowerCase();
+    this.navigationRequestValue = init.isNavigationRequest ?? this.resourceTypeValue === "document";
+    this.frameObj = init.frame ?? null;
     if (init.redirectedFrom) {
       this._linkRedirectFrom(init.redirectedFrom);
     }
@@ -424,6 +430,18 @@ export class Request {
 
   headers(): Record<string, string> {
     return { ...this.headersMap };
+  }
+
+  async allHeaders(): Promise<Record<string, string>> {
+    return { ...this.headersMap };
+  }
+
+  isNavigationRequest(): boolean {
+    return this.navigationRequestValue;
+  }
+
+  frame(): any {
+    return this.frameObj;
   }
 
   postData(): string | null {
@@ -507,6 +525,14 @@ export class Response {
 
   headers(): Record<string, string> {
     return { ...this.headersMap };
+  }
+
+  async allHeaders(): Promise<Record<string, string>> {
+    return { ...this.headersMap };
+  }
+
+  frame(): any {
+    return this.reqObj.frame();
   }
 
   headersArray(): HeaderEntry[] {

@@ -20,6 +20,7 @@
     "format:write": "bun fmt --no-script && cargo fmt",
     "check": "bun fmt --check --no-script && bun lint --no-script --max-warnings=0 && bun run typecheck && bun run lint:rust",
     "test:e2e": "bun --smol packages/playweft/cli.js test --config e2e/playwright.config.ts",
+    "test:upstream": "bun --smol packages/playweft/cli.js test --config e2e/upstream/playwright.config.ts",
     "verify:pack": "bun scripts/verify-pack.ts",
     "verify:gates": "bun scripts/verify-gates.ts",
     "bench:b1": "bun scripts/verify-gates.ts --track=b1"

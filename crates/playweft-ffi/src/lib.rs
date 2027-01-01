@@ -2916,15 +2916,33 @@ impl Engine {
             RequestOpcode::OpLocatorQuery => {
                 let (mux, page_id, _, lease_guard) = resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
                 lease_guard.ensure_active()?;
-                let isolated = args
-                    .get("isolated")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
                 let by_val = args
                     .get("returnByValue")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let res = if let Some(pw_fn) = args.get("pwFn").and_then(Value::as_str) {
+                let res = if hdr.subcode == 2 || hdr.subcode == 3 {
+                    let steps = args.get("steps").cloned().unwrap_or_else(|| json!([]));
+                    let fn_decl = args
+                        .get("functionDeclaration")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            (WireStatus::InputErr, "missing functionDeclaration".into())
+                        })?;
+                    let has_arg = args.get("hasArg").and_then(Value::as_bool).unwrap_or(false);
+                    let fn_arg = args.get("arg").cloned().unwrap_or(Value::Null);
+                    mux.eval_locator_in_main_world(
+                        page_id,
+                        steps,
+                        fn_decl,
+                        has_arg,
+                        fn_arg,
+                        hdr.subcode == 3,
+                        by_val,
+                        cdp_timeout,
+                    )
+                    .await
+                    .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?
+                } else if let Some(pw_fn) = args.get("pwFn").and_then(Value::as_str) {
                     let pw_args = args
                         .get("pwArgs")
                         .and_then(Value::as_array)
@@ -2934,6 +2952,10 @@ impl Engine {
                         .await
                         .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?
                 } else {
+                    let isolated = args
+                        .get("isolated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
                     let expr = args
                         .get("expression")
                         .and_then(Value::as_str)
@@ -3195,6 +3217,14 @@ impl Engine {
                                             WireStatus::AssertFail,
                                             format!("StrictModeViolationError: {msg}"),
                                         ));
+                                    }
+                                    "error" => {
+                                        let msg = val
+                                            .get("message")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("Assertion evaluation error")
+                                            .to_string();
+                                        return Err((WireStatus::InputErr, msg));
                                     }
                                     _ => {
                                         if let Some(m) = val.get("message").and_then(Value::as_str)
@@ -3584,6 +3614,22 @@ impl Engine {
                                 WireStatus::InputErr,
                                 format!("locator.{action_kind} did not change checked state"),
                             ));
+                        }
+                    } else if args
+                        .get("flushConsole")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        // Linearize Renderer `DevToolsAgent` pipe (`console` / `pageerror`) behind
+                        // Browser `WidgetInputHandler` input dispatch when a listener is observing them.
+                        let fence_budget = deadline
+                            .map(|dl| dl.saturating_duration_since(Instant::now()))
+                            .unwrap_or(Duration::from_millis(250))
+                            .min(Duration::from_millis(250));
+                        if !fence_budget.is_zero() {
+                            let _ = mux
+                                .eval_in_world(page_id, true, "true", true, fence_budget)
+                                .await;
                         }
                     }
 

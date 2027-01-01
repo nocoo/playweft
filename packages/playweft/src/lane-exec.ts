@@ -149,6 +149,7 @@ export async function runSuiteAfterAllHooks(
     retry: 0,
     project: { name: projectName },
     timeout,
+    annotations: [],
     setTimeout(ms: number) {
       dummyInfo.timeout = ms;
     },
@@ -294,6 +295,7 @@ export async function executeSingleCaseInLane(
     retry: attempt - 1,
     project: { name: unit.projectName },
     timeout: caseTimeout,
+    annotations: [...(t.annotations ?? [])],
     setTimeout(ms: number) {
       testInfo.timeout = ms;
       deadlineCtrl.reschedule(ms);
@@ -883,6 +885,7 @@ export async function runCaseAfterEachOnCleanLane(
     retry: attempt - 1,
     project: { name: unit.projectName },
     timeout: unit.projectTimeout,
+    annotations: [...(t.annotations ?? [])],
     status: "timedOut",
     setTimeout(ms: number) {
       testInfo.timeout = ms;

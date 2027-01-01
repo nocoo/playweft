@@ -201,17 +201,39 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       if (cur.hasAttribute("hidden")) return true;
       const st = getComputedStyle(cur);
       if (st.display === "none") return true;
-      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      const parent = cur.parentElement;
+      if (parent) {
+        if (parent.tagName === "DETAILS" && !parent.open) {
+          if (cur.tagName !== "SUMMARY" || cur !== parent.querySelector(":scope > summary")) {
+            return true;
+          }
+        }
+        if (parent.shadowRoot && !cur.assignedSlot) {
+          return true;
+        }
+      }
+      cur = parent || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    if (el.tagName.toLowerCase() === "option") {
+      const sel = el.closest && el.closest("select");
+      if (sel && !sel.hasAttribute("multiple") && Number(sel.getAttribute("size") || 1) <= 1) {
+        return false;
+      }
     }
     const selfSt = getComputedStyle(el);
     return selfSt.visibility === "hidden" || selfSt.visibility === "collapse";
+  }
+
+  function ariaAttrLower(el, name) {
+    const v = el && el.getAttribute ? el.getAttribute(name) : null;
+    return v === null ? null : v.trim().toLowerCase();
   }
 
   function isAriaHidden(el) {
     if (isCssHidden(el)) return true;
     let cur = el;
     while (cur && cur.nodeType === 1) {
-      if (cur.getAttribute("aria-hidden") === "true" || cur.hasAttribute("inert")) {
+      if (ariaAttrLower(cur, "aria-hidden") === "true" || cur.hasAttribute("inert")) {
         return true;
       }
       cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
@@ -226,19 +248,86 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     return rect.width > 0 && rect.height > 0;
   }
 
+  const ROLES_SUPPORTING_DISABLED = new Set([
+    "application",
+    "button",
+    "checkbox",
+    "columnheader",
+    "combobox",
+    "grid",
+    "gridcell",
+    "group",
+    "link",
+    "listbox",
+    "menu",
+    "menubar",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "radio",
+    "radiogroup",
+    "row",
+    "rowheader",
+    "scrollbar",
+    "searchbox",
+    "select",
+    "separator",
+    "slider",
+    "spinbutton",
+    "switch",
+    "tab",
+    "tablist",
+    "textbox",
+    "toolbar",
+    "tree",
+    "treegrid",
+    "treeitem",
+  ]);
+
+  const ROLES_ALLOWING_ARIA_READONLY = new Set([
+    "checkbox",
+    "columnheader",
+    "combobox",
+    "gridcell",
+    "listbox",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "radio",
+    "rowheader",
+    "searchbox",
+    "spinbutton",
+    "switch",
+    "textbox",
+    "treeitem",
+  ]);
+
+  const CHECKABLE_ROLES = new Set([
+    "checkbox",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "radio",
+    "switch",
+    "treeitem",
+  ]);
+
   function isElementDisabled(el) {
     if (!el) return true;
+    if (isNativelyDisabled(el)) return true;
+    const role = computeRole(el);
+    if (!ROLES_SUPPORTING_DISABLED.has(role)) return false;
     let cur = el;
     while (cur && cur.nodeType === 1) {
-      if (cur.getAttribute("aria-disabled") === "true" || cur.hasAttribute("inert")) {
+      if (ariaAttrLower(cur, "aria-disabled") === "true") {
         return true;
       }
       cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
     }
-    return isNativelyDisabled(el);
+    return false;
   }
 
-  function isEditableTargetKind(el) {
+  function isFillableTargetKind(el) {
     if (!el || el.nodeType !== 1) return false;
     if (el.isContentEditable) return true;
     const tag = el.tagName.toLowerCase();
@@ -250,8 +339,20 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     return false;
   }
 
+  function canBeEditableTarget(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable) return true;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return true;
+    return ROLES_ALLOWING_ARIA_READONLY.has(computeRole(el));
+  }
+
   function isElementEditable(el) {
-    return isEditableTargetKind(el) && !isElementDisabled(el) && !el.readOnly;
+    if (!canBeEditableTarget(el)) return false;
+    if (isElementDisabled(el)) return false;
+    if (el.readOnly) return false;
+    if (ariaAttrLower(el, "aria-readonly") === "true") return false;
+    return true;
   }
 
   function isNativelyDisabled(el) {
@@ -261,10 +362,16 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     if (["button", "input", "select", "textarea", "option", "optgroup"].includes(tag)) {
       if (el.disabled) return true;
     }
-    const fs = el.closest && el.closest("fieldset[disabled]");
-    if (fs) {
-      const legend = fs.querySelector(":scope > legend");
-      if (!legend || !legend.contains(el)) return true;
+    if (tag === "option" && el.closest && el.closest("optgroup[disabled]")) {
+      return true;
+    }
+    let curFs = el.parentElement;
+    while (curFs) {
+      if (curFs.tagName.toLowerCase() === "fieldset" && curFs.disabled) {
+        const legend = curFs.querySelector(":scope > legend");
+        if (!legend || !legend.contains(el)) return true;
+      }
+      curFs = curFs.parentElement;
     }
     return false;
   }
@@ -304,10 +411,25 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
   function rawVisibleText(node) {
     if (!node) return "";
     if (node.nodeType === 3) return node.nodeValue || "";
-    if (node.nodeType !== 1) return "";
-    const tag = node.tagName.toLowerCase();
-    if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") {
-      return "";
+    if (node.nodeType !== 1 && node.nodeType !== 11) return "";
+    if (node.nodeType === 1) {
+      const tag = node.tagName.toLowerCase();
+      if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") {
+        return "";
+      }
+      if (tag === "slot" && typeof node.assignedNodes === "function") {
+        const assigned = node.assignedNodes();
+        if (assigned.length > 0) {
+          let slotAcc = "";
+          for (let i = 0; i < assigned.length; i++) {
+            slotAcc += rawVisibleText(assigned[i]);
+          }
+          return slotAcc;
+        }
+      }
+      if (node.shadowRoot) {
+        return rawVisibleText(node.shadowRoot);
+      }
     }
     let acc = "";
     for (let i = 0; i < node.childNodes.length; i++) {
@@ -324,7 +446,7 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     }
     const tag = el.tagName.toLowerCase();
     if (/^h[1-6]$/.test(tag)) return "heading";
-    if (tag === "button" || tag === "summary") return "button";
+    if (tag === "button") return "button";
     if (tag === "a" && el.hasAttribute("href")) return "link";
     if (tag === "area" && el.hasAttribute("href")) return "link";
     if (tag === "input") {
@@ -366,7 +488,7 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     if (tag === "tr") return "row";
     if (tag === "td") return "cell";
     if (tag === "th") return el.getAttribute("scope") === "row" ? "rowheader" : "columnheader";
-    if (tag === "fieldset") return "group";
+    if (tag === "fieldset" || tag === "details") return "group";
     if (tag === "output") return "status";
     if (tag === "progress") return "progressbar";
     if (tag === "hr") return "separator";
@@ -415,10 +537,14 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     }
 
     const tag = el.tagName.toLowerCase();
-    if (el.labels && el.labels.length > 0) {
+    const associatedLabels =
+      el.labels && el.labels.length > 0
+        ? Array.from(el.labels)
+        : queryCssAll([document], "label").filter((lbl) => resolveLabelAssociatedControl(lbl) === el);
+    if (associatedLabels.length > 0) {
       const lparts = [];
-      for (let i = 0; i < el.labels.length; i++) {
-        lparts.push(normWs(visibleSubtreeText(el.labels[i])));
+      for (let i = 0; i < associatedLabels.length; i++) {
+        lparts.push(normWs(extractLabelTextExcludingControl(associatedLabels[i], el)));
       }
       const ljoined = normWs(lparts.join(" "));
       if (ljoined) return ljoined;
@@ -464,9 +590,63 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     return normActual.toLowerCase().includes(normTarget.toLowerCase());
   }
 
+  function computeCheckedState(el) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === "input") {
+      const t = (el.getAttribute("type") || "").toLowerCase();
+      if (t === "checkbox" || t === "radio") {
+        if (t === "checkbox" && el.indeterminate) return "mixed";
+        return Boolean(el.checked);
+      }
+    }
+    const ac = ariaAttrLower(el, "aria-checked");
+    if (ac === "mixed") return "mixed";
+    if (ac === "true") return true;
+    return false;
+  }
+
+  function computePressedState(el) {
+    const ap = ariaAttrLower(el, "aria-pressed");
+    if (ap === "mixed") return "mixed";
+    if (ap === "true") return true;
+    return false;
+  }
+
+  function resolveLabelAssociatedControl(lbl) {
+    if (lbl.control) return lbl.control;
+    if (lbl.htmlFor) {
+      const rootNode = lbl.getRootNode ? lbl.getRootNode() : document;
+      return rootNode.getElementById ? rootNode.getElementById(lbl.htmlFor) : document.getElementById(lbl.htmlFor);
+    }
+    return lbl.querySelector("input:not([type=hidden]),textarea,select,button,output,meter,progress,[role]");
+  }
+
+  function extractLabelTextExcludingControl(node, skipEl) {
+    if (!node || node === skipEl) return "";
+    if (node.nodeType === 3) return node.nodeValue || "";
+    if (node.nodeType !== 1 && node.nodeType !== 11) return "";
+    if (node.nodeType === 1) {
+      const tag = node.tagName.toLowerCase();
+      if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") {
+        return "";
+      }
+      if (node.shadowRoot) {
+        return extractLabelTextExcludingControl(node.shadowRoot, skipEl);
+      }
+    }
+    let acc = "";
+    for (let i = 0; i < node.childNodes.length; i++) {
+      acc += extractLabelTextExcludingControl(node.childNodes[i], skipEl);
+    }
+    return acc;
+  }
+
   function evalSteps(initialRoots, steps) {
     let current = initialRoots;
     for (const step of steps) {
+      if (step.kind === "invalid") {
+        throw new Error(step.message);
+      }
       if (current.length === 0 && step.kind !== "or") return [];
       switch (step.kind) {
         case "css": {
@@ -483,12 +663,7 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
           const seen = new Set();
           for (const root of current) {
             const list = [];
-            if (root !== document && root.nodeType === 1) {
-              // Descendants only for scoped locator.getByRole(...)
-              collectAllElements(root, list);
-            } else {
-              collectAllElements(root, list);
-            }
+            collectAllElements(root, list);
             for (const el of list) {
               if (seen.has(el)) continue;
               seen.add(el);
@@ -507,25 +682,24 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
                 if (lvl !== step.level) continue;
               }
               if (step.checked !== undefined) {
-                const chk =
-                  Boolean(el.checked) || el.getAttribute("aria-checked") === "true";
-                if (chk !== step.checked) continue;
+                if (computeCheckedState(el) !== step.checked) continue;
               }
               if (step.disabled !== undefined) {
                 if (isElementDisabled(el) !== step.disabled) continue;
               }
               if (step.expanded !== undefined) {
-                const exp = el.getAttribute("aria-expanded") === "true";
+                const expAttr = ariaAttrLower(el, "aria-expanded");
+                if (expAttr !== "true" && expAttr !== "false") continue;
+                const exp = expAttr === "true";
                 if (exp !== step.expanded) continue;
               }
               if (step.selected !== undefined) {
                 const sel =
-                  Boolean(el.selected) || el.getAttribute("aria-selected") === "true";
+                  Boolean(el.selected) || ariaAttrLower(el, "aria-selected") === "true";
                 if (sel !== step.selected) continue;
               }
               if (step.pressed !== undefined) {
-                const prs = el.getAttribute("aria-pressed") === "true";
-                if (prs !== step.pressed) continue;
+                if (computePressedState(el) !== step.pressed) continue;
               }
               if (step.name !== undefined || step.nameRegex !== undefined) {
                 const accName = computeAccessibleName(el, r);
@@ -577,25 +751,60 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
         case "label": {
           const out = [];
           const seen = new Set();
+          const allDocLabels = [];
+          for (const lbl of queryCssAll([document], "label")) {
+            const ctrl = resolveLabelAssociatedControl(lbl);
+            if (ctrl) allDocLabels.push({ lbl, ctrl });
+          }
           for (const root of current) {
             const list = [];
             collectAllElements(root, list);
             for (const el of list) {
+              if (seen.has(el)) continue;
               const tag = el.tagName.toLowerCase();
-              if (tag === "label") {
-                const lblText = rawVisibleText(el);
-                if (matchStringOrRegex(lblText, step.text, step.textRegex, Boolean(step.exact))) {
-                  const ctrl = el.control || (el.htmlFor ? document.getElementById(el.htmlFor) : el.querySelector("input,textarea,select,button"));
-                  if (ctrl && !seen.has(ctrl)) {
-                    seen.add(ctrl);
-                    out.push(ctrl);
-                  }
+              if (tag === "input" && (el.getAttribute("type") || "").toLowerCase() === "hidden") {
+                continue;
+              }
+              const isLabelable =
+                ["input", "textarea", "select", "button", "output", "meter", "progress"].includes(tag) ||
+                el.hasAttribute("aria-labelledby") ||
+                el.hasAttribute("aria-label") ||
+                el.hasAttribute("role") ||
+                allDocLabels.some((entry) => entry.ctrl === el);
+              if (!isLabelable) continue;
+
+              // Strict W3C accessible-label priority: aria-labelledby > non-empty aria-label > native <label>
+              if (el.hasAttribute("aria-labelledby")) {
+                const ids = (el.getAttribute("aria-labelledby") || "").trim().split(/\\s+/).filter(Boolean);
+                const rootNode = el.getRootNode ? el.getRootNode() : document;
+                const parts = [];
+                for (const id of ids) {
+                  const ref = rootNode.getElementById ? rootNode.getElementById(id) : document.getElementById(id);
+                  if (ref) parts.push(rawVisibleText(ref));
                 }
-              } else if (["input", "textarea", "select", "button"].includes(tag) || el.hasAttribute("role")) {
-                const al = el.getAttribute("aria-label") || "";
-                if (al && matchStringOrRegex(al, step.text, step.textRegex, Boolean(step.exact)) && !seen.has(el)) {
+                if (matchStringOrRegex(parts.join(" "), step.text, step.textRegex, Boolean(step.exact))) {
                   seen.add(el);
                   out.push(el);
+                }
+                continue;
+              }
+              const al = el.getAttribute("aria-label");
+              if (al !== null && al.trim().length > 0) {
+                if (matchStringOrRegex(al, step.text, step.textRegex, Boolean(step.exact))) {
+                  seen.add(el);
+                  out.push(el);
+                }
+                continue;
+              }
+              const directLabels = el.labels && el.labels.length > 0
+                ? Array.from(el.labels)
+                : allDocLabels.filter((entry) => entry.ctrl === el).map((entry) => entry.lbl);
+              for (const lbl of directLabels) {
+                const lblTxt = extractLabelTextExcludingControl(lbl, el);
+                if (matchStringOrRegex(lblTxt, step.text, step.textRegex, Boolean(step.exact))) {
+                  seen.add(el);
+                  out.push(el);
+                  break;
                 }
               }
             }
@@ -649,16 +858,32 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
           break;
         }
         case "and": {
-          const otherSet = new Set(evalSteps([document], step.otherSteps));
+          const otherSet = new Set(evalSteps(initialRoots, step.otherSteps));
           current = current.filter((el) => otherSet.has(el));
           break;
         }
         case "or": {
-          const otherList = evalSteps([document], step.otherSteps);
+          const otherList = evalSteps(initialRoots, step.otherSteps);
           const unionSet = new Set([...current, ...otherList]);
-          const allDoc = [];
-          collectAllElements(document, allDoc);
-          current = allDoc.filter((el) => unionSet.has(el));
+          const allInScope = [];
+          for (const r of initialRoots) {
+            collectAllElements(r, allInScope);
+          }
+          current = allInScope.filter((el) => unionSet.has(el));
+          break;
+        }
+        case "scope": {
+          const out = [];
+          const seen = new Set();
+          for (const root of current) {
+            for (const el of evalSteps([root], step.innerSteps)) {
+              if (!seen.has(el)) {
+                seen.add(el);
+                out.push(el);
+              }
+            }
+          }
+          current = out;
           break;
         }
       }
@@ -687,11 +912,21 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     );
   }
 
+  function isCheckableTarget(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "input") {
+      const t = (el.getAttribute("type") || "").toLowerCase();
+      if (t === "checkbox" || t === "radio") return true;
+    }
+    return CHECKABLE_ROLES.has(computeRole(el));
+  }
+
   function isChecked(el) {
     if (typeof el.checked === "boolean" && (el.tagName === "INPUT" || el.type === "checkbox" || el.type === "radio")) {
       return el.checked;
     }
-    return el.getAttribute("aria-checked") === "true";
+    return ariaAttrLower(el, "aria-checked") === "true";
   }
 
   function isComposedTargetOrDescendant(target, hit) {
@@ -714,7 +949,7 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       return {
         ok: false,
         strictViolation: true,
-        message: "locator resolved to " + els.length + " elements",
+        message: "strict mode violation: locator resolved to " + els.length + " elements",
       };
     }
     const el = els[0];
@@ -761,7 +996,7 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     if (els.length > 1) {
       return {
         status: "strict_violation",
-        message: "locator resolved to " + els.length + " elements",
+        message: "strict mode violation: locator resolved to " + els.length + " elements",
       };
     }
     const el = els[0];
@@ -800,41 +1035,101 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
 
     if (action === "selectOption") {
       if (el.tagName.toLowerCase() !== "select") {
-        return { status: "error", message: "locator.selectOption target is not a <select>" };
+        return { status: "error", message: "Element is not a <select> element" };
       }
+      const dispatchSelectEvents = () => {
+        let inputEv;
+        let changeEv;
+        if (typeof Event === "function") {
+          inputEv = new Event("input", { bubbles: true, composed: true });
+          changeEv = new Event("change", { bubbles: true });
+        } else {
+          inputEv = document.createEvent("Event");
+          inputEv.initEvent("input", true, false);
+          changeEv = document.createEvent("Event");
+          changeEv.initEvent("change", true, false);
+        }
+        el.dispatchEvent(inputEv);
+        el.dispatchEvent(changeEv);
+      };
       const wanted = Array.isArray(opts.values) ? opts.values : [opts.values];
       const options = Array.from(el.options);
+      if (wanted.length === 0) {
+        for (const o of options) {
+          o.selected = false;
+        }
+        el.selectedIndex = -1;
+        dispatchSelectEvents();
+        return { status: "done", values: [] };
+      }
       const chosen = [];
       for (const w of wanted) {
-        const match = options.find((o) => o.value === String(w) || normWs(o.label || o.textContent) === String(w));
-        if (!match) {
-          return { status: "retry", message: "waiting for matching <option>" };
+        let match = null;
+        if (typeof w === "string") {
+          match =
+            options.find((o) => o.value === w) ||
+            options.find((o) => normWs(o.label || o.textContent) === normWs(w)) ||
+            null;
+        } else if (w && typeof w === "object") {
+          match =
+            options.find((o, idx) => {
+              if (w.index !== undefined && idx !== w.index) return false;
+              if (w.value !== undefined && o.value !== w.value) return false;
+              if (w.label !== undefined && normWs(o.label || o.textContent) !== normWs(w.label)) {
+                return false;
+              }
+              return w.index !== undefined || w.value !== undefined || w.label !== undefined;
+            }) || null;
         }
-        if (match.disabled) {
+        if (!match) {
+          if (el.multiple) {
+            return { status: "retry", message: "waiting for matching <option>" };
+          }
+          continue;
+        }
+        if (match.disabled || isNativelyDisabled(match)) {
           return { status: "retry", message: "matching <option> is disabled" };
         }
         chosen.push(match);
+        if (!el.multiple) {
+          break;
+        }
       }
+      if (chosen.length === 0) {
+        return { status: "retry", message: "waiting for matching <option>" };
+      }
+      const selectedSet = new Set(chosen);
       for (const o of options) {
-        o.selected = chosen.includes(o);
+        o.selected = selectedSet.has(o);
       }
-      el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      return { status: "done", values: chosen.map((c) => c.value) };
+      dispatchSelectEvents();
+      return {
+        status: "done",
+        values: options.filter((o) => o.selected).map((c) => c.value),
+      };
     }
 
     if (action === "fill" || action === "clear") {
-      if (!isEditableTargetKind(el)) {
+      const tag = el.tagName.toLowerCase();
+      const inputType = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : "";
+      if (
+        tag === "input" &&
+        ["button", "checkbox", "file", "image", "radio", "reset", "submit"].includes(inputType)
+      ) {
         return {
           status: "error",
-          message: "Element is not an <input>, <textarea> or [contenteditable] element",
+          message: 'Input of type "' + inputType + '" cannot be filled',
+        };
+      }
+      if (!isFillableTargetKind(el)) {
+        return {
+          status: "error",
+          message: "Error: Element is not an <input>, <textarea> or [contenteditable] element\\nCall log: waiting for locator",
         };
       }
       if (el.readOnly || isElementDisabled(el)) {
         return { status: "retry", message: "element is not editable" };
       }
-      const tag = el.tagName.toLowerCase();
-      const inputType = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : "";
       if (["date", "time", "datetime-local", "month", "week", "color", "range"].includes(inputType)) {
         const nextVal = action === "clear" ? "" : String(opts.text ?? "");
         const proto = Object.getPrototypeOf(el);
@@ -869,9 +1164,21 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     }
 
     if (action === "check" || action === "uncheck") {
-      const targetChecked = action === "check";
-      if (isChecked(el) === targetChecked) {
-        return { status: "done", noop: true };
+      if (!isCheckableTarget(el)) {
+        return { status: "error", message: "Not a checkbox or radio button" };
+      }
+      if (
+        action === "uncheck" &&
+        el.tagName.toLowerCase() === "input" &&
+        (el.getAttribute("type") || "").toLowerCase() === "radio"
+      ) {
+        return { status: "error", message: "Cannot uncheck radio button" };
+      }
+      if (!opts.trial) {
+        const targetChecked = action === "check";
+        if (isChecked(el) === targetChecked) {
+          return { status: "done", noop: true };
+        }
       }
     }
 
@@ -924,14 +1231,34 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     if (vx2 - vx1 <= 0.5 || vy2 - vy1 <= 0.5) {
       return { status: "retry", message: "element is outside viewport" };
     }
-    const cx = vx1 + (vx2 - vx1) / 2;
-    const cy = vy1 + (vy2 - vy1) / 2;
+    let cx = vx1 + (vx2 - vx1) / 2;
+    let cy = vy1 + (vy2 - vy1) / 2;
 
     if (!opts.force) {
       if (getComputedStyle(el).pointerEvents === "none") {
         return { status: "retry", message: "element has pointer-events: none" };
       }
-      const hit = deepElementFromPoint(cx, cy);
+      let hit = deepElementFromPoint(cx, cy);
+      if (!hit || !isComposedTargetOrDescendant(el, hit)) {
+        // Fallback to individual line-box / client quads (e.g. wrapped inline links across lines)!
+        const quads = el.getClientRects ? Array.from(el.getClientRects()) : [];
+        for (const q of quads) {
+          const qx1 = Math.max(0, q.left);
+          const qy1 = Math.max(0, q.top);
+          const qx2 = Math.min(window.innerWidth, q.right);
+          const qy2 = Math.min(window.innerHeight, q.bottom);
+          if (qx2 - qx1 <= 0.5 || qy2 - qy1 <= 0.5) continue;
+          const qcx = qx1 + (qx2 - qx1) / 2;
+          const qcy = qy1 + (qy2 - qy1) / 2;
+          const qHit = deepElementFromPoint(qcx, qcy);
+          if (qHit && isComposedTargetOrDescendant(el, qHit)) {
+            cx = qcx;
+            cy = qcy;
+            hit = qHit;
+            break;
+          }
+        }
+      }
       if (!hit) {
         return { status: "retry", message: "elementFromPoint returned null at hit point" };
       }
@@ -953,6 +1280,42 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       y: cy,
       rect: { left: r2.left, top: r2.top, width: r2.width, height: r2.height },
     };
+  }
+
+  function normHaveText(s) {
+    return normWs(String(s ?? "").replace(/[\\u200b\\u00ad]/g, ""));
+  }
+
+  function applyIgnoreCaseFlags(flags, ignoreCase) {
+    const base = flags || "";
+    if (ignoreCase === true) {
+      return base.includes("i") ? base : base + "i";
+    }
+    if (ignoreCase === false) {
+      return base.replace(/i/g, "");
+    }
+    return base;
+  }
+
+  function extractTextForAssertion(el, useInnerText) {
+    if (useInnerText) {
+      return el instanceof HTMLElement ? el.innerText : el.textContent || "";
+    }
+    return rawVisibleText(el);
+  }
+
+  function matchTextAssertionItem(rawActual, item, contains, ignoreCase) {
+    if (item && typeof item === "object" && "source" in item) {
+      const flags = applyIgnoreCaseFlags(item.flags, ignoreCase);
+      return new RegExp(item.source, flags).test(rawActual);
+    }
+    let act = normHaveText(rawActual);
+    let exp = normHaveText(item);
+    if (ignoreCase === true) {
+      act = act.toLowerCase();
+      exp = exp.toLowerCase();
+    }
+    return contains ? act.includes(exp) : act === exp;
   }
 
   function matchExpectedValue(actual, item) {
@@ -997,10 +1360,10 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       const expectedArr = spec.expectedArray || [];
       if (kind === "toContainText") {
         // Ordered subsequence (docs/04 section 2.2)!
-        const actuals = els.map((e) => normWs(rawVisibleText(e)));
+        const rawActuals = els.map((e) => extractTextForAssertion(e, Boolean(spec.useInnerText)));
         let eIdx = 0;
-        for (let aIdx = 0; aIdx < actuals.length && eIdx < expectedArr.length; aIdx++) {
-          if (matchContainsValue(actuals[aIdx], expectedArr[eIdx])) {
+        for (let aIdx = 0; aIdx < rawActuals.length && eIdx < expectedArr.length; aIdx++) {
+          if (matchTextAssertionItem(rawActuals[aIdx], expectedArr[eIdx], true, spec.ignoreCase)) {
             eIdx++;
           }
         }
@@ -1008,25 +1371,30 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
         const ok = isNot ? !matched : matched;
         return ok
           ? { status: "pass" }
-          : { status: "retry", message: "Ordered subsequence mismatch: got " + JSON.stringify(actuals) };
+          : { status: "retry", message: "Ordered subsequence mismatch: got " + JSON.stringify(rawActuals.map(normHaveText)) };
       }
 
-      const actuals = els.map((e) =>
+      const rawActuals = els.map((e) =>
         kind === "toHaveClass" || kind === "toContainClass"
           ? (e.getAttribute("class") || "")
-          : normWs(rawVisibleText(e)),
+          : extractTextForAssertion(e, Boolean(spec.useInnerText)),
       );
-      let matched = actuals.length === expectedArr.length;
+      let matched = rawActuals.length === expectedArr.length;
       if (matched) {
         for (let i = 0; i < expectedArr.length; i++) {
           if (kind === "toContainClass") {
             const reqTokens = String(expectedArr[i]).trim().split(/\\s+/).filter(Boolean);
-            const actTokens = new Set(actuals[i].trim().split(/\\s+/).filter(Boolean));
+            const actTokens = new Set(rawActuals[i].trim().split(/\\s+/).filter(Boolean));
             if (!reqTokens.every((t) => actTokens.has(t))) {
               matched = false;
               break;
             }
-          } else if (!matchExpectedValue(actuals[i], expectedArr[i])) {
+          } else if (kind === "toHaveText") {
+            if (!matchTextAssertionItem(rawActuals[i], expectedArr[i], false, spec.ignoreCase)) {
+              matched = false;
+              break;
+            }
+          } else if (!matchExpectedValue(rawActuals[i], expectedArr[i])) {
             matched = false;
             break;
           }
@@ -1035,14 +1403,14 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       const ok = isNot ? !matched : matched;
       return ok
         ? { status: "pass" }
-        : { status: "retry", message: "Array assertion mismatch: got " + JSON.stringify(actuals) };
+        : { status: "retry", message: "Array assertion mismatch: got " + JSON.stringify(rawActuals) };
     }
 
     // Scalar single-target mode: strict = true!
     if (els.length > 1) {
       return {
         status: "strict_violation",
-        message: "locator resolved to " + els.length + " elements",
+        message: "strict mode violation: locator resolved to " + els.length + " elements",
       };
     }
 
@@ -1055,7 +1423,7 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       ) {
         return { status: "pass" };
       }
-      return { status: "retry", message: "waiting for element (0 matched)" };
+      return { status: "retry", message: "Error: element(s) not found (waiting for locator)" };
     }
 
     const el = els[0];
@@ -1084,27 +1452,52 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
         detail = "disabled=" + rawPass;
         break;
       case "toBeEditable":
+        if (!canBeEditableTarget(el)) {
+          return {
+            status: "error",
+            message:
+              "Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]",
+          };
+        }
         rawPass = isElementEditable(el);
         detail = "editable=" + rawPass;
         break;
       case "toBeChecked":
-        rawPass = isChecked(el);
-        detail = "checked=" + rawPass;
+        if (!isCheckableTarget(el)) {
+          return { status: "error", message: "Not a checkbox or radio button" };
+        }
+        if (spec.indeterminate === true) {
+          rawPass = computeCheckedState(el) === "mixed";
+          detail = 'unexpected value "' + (rawPass ? "indeterminate" : isChecked(el) ? "checked" : "unchecked") + '"';
+        } else {
+          rawPass = isChecked(el);
+          detail = 'unexpected value "' + (rawPass ? "checked" : "unchecked") + '"';
+        }
         break;
+      case "toBeEmpty": {
+        const tag = el.tagName.toLowerCase();
+        if (tag === "input" || tag === "textarea") {
+          rawPass = String(el.value ?? "") === "";
+        } else {
+          rawPass = el.children.length === 0 && normWs(el.textContent || "") === "";
+        }
+        detail = "empty=" + rawPass;
+        break;
+      }
       case "toBeFocused":
         rawPass = document.activeElement === el || (el.getRootNode && el.getRootNode().activeElement === el);
         detail = "focused=" + rawPass;
         break;
       case "toHaveText": {
-        const txt = normWs(rawVisibleText(el));
-        rawPass = matchExpectedValue(txt, spec.expected);
-        detail = "text=" + JSON.stringify(txt);
+        const rawTxt = extractTextForAssertion(el, Boolean(spec.useInnerText));
+        rawPass = matchTextAssertionItem(rawTxt, spec.expected, false, spec.ignoreCase);
+        detail = "Received: " + JSON.stringify(rawTxt);
         break;
       }
       case "toContainText": {
-        const txt = normWs(rawVisibleText(el));
-        rawPass = matchContainsValue(txt, spec.expected);
-        detail = "text=" + JSON.stringify(txt);
+        const rawTxt = extractTextForAssertion(el, Boolean(spec.useInnerText));
+        rawPass = matchTextAssertionItem(rawTxt, spec.expected, true, spec.ignoreCase);
+        detail = "Received string: " + JSON.stringify(rawTxt);
         break;
       }
       case "toHaveValue": {
@@ -1171,7 +1564,12 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
 
   function evalAssertionWait(steps, spec, maxWaitMs) {
     const first = evalAssertion(steps, spec);
-    if (first.status === "pass" || first.status === "strict_violation" || !(maxWaitMs > 0)) {
+    if (
+      first.status === "pass" ||
+      first.status === "strict_violation" ||
+      first.status === "error" ||
+      !(maxWaitMs > 0)
+    ) {
       return first;
     }
     const budgetMs = Math.min(Number(maxWaitMs) || 0, 180);
@@ -1190,7 +1588,11 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
         if (settled) return;
         try {
           lastRes = evalAssertion(steps, spec);
-          if (lastRes.status === "pass" || lastRes.status === "strict_violation") {
+          if (
+            lastRes.status === "pass" ||
+            lastRes.status === "strict_violation" ||
+            lastRes.status === "error"
+          ) {
             settled = true;
             cleanup();
             resolve(lastRes);
@@ -1323,11 +1725,14 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       } else if (rem.startsWith("/")) {
         let endS = -1;
         let esc = false;
+        let inCharClass = false;
         for (let i = 1; i < rem.length; i++) {
           const ch = rem[i];
           if (esc) esc = false;
           else if (ch === "\\\\") esc = true;
-          else if (ch === "/") {
+          else if (ch === "[") inCharClass = true;
+          else if (ch === "]") inCharClass = false;
+          else if (ch === "/" && !inCharClass) {
             endS = i;
             break;
           }
@@ -1349,11 +1754,21 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
         }
         const rawAttr = rem.slice(1, closeIdx).trim();
         const eqIdx = rawAttr.indexOf("=");
-        if (eqIdx === -1) {
-          attrs[rawAttr] = "true";
-        } else {
-          attrs[rawAttr.slice(0, eqIdx).trim()] = rawAttr.slice(eqIdx + 1).trim();
+        const attrKey = eqIdx === -1 ? rawAttr : rawAttr.slice(0, eqIdx).trim();
+        const attrVal = eqIdx === -1 ? "true" : rawAttr.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, "");
+        if (
+          (attrKey === "checked" || attrKey === "pressed") &&
+          !["true", "false", "mixed"].includes(attrVal)
+        ) {
+          return { error: attrKey + ' attribute must be a boolean or "mixed"', nodes: [] };
         }
+        if (
+          ["disabled", "expanded", "selected", "active"].includes(attrKey) &&
+          !["true", "false"].includes(attrVal)
+        ) {
+          return { error: attrKey + " attribute must be a boolean", nodes: [] };
+        }
+        attrs[attrKey] = attrVal;
         rem = rem.slice(closeIdx + 1).trim();
       }
 
@@ -1414,16 +1829,23 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
         if (ariaLvl) attrs.level = ariaLvl;
         else if (/^h[1-6]$/.test(tag)) attrs.level = tag.slice(1);
       }
-      if (node.getAttribute("aria-checked") === "mixed") {
+      const chkState = computeCheckedState(node);
+      if (chkState === "mixed") {
         attrs.checked = "mixed";
-      } else if (isChecked(node)) {
+      } else if (chkState === true) {
         attrs.checked = "true";
       }
       if (isElementDisabled(node)) {
         attrs.disabled = "true";
       }
+      if (
+        document.activeElement === node ||
+        (node.getRootNode && node.getRootNode().activeElement === node)
+      ) {
+        attrs.active = "true";
+      }
       for (const a of ["expanded", "pressed", "selected"]) {
-        const v = node.getAttribute("aria-" + a);
+        const v = ariaAttrLower(node, "aria-" + a);
         if (v !== null) attrs[a] = v;
       }
       return [
@@ -1431,7 +1853,7 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
           kind: "role",
           role,
           name,
-          text: normWs(rawVisibleText(node)),
+          text: normWs(visibleSubtreeText(node)),
           attrs,
           children,
         },
@@ -1559,21 +1981,47 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       if (prop === "allInnerTexts") return els.map((e) => e.innerText || "");
       if (els.length === 0) {
         if (prop === "isVisible" || prop === "isChecked") return false;
-        return { __err: "element not found" };
+        return { __err: "waiting for locator: element not found" };
       }
       if (els.length > 1) {
-        return { __err: "StrictModeViolationError: resolved to " + els.length + " elements" };
+        return {
+          __err: "StrictModeViolationError: strict mode violation: resolved to " + els.length + " elements",
+        };
       }
       const el = els[0];
       switch (prop) {
         case "isVisible": return isElementVisible(el);
         case "isEnabled": return !isElementDisabled(el);
         case "isDisabled": return isElementDisabled(el);
-        case "isChecked": return isChecked(el);
-        case "isEditable": return isElementEditable(el);
+        case "isChecked": {
+          if (!isCheckableTarget(el)) {
+            return { __err: "Not a checkbox or radio button" };
+          }
+          return isChecked(el);
+        }
+        case "isEditable": {
+          if (!canBeEditableTarget(el)) {
+            return {
+              __err:
+                "Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]",
+            };
+          }
+          return isElementEditable(el);
+        }
         case "textContent": return el.textContent;
-        case "innerText": return el.innerText;
-        case "inputValue": return String(el.value ?? "");
+        case "innerHTML": return el.innerHTML;
+        case "innerText": {
+          if (!(el instanceof HTMLElement)) {
+            return { __err: "Node is not an HTMLElement" };
+          }
+          return el.innerText;
+        }
+        case "inputValue": {
+          if (!["input", "textarea", "select"].includes(el.tagName.toLowerCase())) {
+            return { __err: "Node is not an <input>, <textarea> or <select> element" };
+          }
+          return String(el.value ?? "");
+        }
         case "getAttribute": return el.getAttribute(attrName);
         case "boundingBox": {
           if (!isElementVisible(el)) return null;
