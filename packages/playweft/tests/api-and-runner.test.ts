@@ -259,6 +259,131 @@ describe("APIRequestContext, Request/Response wrappers, and Route LIFO chain", (
   );
 
   bunTest(
+    "formats Locator step previews, handles destroyed-context fallbacks, and evaluates asymmetric Map/Set/negated matchers",
+    async () => {
+      let destroyNext = false;
+      const fakeOwner: any = {
+        slotId: 1,
+        slotGen: 1,
+        defaultActionTimeoutMs: 500,
+        defaultExpectTimeoutMs: 500,
+        page: () => fakeOwner,
+        resolveElementFrames: async () => ({ ownerFrame: null, contentFrame: null }),
+        port: {
+          requestJson: async (spec: any) => {
+            if (destroyNext) {
+              throw new Error("Execution context was destroyed");
+            }
+            if (spec.body?.pwFn === "count") {
+              return { targetSeq: 1, value: { result: { value: 2 } } };
+            }
+            if (spec.body?.pwFn === "queryAll") {
+              return { targetSeq: 1, value: { result: { objectId: "arr-1" } } };
+            }
+            if (spec.body?.method === "Runtime.getProperties") {
+              return {
+                targetSeq: 1,
+                value: {
+                  result: [
+                    { name: "1", value: { objectId: "el-1" } },
+                    { name: "0", value: { objectId: "el-0" } },
+                    { name: "length", value: {} },
+                  ],
+                },
+              };
+            }
+            if (spec.body?.pwFn === "queryProp") {
+              return { targetSeq: 1, value: { result: { value: false } } };
+            }
+            if (spec.body?.pwFn === "evalAssertion") {
+              return { targetSeq: 1, value: { pass: false, message: "not matched" } };
+            }
+            return { targetSeq: 1, value: { ok: true } };
+          },
+        },
+      };
+
+      const root = new Locator(fakeOwner, []);
+      const richRole = root.getByRole("button", {
+        name: "Save",
+        exact: true,
+        level: 2,
+        checked: "mixed",
+        disabled: false,
+        expanded: true,
+        selected: false,
+        pressed: "mixed",
+        includeHidden: true,
+      });
+      bunExpect(richRole.toString()).toContain("getByRole('button'");
+      bunExpect(richRole.page()).toBe(fakeOwner);
+
+      const regexRole = root.getByRole("heading", { name: /welcome/i });
+      bunExpect(regexRole.toString()).toContain("/welcome/i");
+      bunExpect(root.getByText("hi", { exact: true }).toString()).toBe(
+        "getByText('hi', { exact: true })",
+      );
+      bunExpect(root.getByText(/hi/i).toString()).toBe("getByText(/hi/i)");
+      bunExpect(root.getByLabel("Email", { exact: true }).toString()).toBe(
+        "getByLabel('Email', { exact: true })",
+      );
+      bunExpect(root.getByLabel(/mail/i).toString()).toBe("getByLabel(/mail/i)");
+      bunExpect(root.getByPlaceholder("Search", { exact: true }).toString()).toContain(
+        "getByPlaceholder('Search', { exact: true })",
+      );
+      bunExpect(root.getByAltText(/logo/i).toString()).toBe("getByAltText(/logo/i)");
+      bunExpect(root.getByTitle("Info", { exact: true }).toString()).toBe(
+        "getByTitle('Info', { exact: true })",
+      );
+      bunExpect(root.getByTestId("card").toString()).toBe("getByTestId('card')");
+
+      const composed = root
+        .locator("section")
+        .locator(root.locator("xpath=//span"))
+        .filter({ hasText: "ok" })
+        .and(root.locator(".a"))
+        .or(root.locator(".b"))
+        .first()
+        .last()
+        .nth(2);
+      bunExpect(composed.toString()).toContain("nth(2)");
+      const described = composed.describe("custom-card");
+      bunExpect(described.description()).toBe("custom-card");
+      bunExpect(described.toString()).toBe("custom-card");
+
+      const allLocs = await root.locator("li").all();
+      bunExpect(allLocs.length).toBe(2);
+      const handles = await root.locator("li").elementHandles();
+      bunExpect(handles.map((h) => h.objectId)).toEqual(["el-0", "el-1"]);
+      bunExpect(await handles[0]!.contentFrame()).toBeNull();
+      bunExpect(await root.locator("li").isHidden()).toBe(true);
+
+      destroyNext = true;
+      bunExpect(await root.locator("li").count()).toBe(0);
+      bunExpect(await root.locator("li").isVisible()).toBe(false);
+      destroyNext = false;
+
+      await pwExpect(root.locator("li")).toBeVisible({ visible: false });
+      await pwExpect(root.locator("li")).toBeEnabled({ enabled: false });
+      await pwExpect(root.locator("li")).toBeEditable({ editable: false });
+      await bunExpect(
+        pwExpect(root.locator("li")).toBeChecked({ checked: true, indeterminate: true }),
+      ).rejects.toThrow(/indeterminate and checked/);
+
+      pwExpect(new Map([["k", { n: 3 }]])).toEqual(new Map([["k", { n: pwExpect.any(Number) }]]));
+      pwExpect(new Map([["k", 1]])).not.toEqual(new Map([["other", pwExpect.any(Number)]]));
+      pwExpect(new Set(["alpha", "beta"])).toEqual(
+        new Set([pwExpect.stringContaining("alp"), "beta"]),
+      );
+      pwExpect(new Set(["alpha"])).not.toEqual(new Set([pwExpect.stringContaining("zzz")]));
+      const sparse = new Array<number>(3);
+      sparse[0] = 1;
+      sparse[2] = 3;
+      pwExpect(sparse).not.toStrictEqual([1, pwExpect.anything(), 3]);
+    },
+  );
+
+  bunTest(
     "executes Route handlers in LIFO order with fallback, continue, fulfill, and abort",
     async () => {
       const decisions: any[] = [];
