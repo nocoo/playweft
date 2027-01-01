@@ -14,13 +14,14 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     continue
   fi
   has_push=1
-  env_hits=$(git ls-tree -r --name-only "$local_oid" | grep -E '(^|/)\.env($|\.)' | grep -v '\.example$' || true)
+  pushed_commit=$(git rev-parse --verify "${local_oid}^{commit}" 2>/dev/null || printf '%s' "$local_oid")
+  env_hits=$(git ls-tree -r --name-only "$pushed_commit" | grep -E '(^|/)\.env($|\.)' | grep -v '\.example$' || true)
   if [ -n "$env_hits" ]; then
-    echo "pre-push: forbidden .env file(s) in $local_ref ($local_oid): $env_hits" >&2
+    echo "pre-push: forbidden .env file(s) in $local_ref ($pushed_commit): $env_hits" >&2
     exit 1
   fi
-  if [ "$local_oid" != "$head_oid" ]; then
-    echo "pre-push: pushed OID ($local_oid) differs from checked-out HEAD ($head_oid); checkout the exact pushed commit before pushing" >&2
+  if [ "$pushed_commit" != "$head_oid" ]; then
+    echo "pre-push: pushed commit ($pushed_commit) differs from checked-out HEAD ($head_oid); checkout the exact pushed commit before pushing" >&2
     exit 1
   fi
 done
