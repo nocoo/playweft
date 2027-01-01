@@ -27,7 +27,7 @@ Alias `@playwright/test` to `@nocoo/playweft` in a consumer project to keep exis
 ```json
 {
   "devDependencies": {
-    "@playwright/test": "npm:@nocoo/playweft@^0.1.0"
+    "@playwright/test": "npm:@nocoo/playweft@^0.2.0"
   }
 }
 ```

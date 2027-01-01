@@ -27,7 +27,7 @@
 ```json
 {
   "devDependencies": {
-    "@playwright/test": "npm:@nocoo/playweft@^0.1.0"
+    "@playwright/test": "npm:@nocoo/playweft@^0.2.0"
   }
 }
 ```
