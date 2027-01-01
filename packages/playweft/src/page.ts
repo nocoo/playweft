@@ -35,38 +35,434 @@ export function allocatePageSubId(): number {
   return nextGlobalSubId++;
 }
 
+function parseClockTimestamp(time?: number | string | Date): number {
+  if (time === undefined) return Date.now();
+  if (typeof time === "number") return time;
+  if (time instanceof Date) return time.getTime();
+  return new Date(time).getTime();
+}
+
+function parseClockTicks(ticks: number | string): number {
+  if (typeof ticks === "number") return Math.max(0, ticks);
+  const trimmed = ticks.trim();
+  if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(trimmed)) {
+    const parts = trimmed.split(":").map((p) => Number.parseInt(p, 10));
+    if (parts.length === 2) {
+      return (parts[0]! * 60 + parts[1]!) * 1000;
+    }
+    if (parts.length === 3) {
+      return ((parts[0]! * 60 + parts[1]!) * 60 + parts[2]!) * 1000;
+    }
+  }
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+}
+
+function buildFakeClockInitScript(
+  initialWallMs: number | null,
+  startPaused = false,
+  initialFixedNow: number | null = null,
+  syncedHostWallMs: number | null = null,
+): string {
+  const initArg = initialWallMs === null ? "null" : String(initialWallMs);
+  const pausedArg = startPaused ? "true" : "false";
+  const fixedArg = initialFixedNow === null ? "null" : String(initialFixedNow);
+  const hostArg = syncedHostWallMs === null ? "null" : String(syncedHostWallMs);
+  return `(() => {
+    if (globalThis.__pwClock) return;
+    const NativeDate = globalThis.Date;
+    const nativePerfNow = globalThis.performance.now.bind(globalThis.performance);
+    const nativeSetInterval = globalThis.setInterval.bind(globalThis);
+    const nativeClearInterval = globalThis.clearInterval.bind(globalThis);
+    const initWall = ${initArg};
+    const syncedHost = ${hostArg};
+    let paused = ${pausedArg};
+    let baseWallMs = initWall === null
+      ? NativeDate.now()
+      : (!paused && syncedHost !== null ? initWall + Math.max(0, NativeDate.now() - syncedHost) : initWall);
+    const perfOrigin = nativePerfNow();
+    let virtualElapsedMs = 0;
+    let fixedNow = ${fixedArg};
+    let nextTimerId = 1;
+    let resumeDriver = null;
+    let stepping = false;
+    const timers = new Map();
+
+    const currentWallNow = () => (fixedNow !== null ? fixedNow : baseWallMs + virtualElapsedMs);
+    const currentPerfNow = () => perfOrigin + virtualElapsedMs;
+
+    function FakeDate(...args) {
+      if (!(this instanceof FakeDate)) {
+        return new NativeDate(currentWallNow()).toString();
+      }
+      if (args.length === 0) return new NativeDate(currentWallNow());
+      return new NativeDate(...args);
+    }
+    FakeDate.prototype = NativeDate.prototype;
+    Object.setPrototypeOf(FakeDate, NativeDate);
+    FakeDate.now = () => currentWallNow();
+    FakeDate.parse = NativeDate.parse;
+    FakeDate.UTC = NativeDate.UTC;
+    globalThis.Date = FakeDate;
+
+    try {
+      Object.defineProperty(globalThis.performance, "now", {
+        configurable: true,
+        writable: true,
+        value: () => currentPerfNow(),
+      });
+    } catch {
+      // ignore non-configurable performance.now
+    }
+
+    const scheduleTimer = (fn, delay, args, isInterval, isRaf) => {
+      const id = nextTimerId++;
+      const d = Math.max(0, Number(delay) || 0);
+      const cb = typeof fn === "function" ? fn : () => (0, eval)(String(fn));
+      timers.set(id, {
+        id,
+        fn: cb,
+        args,
+        fireAt: virtualElapsedMs + d,
+        delay: d,
+        isInterval,
+        isRaf,
+      });
+      return id;
+    };
+
+    const cancelTimer = (id) => {
+      timers.delete(Number(id));
+    };
+
+    globalThis.setTimeout = (fn, delay = 0, ...args) =>
+      scheduleTimer(fn, delay, args, false, false);
+    globalThis.clearTimeout = cancelTimer;
+    globalThis.setInterval = (fn, delay = 0, ...args) =>
+      scheduleTimer(fn, delay, args, true, false);
+    globalThis.clearInterval = cancelTimer;
+    globalThis.requestAnimationFrame = (fn) => scheduleTimer(fn, 16, [], false, true);
+    globalThis.cancelAnimationFrame = cancelTimer;
+
+    const invokeEntry = async (entry) => {
+      try {
+        if (entry.isRaf) {
+          entry.fn(currentPerfNow());
+        } else {
+          entry.fn(...entry.args);
+        }
+      } catch (err) {
+        if (typeof globalThis.reportError === "function") {
+          globalThis.reportError(err);
+        }
+      }
+      await Promise.resolve();
+    };
+
+    const pickEarliest = (target) => {
+      let best = null;
+      for (const entry of timers.values()) {
+        if (entry.fireAt > target) continue;
+        if (!best || entry.fireAt < best.fireAt || (entry.fireAt === best.fireAt && entry.id < best.id)) {
+          best = entry;
+        }
+      }
+      return best;
+    };
+
+    const stopResumeDriver = () => {
+      if (resumeDriver !== null) {
+        nativeClearInterval(resumeDriver);
+        resumeDriver = null;
+      }
+    };
+
+    const runForInternal = async (deltaMs) => {
+      const target = virtualElapsedMs + Math.max(0, Number(deltaMs) || 0);
+      let steps = 0;
+      while (steps < 100000) {
+        const entry = pickEarliest(target);
+        if (!entry) break;
+        steps += 1;
+        virtualElapsedMs = Math.max(virtualElapsedMs, entry.fireAt);
+        if (entry.isInterval) {
+          entry.fireAt = virtualElapsedMs + Math.max(1, entry.delay);
+        } else {
+          timers.delete(entry.id);
+        }
+        await invokeEntry(entry);
+      }
+      virtualElapsedMs = Math.max(virtualElapsedMs, target);
+      return currentWallNow();
+    };
+
+    const startResumeDriver = () => {
+      if (resumeDriver !== null || paused) return;
+      let lastTick = nativePerfNow();
+      resumeDriver = nativeSetInterval(() => {
+        if (paused || stepping) {
+          lastTick = nativePerfNow();
+          return;
+        }
+        const nowTick = nativePerfNow();
+        const dt = Math.max(0, nowTick - lastTick);
+        lastTick = nowTick;
+        if (dt > 0) {
+          stepping = true;
+          void runForInternal(dt).finally(() => {
+            stepping = false;
+          });
+        }
+      }, 10);
+    };
+
+    // Jump semantics (matching Playwright/Sinon fastForward): advance virtual time directly
+    // to target first, fire each already-due timer at most once observing target time, and
+    // leave newly scheduled nested timers past target for subsequent clock advances.
+    const fastForward = async (deltaMs) => {
+      stopResumeDriver();
+      stepping = true;
+      try {
+        const target = virtualElapsedMs + Math.max(0, Number(deltaMs) || 0);
+        const dueBeforeJump = [];
+        for (const entry of timers.values()) {
+          if (entry.fireAt <= target) {
+            dueBeforeJump.push(entry);
+          }
+        }
+        dueBeforeJump.sort((a, b) => a.fireAt - b.fireAt || a.id - b.id);
+        virtualElapsedMs = Math.max(virtualElapsedMs, target);
+        for (const entry of dueBeforeJump) {
+          if (!timers.has(entry.id)) continue;
+          if (entry.isInterval) {
+            const step = Math.max(1, entry.delay);
+            const skips = Math.floor((target - entry.fireAt) / step) + 1;
+            entry.fireAt = entry.fireAt + skips * step;
+          } else {
+            timers.delete(entry.id);
+          }
+          await invokeEntry(entry);
+        }
+      } finally {
+        stepping = false;
+        if (!paused) startResumeDriver();
+      }
+      return currentWallNow();
+    };
+
+    const runFor = async (deltaMs) => {
+      stopResumeDriver();
+      stepping = true;
+      try {
+        await runForInternal(deltaMs);
+      } finally {
+        stepping = false;
+        if (!paused) startResumeDriver();
+      }
+      return currentWallNow();
+    };
+
+    if (!paused) {
+      startResumeDriver();
+    }
+
+    const snapshot = () => ({
+      wallMs: baseWallMs + virtualElapsedMs,
+      paused,
+      fixedNow,
+    });
+
+    globalThis.__pwClock = {
+      fastForward: async (d) => {
+        await fastForward(d);
+        return snapshot();
+      },
+      runFor: async (d) => {
+        await runFor(d);
+        return snapshot();
+      },
+      async pauseAt(targetWallMs) {
+        paused = true;
+        stopResumeDriver();
+        fixedNow = null;
+        const delta = targetWallMs - currentWallNow();
+        if (delta > 0) {
+          await fastForward(delta);
+        } else {
+          baseWallMs = targetWallMs - virtualElapsedMs;
+        }
+        return snapshot();
+      },
+      resume() {
+        paused = false;
+        fixedNow = null;
+        startResumeDriver();
+        return snapshot();
+      },
+      setFixedTime(targetWallMs) {
+        fixedNow = targetWallMs;
+        return snapshot();
+      },
+      setSystemTime(targetWallMs) {
+        fixedNow = null;
+        baseWallMs = targetWallMs - virtualElapsedMs;
+        return snapshot();
+      },
+      snapshot,
+      now: currentWallNow,
+    };
+  })();`;
+}
+
 export class Clock {
   private readonly page: Page;
+  private installed = false;
+  private initScriptId: string | null = null;
+  private syncedWallMs: number | null = null;
+  private syncedPaused = false;
+  private syncedFixedNow: number | null = null;
+
   constructor(page: Page) {
     this.page = page;
   }
 
-  async setFixedTime(time: number | string | Date): Promise<void> {
-    const ms =
-      typeof time === "number"
-        ? time
-        : time instanceof Date
-          ? time.getTime()
-          : new Date(time).getTime();
-    await this.page.port.requestJson({
-      opcode: Opcode.OpClock,
-      subcode: 1,
+  private async syncInitScript(): Promise<void> {
+    if (!this.installed) return;
+    const script = buildFakeClockInitScript(
+      this.syncedWallMs,
+      this.syncedPaused,
+      this.syncedFixedNow,
+      Date.now(),
+    );
+    if (this.initScriptId) {
+      await this.page.port
+        .requestJson({
+          opcode: Opcode.OpCdpPassthrough,
+          slotId: this.page.slotId,
+          slotGen: this.page.slotGen,
+          timeoutMs: this.page.defaultActionTimeoutMs,
+          body: {
+            method: "Page.removeScriptToEvaluateOnNewDocument",
+            params: { identifier: this.initScriptId },
+          },
+        })
+        .catch(() => {});
+      this.initScriptId = null;
+    }
+    const { value } = await this.page.port.requestJson<{ identifier?: string }>({
+      opcode: Opcode.OpCdpPassthrough,
       slotId: this.page.slotId,
       slotGen: this.page.slotGen,
-      body: { fixedTimeMs: ms },
+      timeoutMs: this.page.defaultActionTimeoutMs,
+      body: {
+        method: "Page.addScriptToEvaluateOnNewDocument",
+        params: { source: script },
+      },
     });
+    this.initScriptId = value.identifier ?? null;
+  }
+
+  private applySnapshot(snap: { wallMs: number; paused: boolean; fixedNow: number | null }): void {
+    this.syncedWallMs = snap.wallMs;
+    this.syncedPaused = snap.paused;
+    this.syncedFixedNow = snap.fixedNow;
+  }
+
+  async install(options?: { time?: number | string | Date }): Promise<void> {
+    const initialMs = options?.time !== undefined ? parseClockTimestamp(options.time) : Date.now();
+    this.syncedWallMs = initialMs;
+    this.syncedPaused = false;
+    this.syncedFixedNow = null;
+    this.installed = true;
+    const script = buildFakeClockInitScript(initialMs, false, null, Date.now());
+    await this.syncInitScript();
+    const snap = await this.page.evaluate((src) => {
+      if (!(globalThis as any).__pwClock) {
+        (0, eval)(src);
+      }
+      return (globalThis as any).__pwClock.snapshot();
+    }, script);
+    this.applySnapshot(snap);
+  }
+
+  private async ensureInstalledOnCurrentDocument(): Promise<void> {
+    const script = buildFakeClockInitScript(
+      this.syncedWallMs,
+      this.syncedPaused,
+      this.syncedFixedNow,
+      Date.now(),
+    );
+    if (!this.installed) {
+      this.installed = true;
+      await this.syncInitScript();
+    }
+    const snap = await this.page.evaluate((src) => {
+      if (!(globalThis as any).__pwClock) {
+        (0, eval)(src);
+      }
+      return (globalThis as any).__pwClock.snapshot();
+    }, script);
+    this.applySnapshot(snap);
+  }
+
+  async setFixedTime(time: number | string | Date): Promise<void> {
+    const ms = parseClockTimestamp(time);
+    this.syncedFixedNow = ms;
+    await this.ensureInstalledOnCurrentDocument();
+    const snap = await this.page.evaluate((targetMs) => {
+      return (globalThis as any).__pwClock.setFixedTime(targetMs);
+    }, ms);
+    this.applySnapshot(snap);
+    await this.syncInitScript();
+  }
+
+  async setSystemTime(time: number | string | Date): Promise<void> {
+    const ms = parseClockTimestamp(time);
+    await this.ensureInstalledOnCurrentDocument();
+    const snap = await this.page.evaluate((targetMs) => {
+      return (globalThis as any).__pwClock.setSystemTime(targetMs);
+    }, ms);
+    this.applySnapshot(snap);
+    await this.syncInitScript();
   }
 
   async fastForward(ticks: number | string): Promise<void> {
-    const delta = typeof ticks === "number" ? ticks : Number.parseInt(ticks, 10) || 0;
-    await this.page.evaluate((d) => {
-      const next = Date.now() + d;
-      return next;
+    const delta = parseClockTicks(ticks);
+    await this.ensureInstalledOnCurrentDocument();
+    const snap = await this.page.evaluate(async (d) => {
+      return await (globalThis as any).__pwClock.fastForward(d);
     }, delta);
+    this.applySnapshot(snap);
+    await this.syncInitScript();
   }
 
   async runFor(ticks: number | string): Promise<void> {
-    await this.fastForward(ticks);
+    const delta = parseClockTicks(ticks);
+    await this.ensureInstalledOnCurrentDocument();
+    const snap = await this.page.evaluate(async (d) => {
+      return await (globalThis as any).__pwClock.runFor(d);
+    }, delta);
+    this.applySnapshot(snap);
+    await this.syncInitScript();
+  }
+
+  async pauseAt(time: number | string | Date): Promise<void> {
+    const ms = parseClockTimestamp(time);
+    await this.ensureInstalledOnCurrentDocument();
+    const snap = await this.page.evaluate(async (targetMs) => {
+      return await (globalThis as any).__pwClock.pauseAt(targetMs);
+    }, ms);
+    this.applySnapshot(snap);
+    await this.syncInitScript();
+  }
+
+  async resume(): Promise<void> {
+    await this.ensureInstalledOnCurrentDocument();
+    const snap = await this.page.evaluate(() => {
+      return (globalThis as any).__pwClock.resume();
+    });
+    this.applySnapshot(snap);
+    await this.syncInitScript();
   }
 }
 
@@ -665,6 +1061,7 @@ export class BrowserContext {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    await this.request.dispose().catch(() => {});
     for (const p of [...this.pagesList]) {
       await p.close();
     }
@@ -710,6 +1107,116 @@ export class Page implements LocatorOwner {
   private routeEnabledOnBackend = false;
   private readonly consoleBuffer: Array<{ type: () => string; text: () => string }> = [];
   private readonly pageErrorsBuffer: Error[] = [];
+  private readonly causalEvents: Array<{
+    atMs: number;
+    kind: "http_response" | "http_failed" | "console_error" | "pageerror";
+    summary: string;
+    status?: number;
+    url?: string;
+    message?: string;
+  }> = [];
+  private readonly readinessUseOptions: UseOptions;
+  // O(1) non-evicting strictReadiness violation latch: evaluates every arriving event exactly once
+  // with stateless RegExp matching so unlimited exempted events can never evict a real violation.
+  private firstStrictReadinessViolation: Error | null = null;
+
+  private static testRegExpStateless(re: RegExp, text: string): boolean {
+    re.lastIndex = 0;
+    return re.test(text);
+  }
+
+  private static matchesAllowText(
+    text: string,
+    allowList: Array<string | RegExp> | undefined,
+  ): boolean {
+    if (!allowList || allowList.length === 0) return false;
+    return allowList.some((rule) =>
+      typeof rule === "string" ? text.includes(rule) : Page.testRegExpStateless(rule, text),
+    );
+  }
+
+  private static matchesAllowHttp(
+    status: number | undefined,
+    url: string,
+    summary: string,
+    allowList: Array<number | string | RegExp> | undefined,
+  ): boolean {
+    if (!allowList || allowList.length === 0) return false;
+    return allowList.some((rule) => {
+      if (typeof rule === "number") return status === rule;
+      if (typeof rule === "string") return url.includes(rule) || summary.includes(rule);
+      return Page.testRegExpStateless(rule, url) || Page.testRegExpStateless(rule, summary);
+    });
+  }
+
+  private pushCausalEvent(entry: {
+    kind: "http_response" | "http_failed" | "console_error" | "pageerror";
+    summary: string;
+    status?: number;
+    url?: string;
+    message?: string;
+  }): void {
+    const timed = { atMs: performance.now(), ...entry };
+    this.causalEvents.push(timed);
+    if (this.causalEvents.length > 16) {
+      this.causalEvents.shift();
+    }
+    if (this.readinessUseOptions.strictReadiness && this.firstStrictReadinessViolation === null) {
+      if (entry.kind === "pageerror") {
+        if (
+          !Page.matchesAllowText(
+            entry.message ?? entry.summary,
+            this.readinessUseOptions.allowConsoleErrors,
+          )
+        ) {
+          this.firstStrictReadinessViolation = new Error(
+            `StrictReadinessError: Uncaught pageerror during test: ${entry.summary}`,
+          );
+        }
+      } else if (entry.kind === "console_error") {
+        if (
+          !Page.matchesAllowText(
+            entry.message ?? entry.summary,
+            this.readinessUseOptions.allowConsoleErrors,
+          )
+        ) {
+          this.firstStrictReadinessViolation = new Error(
+            `StrictReadinessError: Unexempted console.error during test: ${entry.summary}`,
+          );
+        }
+      } else if (entry.kind === "http_response" && (entry.status ?? 0) >= 500) {
+        if (
+          !Page.matchesAllowHttp(
+            entry.status,
+            entry.url ?? "",
+            entry.summary,
+            this.readinessUseOptions.allowHttpErrors,
+          )
+        ) {
+          this.firstStrictReadinessViolation = new Error(
+            `StrictReadinessError: Unexempted HTTP ${entry.status} response: ${entry.summary}`,
+          );
+        }
+      }
+    }
+  }
+
+  /** @internal */
+  _getCausalEvents(): ReadonlyArray<{
+    atMs: number;
+    kind: "http_response" | "http_failed" | "console_error" | "pageerror";
+    summary: string;
+    status?: number;
+    url?: string;
+    message?: string;
+  }> {
+    return this.causalEvents;
+  }
+
+  /** @internal */
+  _getStrictReadinessViolation(): Error | null {
+    return this.firstStrictReadinessViolation;
+  }
 
   constructor(init: {
     port: PortClient;
@@ -729,6 +1236,7 @@ export class Page implements LocatorOwner {
     this.slotGen = init.slotGen;
     this.lastDrainedSeq = init.initialEventSeq;
     this.baseURL = init.useOptions.baseURL;
+    this.readinessUseOptions = init.useOptions;
     this.mainFrameObj = new Frame(this, null);
     this.viewport =
       init.useOptions.viewport === undefined
@@ -1037,6 +1545,21 @@ export class Page implements LocatorOwner {
           request: req,
           bodyFetcher: netId ? () => this.fetchNetworkBody(netId) : undefined,
         });
+        if (resp.status() >= 400) {
+          let shortUrl = resp.url();
+          try {
+            const parsed = new URL(shortUrl);
+            shortUrl = `${parsed.pathname}${parsed.search}`;
+          } catch {
+            // keep raw URL
+          }
+          this.pushCausalEvent({
+            kind: "http_response",
+            status: resp.status(),
+            url: resp.url(),
+            summary: `${resp.status()} ${req.method()} ${shortUrl}`.slice(0, 180),
+          });
+        }
         if (netId) {
           this.responsesByNetId.set(netId, resp);
         }
@@ -1058,7 +1581,16 @@ export class Page implements LocatorOwner {
         if (!req) {
           req = new Request({ networkId: netId, url: "", method: "GET" });
         }
-        req._setFailure(String(d.errorText ?? "net::ERR_FAILED"));
+        const errText = String(d.errorText ?? "net::ERR_FAILED");
+        req._setFailure(errText);
+        if (errText !== "net::ERR_ABORTED") {
+          this.pushCausalEvent({
+            kind: "http_failed",
+            url: req.url(),
+            message: errText,
+            summary: `${errText} ${req.method()} ${req.url()}`.slice(0, 180),
+          });
+        }
         this.emit("requestfailed", req);
         this.recordCompletedNetId(netId);
         break;
@@ -1113,15 +1645,29 @@ export class Page implements LocatorOwner {
       case "pageerror": {
         const err = new Error(String(d.message ?? "Page error"));
         this.pageErrorsBuffer.push(err);
+        this.pushCausalEvent({
+          kind: "pageerror",
+          message: err.message,
+          summary: err.message.slice(0, 180),
+        });
         this.emit("pageerror", err);
         break;
       }
       case "console": {
+        const msgType = String(d.type ?? "log");
+        const msgText = String(d.text ?? "");
         const msg = {
-          type: () => String(d.type ?? "log"),
-          text: () => String(d.text ?? ""),
+          type: () => msgType,
+          text: () => msgText,
         };
         this.consoleBuffer.push(msg);
+        if (msgType === "error") {
+          this.pushCausalEvent({
+            kind: "console_error",
+            message: msgText,
+            summary: msgText.slice(0, 180),
+          });
+        }
         this.emit("console", msg);
         break;
       }

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
-import { dirname, relative, resolve } from "node:path";
+import { dirname, extname, relative, resolve, sep } from "node:path";
 import type { Writable } from "node:stream";
 import { setDefaultExpectTimeout } from "./expect";
 import { DaemonEngineClient, type EngineController, shouldUseDaemon } from "./daemon-client";
@@ -22,7 +22,7 @@ import type {
   UseOptions,
   WebServerConfig,
 } from "./types";
-import type { LaneRequest, LaneResponse } from "./worker-lane";
+import { createWorkerLaneHandler, type LaneRequest, type LaneResponse } from "./worker-lane";
 
 export {
   executeSingleCaseInLane,
@@ -49,7 +49,16 @@ export interface RunnerCliOptions {
   retries?: number;
   timeout?: number;
   noDaemon?: boolean;
+  isolateWorkers?: boolean;
+  reporter?: "line" | "ai" | "jsonl" | string;
   cwd?: string;
+}
+
+export interface RunTestResultRecord {
+  project: string;
+  file: string;
+  titlePath: string[];
+  status: "passed" | "failed" | "flaky" | "skipped";
 }
 
 export interface RunSummary {
@@ -66,6 +75,7 @@ export interface RunSummary {
   daemonFallbackReason?: string | null;
   failureFramesPath: string | null;
   failureYamlPath: string | null;
+  results?: RunTestResultRecord[];
 }
 
 interface WorkUnit extends WorkUnitMeta {
@@ -94,16 +104,20 @@ function effectiveCaseTimeout(t: CollectedTest, projectTimeout: number): number 
   return out;
 }
 
+const NATIVE_WORKER_CTOR = globalThis.Worker;
+
 class TerminableWorkerLane {
   private engine: EngineController | null;
   private readonly defaultTimeoutMs: number;
   private readonly initProjectIdx: number;
+  readonly inProcess: boolean;
   private initSent = false;
   projectIdx: number | null;
   quarantined = false;
   readonly loadedFiles = new Set<string>();
   private readonly registry: Set<TerminableWorkerLane>;
-  private readonly worker: Worker;
+  private readonly worker: Worker | null;
+  private readonly inProcessSend: ((msg: LaneRequest) => void) | null;
   private portHandle = 0n;
   private nextReqId = 1;
   private terminated = false;
@@ -126,12 +140,15 @@ class TerminableWorkerLane {
     defaultTimeoutMs: number,
     projectIdx: number,
     registry: Set<TerminableWorkerLane>,
+    inProcess = false,
+    precollectedFiles?: ReadonlyMap<string, CollectedTest[]>,
   ) {
     this.engine = engine;
     this.defaultTimeoutMs = defaultTimeoutMs;
     this.initProjectIdx = projectIdx;
     this.projectIdx = projectIdx;
     this.registry = registry;
+    this.inProcess = inProcess;
 
     // Initialize ALL settlement primitives BEFORE constructing `Worker` or publishing to `registry` (`R7-P1-01`).
     let exitSettled = false;
@@ -166,18 +183,6 @@ class TerminableWorkerLane {
     void this.readyPromise.catch(() => {});
     this.abortReady = rejectReady;
 
-    let worker: Worker;
-    try {
-      worker = new Worker(new URL("./worker-lane.ts", import.meta.url).href, { smol: true });
-    } catch (err) {
-      this.terminated = true;
-      this.quarantined = true;
-      rejectReady(err instanceof Error ? err : new Error(String(err)));
-      this.resolveExit();
-      throw err;
-    }
-    this.worker = worker;
-
     readyTimer = setTimeout(() => {
       this.quarantined = true;
       this.terminateHard();
@@ -193,8 +198,8 @@ class TerminableWorkerLane {
       this.quarantined = true;
     };
 
-    this.worker.onmessage = (event: MessageEvent<LaneResponse>) => {
-      const msg = event.data;
+    const handleMsg = (msg: LaneResponse) => {
+      if (this.terminated) return;
       if (msg.type === "ready") {
         this.portHandle = BigInt(msg.portHandle);
         resolveReady();
@@ -230,21 +235,53 @@ class TerminableWorkerLane {
       }
     };
 
-    this.worker.onerror = (ev) => {
-      failAllPending(new Error(ev.message || "Worker lane crashed"));
-    };
-
-    this.worker.addEventListener("close", () => {
-      if (!this.terminated) {
-        failAllPending(new Error("Worker lane exited unexpectedly"));
+    if (this.inProcess) {
+      this.worker = null;
+      const handler = createWorkerLaneHandler(
+        (resp) => queueMicrotask(() => handleMsg(resp)),
+        precollectedFiles,
+      );
+      this.inProcessSend = (req) => {
+        void handler(req);
+      };
+    } else {
+      this.inProcessSend = null;
+      let worker: Worker;
+      try {
+        worker = new Worker(new URL("./worker-lane.ts", import.meta.url).href, { smol: true });
+      } catch (err) {
+        if (readyTimer !== null) clearTimeout(readyTimer);
+        this.terminated = true;
+        this.quarantined = true;
+        rejectReady(err instanceof Error ? err : new Error(String(err)));
+        this.resolveExit();
+        throw err;
       }
-      this.resolveExit();
-    });
+      this.worker = worker;
+      this.worker.onmessage = (event: MessageEvent<LaneResponse>) => handleMsg(event.data);
+      this.worker.onerror = (ev) => {
+        failAllPending(new Error(ev.message || "Worker lane crashed"));
+      };
+      this.worker.addEventListener("close", () => {
+        if (!this.terminated) {
+          failAllPending(new Error("Worker lane exited unexpectedly"));
+        }
+        this.resolveExit();
+      });
+    }
 
     this.registry.add(this);
 
     if (engine) {
       this.attachEngine(engine);
+    }
+  }
+
+  private dispatchMessage(msg: LaneRequest): void {
+    if (this.inProcessSend) {
+      this.inProcessSend(msg);
+    } else if (this.worker) {
+      this.worker.postMessage(msg);
     }
   }
 
@@ -263,7 +300,7 @@ class TerminableWorkerLane {
         defaultTimeoutMs: this.defaultTimeoutMs,
         projectIdx: this.initProjectIdx,
       };
-      this.worker.postMessage(initMsg);
+      this.dispatchMessage(initMsg);
     } catch (err) {
       this.terminateHard();
       throw err;
@@ -325,7 +362,7 @@ class TerminableWorkerLane {
           : undefined,
       });
       armWatchdog(watchdogMs);
-      this.worker.postMessage(msg);
+      this.dispatchMessage(msg);
     });
   }
 
@@ -545,10 +582,19 @@ class TerminableWorkerLane {
       entry.reject(err);
     }
     this.pending.clear();
-    try {
-      this.worker.terminate();
-    } catch {
+    if (this.inProcessSend) {
+      try {
+        this.inProcessSend({ type: "abort" });
+      } catch {
+        // ignore abort error
+      }
       this.resolveExit();
+    } else if (this.worker) {
+      try {
+        this.worker.terminate();
+      } catch {
+        this.resolveExit();
+      }
     }
     if (this.portHandle !== 0n && this.engine) {
       const ph = this.portHandle;
@@ -566,7 +612,7 @@ export function parseWorkerSetting(
   raw: number | string | undefined,
   cpuCount = Math.max(1, cpus().length),
 ): number | undefined {
-  if (raw === undefined || raw === "auto") {
+  if (raw === undefined || raw === "auto" || raw === "adaptive") {
     return undefined;
   }
   if (typeof raw === "number") {
@@ -592,10 +638,12 @@ export function resolveDualWorkerCaps(
   cpuCount = Math.max(1, cpus().length),
 ): { globalCap: number; projectCaps: Map<number, number> } {
   const defaultAuto = Math.min(8, Math.max(2, Math.floor(cpuCount * 0.5)));
-  const globalCap =
-    parseWorkerSetting(cliWorkers, cpuCount) ??
-    parseWorkerSetting(configWorkers, cpuCount) ??
-    defaultAuto;
+  const cliExplicitAdaptive = cliWorkers === "auto" || cliWorkers === "adaptive";
+  const globalCap = cliExplicitAdaptive
+    ? defaultAuto
+    : (parseWorkerSetting(cliWorkers, cpuCount) ??
+      parseWorkerSetting(configWorkers, cpuCount) ??
+      defaultAuto);
 
   const projectCaps = new Map<number, number>();
   for (let idx = 0; idx < projects.length; idx++) {
@@ -648,7 +696,9 @@ export function discoverSpecFiles(
   const matchers = compileFileMatchers(testMatch);
   const ignores = compileFileMatchers(testIgnore);
   const scanPattern =
-    matchers.length > 0 ? "**/*.{ts,tsx,js,jsx,mjs}" : "**/*.{spec,test}.{ts,tsx,js,jsx,mjs}";
+    matchers.length > 0
+      ? "**/*.{ts,tsx,js,jsx,mjs,mts}"
+      : "**/*.{spec,test}.{ts,tsx,js,jsx,mjs,mts}";
   const glob = new Bun.Glob(scanPattern);
   let files: string[] = [];
   if (existsSync(testDir)) {
@@ -688,6 +738,7 @@ function buildWorkUnitsForFile(
   defaultTimeout: number,
   fullyParallel: boolean,
   tests: CollectedTest[],
+  quietPass = false,
 ): WorkUnit[] {
   if (tests.length === 0) return [];
 
@@ -705,14 +756,25 @@ function buildWorkUnitsForFile(
         projectRetries: defaultRetries,
         projectTimeout: defaultTimeout,
         serialGroup: false,
+        quietPass,
         tests: currentOrderedBatch,
       });
       currentOrderedBatch = [];
     }
   };
 
+  const resolveEffectiveLock = (t: CollectedTest): string | undefined =>
+    t.lock ?? [...t.suiteChain].reverse().find((s) => s.lock !== undefined)?.lock;
+
   const flushSerial = () => {
     if (currentSerialTests.length > 0) {
+      const locks: string[] = [];
+      for (const st of currentSerialTests) {
+        const lk = resolveEffectiveLock(st);
+        if (lk && !locks.includes(lk)) {
+          locks.push(lk);
+        }
+      }
       units.push({
         projectIdx,
         projectName: proj.name,
@@ -720,6 +782,8 @@ function buildWorkUnitsForFile(
         projectRetries: currentSerialSuite?.retries ?? defaultRetries,
         projectTimeout: currentSerialSuite?.timeout ?? defaultTimeout,
         serialGroup: true,
+        ...(locks.length > 0 ? { lockKey: locks[0], lockKeys: locks } : {}),
+        quietPass,
         tests: currentSerialTests,
       });
       currentSerialTests = [];
@@ -743,8 +807,9 @@ function buildWorkUnitsForFile(
     const innermostMode =
       [...t.suiteChain].reverse().find((s) => s.mode !== "default")?.mode ??
       (fullyParallel ? "parallel" : "default");
+    const effLock = resolveEffectiveLock(t);
 
-    if (innermostMode === "parallel" && !t.lock) {
+    if (innermostMode === "parallel" && !effLock) {
       flushOrdered();
       units.push({
         projectIdx,
@@ -753,9 +818,10 @@ function buildWorkUnitsForFile(
         projectRetries: defaultRetries,
         projectTimeout: defaultTimeout,
         serialGroup: false,
+        quietPass,
         tests: [t],
       });
-    } else if (t.lock) {
+    } else if (effLock) {
       flushOrdered();
       units.push({
         projectIdx,
@@ -764,7 +830,9 @@ function buildWorkUnitsForFile(
         projectRetries: defaultRetries,
         projectTimeout: defaultTimeout,
         serialGroup: false,
-        lockKey: t.lock,
+        lockKey: effLock,
+        lockKeys: [effLock],
+        quietPass,
         tests: [t],
       });
     } else {
@@ -842,6 +910,76 @@ async function startManagedWebServers(
         } catch {
           // Not running yet; spawn owned server under watchdog
         }
+      }
+
+      if (ws.staticDir) {
+        const rootDir = resolve(ws.cwd ? resolve(configDir, ws.cwd) : configDir, ws.staticDir);
+        if (!existsSync(rootDir)) {
+          throw new Error(`webServer.staticDir does not exist: ${rootDir}`);
+        }
+        let targetPort = ws.port;
+        if (targetPort === undefined && ws.url) {
+          try {
+            const parsed = new URL(ws.url);
+            targetPort = parsed.port
+              ? Number.parseInt(parsed.port, 10)
+              : parsed.protocol === "https:"
+                ? 443
+                : 80;
+          } catch {
+            // fallback to ephemeral port 0
+          }
+        }
+        const spaFallback = ws.spaFallback !== false;
+        const staticServer = Bun.serve({
+          hostname: "127.0.0.1",
+          port: targetPort ?? 0,
+          fetch(req) {
+            if (req.method !== "GET" && req.method !== "HEAD") {
+              return new Response("Method Not Allowed", {
+                status: 405,
+                headers: { allow: "GET, HEAD" },
+              });
+            }
+            const reqUrl = new URL(req.url);
+            const rawPath = decodeURIComponent(reqUrl.pathname);
+            const relPath = rawPath.replace(/^\/+/, "");
+            let candidate = resolve(rootDir, relPath);
+            if (candidate !== rootDir && !candidate.startsWith(rootDir + sep)) {
+              return new Response("Forbidden", { status: 403 });
+            }
+            if (existsSync(candidate) && statSync(candidate).isDirectory()) {
+              candidate = resolve(candidate, "index.html");
+            }
+            if (!existsSync(candidate) && spaFallback && extname(rawPath) === "") {
+              const fallbackIndex = resolve(rootDir, "index.html");
+              if (existsSync(fallbackIndex)) {
+                candidate = fallbackIndex;
+              }
+            }
+            if (!existsSync(candidate) || statSync(candidate).isDirectory()) {
+              return new Response("Not Found", { status: 404 });
+            }
+            const file = Bun.file(candidate);
+            if (req.method === "HEAD") {
+              return new Response(null, {
+                status: 200,
+                headers: { "cache-control": "no-store", "content-type": file.type },
+              });
+            }
+            return new Response(file, {
+              headers: { "cache-control": "no-store" },
+            });
+          },
+        });
+        disposers.push(async () => {
+          staticServer.stop(true);
+        });
+        continue;
+      }
+
+      if (!ws.command) {
+        throw new Error("webServer entry requires either 'command' or 'staticDir'");
       }
 
       const watchdogBin = resolveWatchdogBinPath();
@@ -991,6 +1129,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
   let failed = 0;
   let flaky = 0;
   let skipped = 0;
+  const runResults: RunTestResultRecord[] = [];
   const runId = `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   let failureFramesPath: string | null = null;
   let failureYamlPath: string | null = null;
@@ -1001,6 +1140,23 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     : "ffi";
   let actualTransport: "daemon" | "ffi" = "ffi";
   let daemonFallbackReason: string | null = null;
+
+  const reporterMode =
+    cli.reporter ??
+    (typeof config.reporter === "string"
+      ? config.reporter
+      : Array.isArray(config.reporter) && typeof config.reporter[0] === "string"
+        ? config.reporter[0]
+        : "line");
+  const isAiReporter = reporterMode === "ai";
+  const isJsonlReporter = reporterMode === "jsonl";
+  const quietPass = isAiReporter || isJsonlReporter;
+
+  const useIsolatedWorkers =
+    Boolean(cli.isolateWorkers ?? config.isolateWorkers) ||
+    process.env.PLAYWEFT_ISOLATE_WORKERS === "1" ||
+    globalThis.Worker !== NATIVE_WORKER_CTOR;
+  const collectedTestsByFile = new Map<string, CollectedTest[]>();
 
   try {
     // Discover primary spec files ONCE per project and overlap Engine/Daemon boot + Worker prewarm
@@ -1019,10 +1175,11 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       );
     }
 
-    // Pre-spawn Bun Worker threads SYNCHRONOUSLY before spec collection & UDS handshake so
-    // JSC isolate startup + worker-lane.ts compilation run concurrently on idle CPU cores!
+    // Pre-spawn Bun Worker threads ONLY when OS Worker isolation is explicitly enabled;
+    // in default in-process mode, zero Worker threads are needed (`0 ms` spawn, `0 MB` extra heap)!
     const prewarmedLanes: TerminableWorkerLane[] = [];
     if (
+      useIsolatedWorkers &&
       !cli.listOnly &&
       primaryProjects.length === 1 &&
       !primaryProjects[0]?.dependencies?.length
@@ -1034,7 +1191,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
         fullyParallel ? Math.max(p0Files.length, prelimCaps.globalCap) : p0Files.length,
       );
       for (let i = 0; i < prewarmWorkers; i++) {
-        prewarmedLanes.push(new TerminableWorkerLane(null, defaultTimeout, 0, allLanes));
+        prewarmedLanes.push(new TerminableWorkerLane(null, defaultTimeout, 0, allLanes, false));
       }
     }
 
@@ -1136,8 +1293,13 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       let hasOnly = false;
 
       for (const file of files) {
-        const collected = await collectTestsFromFile(file);
-        let tests = collected.tests;
+        let rawTests = collectedTestsByFile.get(file);
+        if (!rawTests) {
+          const collected = await collectTestsFromFile(file);
+          rawTests = collected.tests;
+          collectedTestsByFile.set(file, rawTests);
+        }
+        let tests = rawTests;
         if (!exemptFromPrimaryFilters && cli.grep) {
           tests = tests.filter((t) => cli.grep!.test(t.titlePath.join(" ")));
         }
@@ -1148,7 +1310,16 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
           listed.push({ project: proj.name, file, titlePath: t.titlePath });
         }
         units.push(
-          ...buildWorkUnitsForFile(pIdx, proj, mergedUse, retries, pTimeout, fullyParallel, tests),
+          ...buildWorkUnitsForFile(
+            pIdx,
+            proj,
+            mergedUse,
+            retries,
+            pTimeout,
+            fullyParallel,
+            tests,
+            quietPass,
+          ),
         );
       }
       return {
@@ -1330,13 +1501,28 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       const yaml = encodeDiagnosticYamlNative(frame);
       appendFileSync(failureFramesPath, jsonl, "utf8");
       appendFileSync(failureYamlPath, yaml, "utf8");
+      if (isAiReporter) {
+        process.stdout.write(yaml.startsWith("---") ? yaml : `---\n${yaml}`);
+      } else if (isJsonlReporter) {
+        process.stdout.write(jsonl);
+      }
     };
 
-    const createFreshLane = async (projectIdx: number): Promise<TerminableWorkerLane> => {
+    const createFreshLane = async (
+      projectIdx: number,
+      forceIsolated = false,
+    ): Promise<TerminableWorkerLane> => {
       if (runCancelled) {
         throw new RunCancelledError();
       }
-      const lane = new TerminableWorkerLane(engine!, defaultTimeout, projectIdx, allLanes);
+      const lane = new TerminableWorkerLane(
+        engine!,
+        defaultTimeout,
+        projectIdx,
+        allLanes,
+        !useIsolatedWorkers && !forceIsolated,
+        collectedTestsByFile,
+      );
       try {
         await lane.waitReady();
         if (runCancelled) {
@@ -1350,34 +1536,88 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       return lane;
     };
 
+    const failedProjectNames = new Set<string>();
+    const emitWorkerTeardownDiagnostics = (projectIdx: number, errs: unknown[]) => {
+      const pName = activeProjects[projectIdx]?.name ?? "default";
+      failed += errs.length;
+      failedProjectNames.add(pName);
+      for (const e of errs) {
+        const msg = redactSensitiveNative(e instanceof Error ? e.message : String(e));
+        console.error(`  ✗ [worker teardown] ${msg}`);
+        writeDiagnosticFailure({
+          schema_version: 1,
+          run_id: runId,
+          project_idx: projectIdx,
+          project_name: pName,
+          shard: shardStr,
+          test_uid: "worker-teardown",
+          attempt: 1,
+          is_final_attempt: true,
+          status: "failed",
+          truncated: false,
+          location: "<worker-teardown>",
+          test_title: "worker fixture teardown",
+          failed_op: "worker_teardown",
+          error_code: "CLEANUP_INFRASTRUCTURE_ERROR",
+          untrusted_evidence: {
+            correlated_events: [
+              {
+                dt_ms: 0,
+                kind: "worker_teardown_error",
+                summary: msg.slice(0, 240),
+              },
+            ],
+            aria_snapshot: {
+              state: "unavailable",
+              scope: "none",
+              reason: "page_closed",
+              nodes: [],
+            },
+          },
+        });
+      }
+    };
+
     const acquireLaneForProject = async (
       projectIdx: number,
       preferredFile?: string,
+      forceIsolated = false,
     ): Promise<TerminableWorkerLane> => {
+      const wantInProcess = !useIsolatedWorkers && !forceIsolated;
+      const modeMatches = (l: TerminableWorkerLane) => l.inProcess === wantInProcess;
       if (preferredFile) {
         const affineIdx = idleLanes.findIndex(
-          (l) => !l.quarantined && l.projectIdx === projectIdx && l.loadedFiles.has(preferredFile),
+          (l) =>
+            !l.quarantined &&
+            l.projectIdx === projectIdx &&
+            modeMatches(l) &&
+            l.loadedFiles.has(preferredFile),
         );
         if (affineIdx !== -1) {
           return idleLanes.splice(affineIdx, 1)[0]!;
         }
       }
-      const matchingIdx = idleLanes.findIndex((l) => !l.quarantined && l.projectIdx === projectIdx);
+      const matchingIdx = idleLanes.findIndex(
+        (l) => !l.quarantined && l.projectIdx === projectIdx && modeMatches(l),
+      );
       if (matchingIdx !== -1) {
         return idleLanes.splice(matchingIdx, 1)[0]!;
       }
-      // Retire Workers from incompatible projects instead of reusing stale spec module state (`R4-P1-05`).
-      const other = idleLanes.pop();
-      if (other) {
-        const errs = await other.shutdownGraceful();
-        if (errs.length > 0) {
-          throw errs[0];
+      if (!forceIsolated) {
+        // Retire Workers from incompatible projects instead of reusing stale spec module state (`R4-P1-05`).
+        const other = idleLanes.pop();
+        if (other) {
+          const otherProjIdx = other.projectIdx ?? 0;
+          const errs = await other.shutdownGraceful();
+          if (errs.length > 0) {
+            emitWorkerTeardownDiagnostics(otherProjIdx, errs);
+            throw errs[0];
+          }
         }
       }
-      return createFreshLane(projectIdx);
+      return createFreshLane(projectIdx, forceIsolated);
     };
 
-    const failedProjectNames = new Set<string>();
     let completedDeltaSinceTick = 0;
 
     for (const wave of projectWaves) {
@@ -1388,6 +1628,14 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
         if (blockedDep) {
           for (const u of unitsByProject.get(pIdx) ?? []) {
             skipped += u.tests.length;
+            for (const st of u.tests) {
+              runResults.push({
+                project: proj.name,
+                file: relative(cwd, st.file),
+                titlePath: st.titlePath,
+                status: "skipped",
+              });
+            }
           }
           failedProjectNames.add(proj.name);
           continue;
@@ -1486,25 +1734,78 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
               const pActive = activeByProjectIdx.get(cand.projectIdx) ?? 0;
               const pCap = projectCaps.get(cand.projectIdx) ?? globalCap;
               if (pActive >= pCap) continue;
-              if (cand.lockKey && heldLocks.has(cand.lockKey)) continue;
+              const candLocks = cand.lockKeys ?? (cand.lockKey ? [cand.lockKey] : []);
+              if (candLocks.some((lk) => heldLocks.has(lk))) continue;
 
               pendingUnits.splice(i, 1);
               activeTotal += 1;
               activeByProjectIdx.set(cand.projectIdx, pActive + 1);
-              if (cand.lockKey) heldLocks.add(cand.lockKey);
+              for (const lk of candLocks) heldLocks.add(lk);
               dispatched = true;
 
+              const forceIsolatedForLocks = candLocks.length > 0;
               const task = (async () => {
                 let lane: TerminableWorkerLane | null = null;
+                let keepLocksPoisoned = false;
+                const ensureLockedLaneExited = async (target: TerminableWorkerLane) => {
+                  const LOCK_EXIT_TIMEOUT = Symbol("lock_exit_timeout");
+                  const waitRes = await Promise.race([
+                    target.waitExited().then(() => "exited" as const),
+                    Bun.sleep(2_000).then(() => LOCK_EXIT_TIMEOUT),
+                  ]);
+                  if (waitRes === LOCK_EXIT_TIMEOUT) {
+                    keepLocksPoisoned = true;
+                    const errMsg = `LockedWorkerExitTimeoutError: isolated worker holding lock(s) [${candLocks.join(", ")}] did not exit within 2000ms`;
+                    writeDiagnosticFailure({
+                      schema_version: 1,
+                      run_id: runId,
+                      project_idx: cand.projectIdx,
+                      project_name: cand.projectName,
+                      shard: shardStr,
+                      test_uid: cand.tests[0]?.id ?? "locked-worker-exit",
+                      attempt: 1,
+                      is_final_attempt: true,
+                      status: "failed",
+                      truncated: false,
+                      location: cand.tests[0]
+                        ? relative(cwd, cand.tests[0].file)
+                        : "<lock-barrier>",
+                      test_title:
+                        cand.tests[0]?.titlePath.join(" > ") ?? "locked worker exit barrier",
+                      failed_op: "cleanup",
+                      error_code: "CLEANUP_INFRASTRUCTURE_ERROR",
+                      untrusted_evidence: {
+                        correlated_events: [
+                          { dt_ms: 0, kind: "lock_barrier_timeout", summary: errMsg },
+                        ],
+                        aria_snapshot: {
+                          state: "unavailable",
+                          scope: "none",
+                          reason: "page_closed",
+                          nodes: [],
+                        },
+                      },
+                    });
+                    throw new Error(errMsg);
+                  }
+                };
                 try {
                   if (runCancelled) throw new RunCancelledError();
                   // Slot/lane acquisition is strictly INSIDE `try/finally` (`R3-P1-06`) so any
                   // prior teardown error or port init failure settles wave accounting cleanly!
-                  lane = await acquireLaneForProject(cand.projectIdx, cand.tests[0]?.file);
+                  lane = await acquireLaneForProject(
+                    cand.projectIdx,
+                    cand.tests[0]?.file,
+                    forceIsolatedForLocks,
+                  );
                   const replaceQuarantinedLane = async (): Promise<TerminableWorkerLane> => {
-                    lane?.terminateHard();
+                    const prev = lane;
+                    prev?.terminateHard();
+                    if (forceIsolatedForLocks && prev) {
+                      await ensureLockedLaneExited(prev);
+                    }
                     if (runCancelled) throw new RunCancelledError();
-                    lane = await createFreshLane(cand.projectIdx);
+                    lane = await createFreshLane(cand.projectIdx, forceIsolatedForLocks);
                     return lane;
                   };
                   const stats = await executeWorkUnitInLanes(
@@ -1523,17 +1824,30 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
                   failed += stats.failed;
                   flaky += stats.flaky;
                   skipped += stats.skipped;
+                  runResults.push(...stats.results);
                   completedDeltaSinceTick += stats.passed + stats.failed;
                   if (stats.failed > 0) {
                     failedProjectNames.add(cand.projectName);
                   }
                   if (lane.quarantined || runCancelled) {
                     lane.terminateHard();
+                    if (forceIsolatedForLocks) {
+                      await ensureLockedLaneExited(lane);
+                    }
                   } else {
                     idleLanes.push(lane);
                   }
                 } catch (err) {
                   lane?.terminateHard();
+                  if (forceIsolatedForLocks && lane && !keepLocksPoisoned) {
+                    try {
+                      await ensureLockedLaneExited(lane);
+                    } catch (exitErr) {
+                      if (!(err instanceof RunCancelledError)) {
+                        finishWave(exitErr);
+                      }
+                    }
+                  }
                   if (!(err instanceof RunCancelledError)) {
                     finishWave(err);
                   }
@@ -1543,7 +1857,9 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
                     cand.projectIdx,
                     Math.max(0, (activeByProjectIdx.get(cand.projectIdx) ?? 1) - 1),
                   );
-                  if (cand.lockKey) heldLocks.delete(cand.lockKey);
+                  if (!keepLocksPoisoned) {
+                    for (const lk of candLocks) heldLocks.delete(lk);
+                  }
                   pump();
                 }
               })();
@@ -1558,16 +1874,15 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       });
     }
 
-    const teardownErrLists = await Promise.all(
-      idleLanes.splice(0).map((lane) => lane.shutdownGraceful()),
+    const teardownResults = await Promise.all(
+      idleLanes.splice(0).map(async (lane) => ({
+        projectIdx: lane.projectIdx ?? 0,
+        errs: await lane.shutdownGraceful(),
+      })),
     );
-    for (const errs of teardownErrLists) {
+    for (const { projectIdx: tdProjIdx, errs } of teardownResults) {
       if (errs.length > 0) {
-        failed += errs.length;
-        for (const e of errs) {
-          const msg = redactSensitiveNative(e instanceof Error ? e.message : String(e));
-          console.error(`  ✗ [worker teardown] ${msg}`);
-        }
+        emitWorkerTeardownDiagnostics(tdProjIdx, errs);
       }
     }
   } finally {
@@ -1624,6 +1939,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     daemonFallbackReason,
     failureFramesPath,
     failureYamlPath,
+    results: runResults,
   };
   try {
     const metaDir = resolve(cwd, ".playweft");
@@ -1633,13 +1949,23 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     // Read-only working directories may skip optional run summary persistence.
   }
 
-  console.log(
-    `\n  ${passed} passed` +
-      (flaky > 0 ? `, ${flaky} flaky` : "") +
-      (skipped > 0 ? `, ${skipped} skipped` : "") +
-      (failed > 0 ? `, ${failed} failed` : "") +
-      ` (${(durationMs / 1000).toFixed(2)}s)`,
-  );
+  if (isAiReporter) {
+    console.log(
+      `playweft: ${passed} passed` +
+        (flaky > 0 ? `, ${flaky} flaky` : "") +
+        (skipped > 0 ? `, ${skipped} skipped` : "") +
+        (failed > 0 ? `, ${failed} failed` : "") +
+        ` (${(durationMs / 1000).toFixed(2)}s)`,
+    );
+  } else if (!isJsonlReporter) {
+    console.log(
+      `\n  ${passed} passed` +
+        (flaky > 0 ? `, ${flaky} flaky` : "") +
+        (skipped > 0 ? `, ${skipped} skipped` : "") +
+        (failed > 0 ? `, ${failed} failed` : "") +
+        ` (${(durationMs / 1000).toFixed(2)}s)`,
+    );
+  }
 
   return summary;
 }
@@ -1699,7 +2025,13 @@ async function executeWorkUnitInLanes(
   expectTimeout: number,
   failOnFlaky: boolean,
   writeDiagnostic: (frame: Record<string, unknown>) => void,
-): Promise<{ passed: number; failed: number; flaky: number; skipped: number }> {
+): Promise<{
+  passed: number;
+  failed: number;
+  flaky: number;
+  skipped: number;
+  results: RunTestResultRecord[];
+}> {
   const unitMeta: WorkUnitMeta = {
     projectIdx: unit.projectIdx,
     projectName: unit.projectName,
@@ -1708,6 +2040,7 @@ async function executeWorkUnitInLanes(
     projectTimeout: unit.projectTimeout,
     serialGroup: unit.serialGroup,
     lockKey: unit.lockKey,
+    quietPass: unit.quietPass,
   };
 
   const reportCleanupFailure = (t: CollectedTest, attempt: number, rawErr: string) => {
@@ -1817,23 +2150,27 @@ async function executeWorkUnitInLanes(
 
   if (unit.serialGroup) {
     let hadGroupCleanupFailure = false;
+    const everFailedByTestId = new Set<string>();
     for (let attempt = 1; attempt <= unit.projectRetries + 1; attempt++) {
       const isFinalAttempt = attempt === unit.projectRetries + 1;
       let groupFailed = false;
       let attemptPassed = 0;
       let attemptSkipped = 0;
       let lastExecutedTest = unit.tests[0]!;
+      const attemptOutcomeByTestId = new Map<string, "passed" | "failed" | "skipped">();
       const scopeKey = `scope_${nextSuiteScopeSeq++}`;
       const scopePendingAfterAllSuiteIds: number[] = [];
 
       for (const t of unit.tests) {
         if (groupFailed) {
           attemptSkipped += 1;
+          attemptOutcomeByTestId.set(t.id, "skipped");
           continue;
         }
         lastExecutedTest = t;
         const curLane = getLane();
         let outcome: "passed" | "failed" | "skipped";
+        let testCleanupFailed = false;
         let needsAfterEach = false;
         let pendingAfterEachKeys: string[] = [];
         try {
@@ -1860,6 +2197,7 @@ async function executeWorkUnitInLanes(
           if (res.indeterminateHook) {
             groupFailed = true;
             hadGroupCleanupFailure = true;
+            testCleanupFailed = true;
             reportCleanupFailure(
               t,
               attempt,
@@ -1878,6 +2216,7 @@ async function executeWorkUnitInLanes(
           curLane.quarantined = true;
           outcome = "failed";
           const lc = (err as Error & { lifecycle?: LifecycleCheckpoint }).lifecycle;
+          let emittedIndeterminate = false;
           if (lc) {
             for (const sid of lc.pendingAfterAllSuiteIds) {
               if (!scopePendingAfterAllSuiteIds.includes(sid)) {
@@ -1886,6 +2225,7 @@ async function executeWorkUnitInLanes(
             }
             if (lc.indeterminateHook) {
               hadGroupCleanupFailure = true;
+              emittedIndeterminate = true;
               reportCleanupFailure(
                 t,
                 attempt,
@@ -1901,6 +2241,40 @@ async function executeWorkUnitInLanes(
               pendingAfterEachKeys = lc.pendingAfterEachKeys;
             }
             needsAfterEach = pendingAfterEachKeys.length > 0;
+          }
+          if (isFinalAttempt && !emittedIndeterminate) {
+            const rpcMsg = redactSensitiveNative(err instanceof Error ? err.message : String(err));
+            writeDiagnostic({
+              schema_version: 1,
+              run_id: runId,
+              project_idx: unit.projectIdx,
+              project_name: unit.projectName,
+              shard: shardStr,
+              test_uid: t.id,
+              attempt,
+              is_final_attempt: true,
+              status: "failed",
+              truncated: false,
+              location: relative(cwd, t.file),
+              test_title: t.titlePath.join(" > "),
+              failed_op: "worker_rpc",
+              error_code: rpcMsg.includes("timed out") ? "TIMEOUT" : "WORKER_RPC_ERROR",
+              untrusted_evidence: {
+                correlated_events: [
+                  {
+                    dt_ms: 0,
+                    kind: "worker_rpc_error",
+                    summary: rpcMsg.slice(0, 240),
+                  },
+                ],
+                aria_snapshot: {
+                  state: "unavailable",
+                  scope: "none",
+                  reason: "page_closed",
+                  nodes: [],
+                },
+              },
+            });
           }
         }
         if (outcome === "passed") {
@@ -1925,6 +2299,7 @@ async function executeWorkUnitInLanes(
             if (aeRes.error) {
               groupFailed = true;
               hadGroupCleanupFailure = true;
+              testCleanupFailed = true;
               reportCleanupFailure(t, attempt, aeRes.error);
             }
           }
@@ -1937,22 +2312,64 @@ async function executeWorkUnitInLanes(
           if (aaErr) {
             groupFailed = true;
             hadGroupCleanupFailure = true;
+            testCleanupFailed = true;
             reportCleanupFailure(t, attempt, aaErr);
           }
         }
+        const effectiveTestOutcome: "passed" | "failed" | "skipped" =
+          testCleanupFailed || outcome === "failed" ? "failed" : outcome;
+        attemptOutcomeByTestId.set(t.id, effectiveTestOutcome);
+        if (effectiveTestOutcome === "failed") {
+          everFailedByTestId.add(t.id);
+        }
       }
 
-      const afterAllErr = await getLane().finishSuiteScope(
-        scopeKey,
-        unit.projectName,
-        unit.projectTimeout,
-      );
+      let afterAllErr: string | null;
+      try {
+        afterAllErr = await getLane().finishSuiteScope(
+          scopeKey,
+          unit.projectName,
+          unit.projectTimeout,
+        );
+      } catch (scopeRpcErr) {
+        if (isCancelled() || scopeRpcErr instanceof RunCancelledError) {
+          throw new RunCancelledError();
+        }
+        getLane().quarantined = true;
+        afterAllErr = scopeRpcErr instanceof Error ? scopeRpcErr.message : String(scopeRpcErr);
+      }
       scopePendingAfterAllSuiteIds.length = 0;
       if (afterAllErr) {
         groupFailed = true;
         hadGroupCleanupFailure = true;
+        attemptOutcomeByTestId.set(lastExecutedTest.id, "failed");
+        everFailedByTestId.add(lastExecutedTest.id);
         reportCleanupFailure(lastExecutedTest, attempt, afterAllErr);
       }
+
+      const buildSerialRecords = (rejectFlaky: boolean): RunTestResultRecord[] => {
+        const out: RunTestResultRecord[] = [];
+        for (const st of unit.tests) {
+          const raw = attemptOutcomeByTestId.get(st.id) ?? "skipped";
+          let status: RunTestResultRecord["status"];
+          if (raw === "skipped") {
+            status = "skipped";
+          } else if (raw === "failed") {
+            status = "failed";
+          } else if (everFailedByTestId.has(st.id)) {
+            status = rejectFlaky ? "failed" : "flaky";
+          } else {
+            status = "passed";
+          }
+          out.push({
+            project: unit.projectName,
+            file: relative(cwd, st.file),
+            titlePath: st.titlePath,
+            status,
+          });
+        }
+        return out;
+      };
 
       if (!groupFailed && !hadGroupCleanupFailure) {
         if (attempt > 1) {
@@ -1966,11 +2383,29 @@ async function executeWorkUnitInLanes(
               attempt,
               writeDiagnostic,
             );
-            return { passed: 0, failed: 1, flaky: 1, skipped: attemptSkipped };
+            return {
+              passed: 0,
+              failed: 1,
+              flaky: 1,
+              skipped: attemptSkipped,
+              results: buildSerialRecords(true),
+            };
           }
-          return { passed: attemptPassed, failed: 0, flaky: 1, skipped: attemptSkipped };
+          return {
+            passed: attemptPassed,
+            failed: 0,
+            flaky: 1,
+            skipped: attemptSkipped,
+            results: buildSerialRecords(false),
+          };
         }
-        return { passed: attemptPassed, failed: 0, flaky: 0, skipped: attemptSkipped };
+        return {
+          passed: attemptPassed,
+          failed: 0,
+          flaky: 0,
+          skipped: attemptSkipped,
+          results: buildSerialRecords(false),
+        };
       }
 
       if (isFinalAttempt) {
@@ -1979,7 +2414,13 @@ async function executeWorkUnitInLanes(
           attemptPassed > 0 && attemptPassed + attemptSkipped >= unit.tests.length
             ? attemptPassed - 1
             : attemptPassed;
-        return { passed: adjustedPassed, failed: 1, flaky: 0, skipped: attemptSkipped };
+        return {
+          passed: adjustedPassed,
+          failed: 1,
+          flaky: 0,
+          skipped: attemptSkipped,
+          results: buildSerialRecords(false),
+        };
       }
       if (getLane().quarantined) {
         await replaceQuarantinedLane();
@@ -1991,6 +2432,7 @@ async function executeWorkUnitInLanes(
   let failed = 0;
   let flaky = 0;
   let skipped = 0;
+  const results: RunTestResultRecord[] = [];
   let scopeKey = `scope_${nextSuiteScopeSeq++}`;
   const scopePendingAfterAllSuiteIds: number[] = [];
   let scopeFinishedInline = false;
@@ -2000,6 +2442,12 @@ async function executeWorkUnitInLanes(
     const t = unit.tests[tIdx]!;
     if (t.skip) {
       skipped += 1;
+      results.push({
+        project: unit.projectName,
+        file: relative(cwd, t.file),
+        titlePath: t.titlePath,
+        status: "skipped",
+      });
       continue;
     }
     const isLastUnitTest = tIdx === unit.tests.length - 1;
@@ -2071,6 +2519,7 @@ async function executeWorkUnitInLanes(
         curLane.quarantined = true;
         outcome = "failed";
         const lc = (err as Error & { lifecycle?: LifecycleCheckpoint }).lifecycle;
+        let emittedIndeterminate = false;
         if (lc) {
           if (lc.indeterminateHook?.startsWith("afterAll:")) {
             // Fused `afterAll` already popped started suites from `lc.pendingAfterAllSuiteIds` (`P1-09`)!
@@ -2088,6 +2537,7 @@ async function executeWorkUnitInLanes(
           }
           if (lc.indeterminateHook) {
             hadTestCleanupFailure = true;
+            emittedIndeterminate = true;
             reportCleanupFailure(
               t,
               attempt,
@@ -2103,6 +2553,40 @@ async function executeWorkUnitInLanes(
             pendingAfterEachKeys = lc.pendingAfterEachKeys;
           }
           needsAfterEach = pendingAfterEachKeys.length > 0;
+        }
+        if (isFinal && !emittedIndeterminate) {
+          const rpcMsg = redactSensitiveNative(err instanceof Error ? err.message : String(err));
+          writeDiagnostic({
+            schema_version: 1,
+            run_id: runId,
+            project_idx: unit.projectIdx,
+            project_name: unit.projectName,
+            shard: shardStr,
+            test_uid: t.id,
+            attempt,
+            is_final_attempt: true,
+            status: "failed",
+            truncated: false,
+            location: relative(cwd, t.file),
+            test_title: t.titlePath.join(" > "),
+            failed_op: "worker_rpc",
+            error_code: rpcMsg.includes("timed out") ? "TIMEOUT" : "WORKER_RPC_ERROR",
+            untrusted_evidence: {
+              correlated_events: [
+                {
+                  dt_ms: 0,
+                  kind: "worker_rpc_error",
+                  summary: rpcMsg.slice(0, 240),
+                },
+              ],
+              aria_snapshot: {
+                state: "unavailable",
+                scope: "none",
+                reason: "page_closed",
+                nodes: [],
+              },
+            },
+          });
         }
       }
       if (curLane.quarantined) {
@@ -2148,8 +2632,20 @@ async function executeWorkUnitInLanes(
         // Unresolved cleanup infrastructure failure overrides a subsequent skipped retry (`R7-P1-02`)!
         if (hadTestCleanupFailure) {
           failed += 1;
+          results.push({
+            project: unit.projectName,
+            file: relative(cwd, t.file),
+            titlePath: t.titlePath,
+            status: "failed",
+          });
         } else {
           skipped += 1;
+          results.push({
+            project: unit.projectName,
+            file: relative(cwd, t.file),
+            titlePath: t.titlePath,
+            status: "skipped",
+          });
         }
         break;
       }
@@ -2157,6 +2653,12 @@ async function executeWorkUnitInLanes(
         // Never allow a passing retry to silently swallow an unresolved cleanup failure (`R6-P1-04`)!
         if (hadTestCleanupFailure) {
           failed += 1;
+          results.push({
+            project: unit.projectName,
+            file: relative(cwd, t.file),
+            titlePath: t.titlePath,
+            status: "failed",
+          });
           break;
         }
         if (attempt > 1) {
@@ -2164,24 +2666,63 @@ async function executeWorkUnitInLanes(
           if (failOnFlaky) {
             failed += 1;
             emitFlakyRejectedDiagnostic(t, unit, cwd, runId, shardStr, attempt, writeDiagnostic);
+            results.push({
+              project: unit.projectName,
+              file: relative(cwd, t.file),
+              titlePath: t.titlePath,
+              status: "failed",
+            });
           } else {
             passed += 1;
+            results.push({
+              project: unit.projectName,
+              file: relative(cwd, t.file),
+              titlePath: t.titlePath,
+              status: "flaky",
+            });
           }
         } else {
           passed += 1;
+          results.push({
+            project: unit.projectName,
+            file: relative(cwd, t.file),
+            titlePath: t.titlePath,
+            status: "passed",
+          });
         }
         break;
       }
       if (isFinal) {
         failed += 1;
+        results.push({
+          project: unit.projectName,
+          file: relative(cwd, t.file),
+          titlePath: t.titlePath,
+          status: "failed",
+        });
         break;
       }
     }
   }
 
-  const afterAllErr = scopeFinishedInline
-    ? inlineScopeError
-    : await getLane().finishSuiteScope(scopeKey, unit.projectName, unit.projectTimeout);
+  let afterAllErr: string | null;
+  if (scopeFinishedInline) {
+    afterAllErr = inlineScopeError;
+  } else {
+    try {
+      afterAllErr = await getLane().finishSuiteScope(
+        scopeKey,
+        unit.projectName,
+        unit.projectTimeout,
+      );
+    } catch (scopeRpcErr) {
+      if (isCancelled() || scopeRpcErr instanceof RunCancelledError) {
+        throw new RunCancelledError();
+      }
+      getLane().quarantined = true;
+      afterAllErr = scopeRpcErr instanceof Error ? scopeRpcErr.message : String(scopeRpcErr);
+    }
+  }
   scopePendingAfterAllSuiteIds.length = 0;
   if (afterAllErr) {
     failed += 1;
@@ -2191,7 +2732,38 @@ async function executeWorkUnitInLanes(
     } else {
       const redacted = redactSensitiveNative(afterAllErr);
       console.error(`  ✗ [${unit.projectName}] afterAll hook failed:\n    ${redacted}`);
+      writeDiagnostic({
+        schema_version: 1,
+        run_id: runId,
+        project_idx: unit.projectIdx,
+        project_name: unit.projectName,
+        shard: shardStr,
+        test_uid: "suite-after-all",
+        attempt: 1,
+        is_final_attempt: true,
+        status: "failed",
+        truncated: false,
+        location: "<afterAll>",
+        test_title: "afterAll hook",
+        failed_op: "cleanup",
+        error_code: "CLEANUP_INFRASTRUCTURE_ERROR",
+        untrusted_evidence: {
+          correlated_events: [
+            {
+              dt_ms: 0,
+              kind: "cleanup_error",
+              summary: redacted.slice(0, 240),
+            },
+          ],
+          aria_snapshot: {
+            state: "unavailable",
+            scope: "none",
+            reason: "page_closed",
+            nodes: [],
+          },
+        },
+      });
     }
   }
-  return { passed, failed, flaky, skipped };
+  return { passed, failed, flaky, skipped, results };
 }

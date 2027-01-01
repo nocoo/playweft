@@ -144,6 +144,7 @@ export interface SuiteNode {
   mode: "default" | "parallel" | "serial";
   retries?: number;
   timeout?: number;
+  lock?: string;
   useOverrides: UseOptions[];
   beforeAll: HookFn[];
   afterAll: HookFn[];
@@ -162,7 +163,13 @@ interface CollectorState {
 }
 
 const GLOBAL_STATE_KEY = Symbol.for("playweft.runtime_state");
-const runtimeInfoStorage = new AsyncLocalStorage<{ info: TestInfo; active: boolean }>();
+const runtimeInfoStorage = new AsyncLocalStorage<{
+  info: TestInfo;
+  active: boolean;
+  lastPrimitiveError: { value: unknown; path: string } | null;
+}>();
+const stepPathStorage = new AsyncLocalStorage<readonly string[]>();
+const errorStepPathMap = new WeakMap<object, string>();
 
 interface GlobalPlayweftState {
   collector: CollectorState | null;
@@ -181,10 +188,25 @@ function getActiveRuntimeTestInfo(): TestInfo | null {
   return slot && slot.active ? slot.info : null;
 }
 
+export function getStepPathForError(err: unknown): string | null {
+  if (err && (typeof err === "object" || typeof err === "function")) {
+    return errorStepPathMap.get(err) ?? null;
+  }
+  const slot = runtimeInfoStorage.getStore();
+  if (slot?.lastPrimitiveError && Object.is(slot.lastPrimitiveError.value, err)) {
+    return slot.lastPrimitiveError.path;
+  }
+  return null;
+}
+
 export async function runWithRuntimeTestInfo<T>(info: TestInfo, fn: () => Promise<T>): Promise<T> {
-  const slot = { info, active: true };
+  const slot = {
+    info,
+    active: true,
+    lastPrimitiveError: null as { value: unknown; path: string } | null,
+  };
   try {
-    return await runtimeInfoStorage.run(slot, fn);
+    return await runtimeInfoStorage.run(slot, () => stepPathStorage.run([], fn));
   } finally {
     slot.active = false;
   }
@@ -398,6 +420,7 @@ function makeTestObject(inheritedFixtures: FixtureMap, registryId = nextFixtureR
     mode?: "default" | "parallel" | "serial";
     retries?: number;
     timeout?: number;
+    lock?: string;
   }) => {
     const col = globalState().collector;
     if (!col) return;
@@ -405,6 +428,7 @@ function makeTestObject(inheritedFixtures: FixtureMap, registryId = nextFixtureR
     if (opts.mode) cur.mode = opts.mode;
     if (opts.retries !== undefined) cur.retries = opts.retries;
     if (opts.timeout !== undefined) cur.timeout = opts.timeout;
+    if (opts.lock !== undefined) cur.lock = opts.lock;
   };
 
   describeFn.serial = (title: string, callback: () => void) => {
@@ -518,8 +542,28 @@ function makeTestObject(inheritedFixtures: FixtureMap, registryId = nextFixtureR
     return info;
   };
 
-  testFn.step = async <T>(_title: string, body: () => T | Promise<T>): Promise<T> => {
-    return await body();
+  testFn.step = async <T>(title: string, body: () => T | Promise<T>): Promise<T> => {
+    const slot = runtimeInfoStorage.getStore();
+    if (!slot || !slot.active) {
+      return await body();
+    }
+    const parentPath = stepPathStorage.getStore() ?? [];
+    const nextPath = [...parentPath, title];
+    return await stepPathStorage.run(nextPath, async () => {
+      try {
+        return await body();
+      } catch (err) {
+        const joined = nextPath.join(" > ");
+        if (err && (typeof err === "object" || typeof err === "function")) {
+          if (!errorStepPathMap.has(err)) {
+            errorStepPathMap.set(err, joined);
+          }
+        } else {
+          slot.lastPrimitiveError = { value: err, path: joined };
+        }
+        throw err;
+      }
+    });
   };
 
   testFn.extend = (customFixtures: FixtureInputMap) => {
@@ -560,6 +604,7 @@ export interface PlayweftTestType<Fixtures extends Record<string, any> = Builtin
       mode?: "default" | "parallel" | "serial";
       retries?: number;
       timeout?: number;
+      lock?: string;
     }) => void;
     serial: (title: string, callback: () => void) => void;
     parallel: (title: string, callback: () => void) => void;

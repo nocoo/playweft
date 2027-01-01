@@ -1,16 +1,13 @@
-import type { parse as ParseTldFn } from "tldts";
 import type { PortClient } from "./ffi-client";
 import { matchesUrl, resolveWithBaseUrl } from "./glob";
 import { Opcode } from "./protocol";
+import {
+  canonicalizeHost,
+  isIpLiteralHost,
+  isPublicSuffixHost,
+  resolveRegistrableDomain,
+} from "./psl";
 import type { UrlMatcher } from "./types";
-
-let cachedParseTld: typeof ParseTldFn | null = null;
-function parseTld(host: string, options?: Parameters<typeof ParseTldFn>[1]) {
-  if (!cachedParseTld) {
-    cachedParseTld = (require("tldts") as { parse: typeof ParseTldFn }).parse;
-  }
-  return cachedParseTld(host, options);
-}
 
 export interface HeaderEntry {
   name: string;
@@ -36,30 +33,20 @@ export interface StoredCookie {
 }
 
 function isIpLiteral(host: string): boolean {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":");
+  return isIpLiteralHost(host);
 }
 
 /**
- * Checks whether `domain` is a public suffix using the full ICANN + Private Public Suffix List
- * via `tldts` (covering wildcards, exceptions, private suffixes, and punycode canonicalization, `R3-P0-02`).
+ * Checks whether `domain` is a public suffix using Playweft's zero-dependency PSL resolver
+ * (covering wildcards, exceptions, private suffixes, and IDNA punycode canonicalization, `R3-P0-02`).
  */
 export function isPublicSuffix(domain: string): boolean {
-  const d = domain.replace(/^\.+|\.+$/g, "").toLowerCase();
-  if (!d) return true;
-  if (isIpLiteral(d)) return false;
-  if (!d.includes(".")) {
-    return true;
-  }
-  const parsed = parseTld(d, { allowPrivateDomains: true, validHosts: ["localhost"] });
-  if (parsed.isIp) return false;
-  if (!parsed.hostname) return true;
-  // A hostname is a public suffix iff it equals its own publicSuffix or has no registrable domain above the PSL.
-  return parsed.publicSuffix === parsed.hostname || parsed.domain === null;
+  return isPublicSuffixHost(domain);
 }
 
 /**
  * Computes the canonical CHIPS top-level partition site (`scheme://registrable-domain` or `scheme://ip`)
- * using the same full Public Suffix List (`R3-P0-02`).
+ * using the same zero-dependency Public Suffix List (`R3-P0-02`).
  */
 export function registrableSiteOrigin(url: URL): string {
   const proto = url.protocol.toLowerCase();
@@ -67,8 +54,7 @@ export function registrableSiteOrigin(url: URL): string {
   if (!host || isIpLiteral(host)) {
     return `${proto}//${host}`;
   }
-  const parsed = parseTld(host, { allowPrivateDomains: true, validHosts: ["localhost"] });
-  const reg = parsed.domain ?? parsed.hostname ?? host;
+  const reg = resolveRegistrableDomain(host) ?? canonicalizeHost(host) ?? host;
   return `${proto}//${reg}`;
 }
 
@@ -908,6 +894,8 @@ export class APIRequestContext {
   private readonly defaultHeaders: Record<string, string>;
   private readonly isolatedJar = new CookieJar();
   private readonly cookieBridge: CookieSyncBridge | null;
+  private readonly abortController = new AbortController();
+  private disposed = false;
 
   constructor(
     opts: {
@@ -946,6 +934,9 @@ export class APIRequestContext {
   }
 
   async fetch(urlOrPath: string, options: APIFetchOptions = {}): Promise<APIResponse> {
+    if (this.disposed) {
+      throw new Error("TargetClosedError: APIRequestContext has been disposed");
+    }
     let currentUrl = new URL(resolveWithBaseUrl(urlOrPath, this.baseURL));
     if (options.params) {
       for (const [k, v] of Object.entries(options.params)) {
@@ -983,18 +974,25 @@ export class APIRequestContext {
     let hops = 0;
 
     while (true) {
+      if (this.disposed) {
+        throw new Error("TargetClosedError: APIRequestContext has been disposed");
+      }
       const reqHeaders: Record<string, string> = { ...currentHeaders };
       const cookieHeader = await this.buildCookieHeader(currentUrl);
       if (cookieHeader && !reqHeaders.cookie) {
         reqHeaders.cookie = cookieHeader;
       }
 
+      const fetchSignal = options.timeout
+        ? AbortSignal.any([this.abortController.signal, AbortSignal.timeout(options.timeout)])
+        : this.abortController.signal;
+
       const resp = await fetch(currentUrl.toString(), {
         method,
         headers: reqHeaders,
         body: method === "GET" || method === "HEAD" ? undefined : bodyInit,
         redirect: "manual",
-        signal: options.timeout ? AbortSignal.timeout(options.timeout) : undefined,
+        signal: fetchSignal,
       });
 
       const setCookies =
@@ -1073,6 +1071,10 @@ export class APIRequestContext {
   }
 
   async dispose(): Promise<void> {
+    if (!this.disposed) {
+      this.disposed = true;
+      this.abortController.abort(new Error("TargetClosedError: APIRequestContext disposed"));
+    }
     this.isolatedJar.clear();
   }
 

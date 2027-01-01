@@ -9,6 +9,7 @@ import {
   type CollectedTest,
   extractFixtureNames,
   type FixtureDefFn,
+  getStepPathForError,
   runWithRuntimeTestInfo,
   type SuiteNode,
   type TestInfo,
@@ -26,6 +27,43 @@ export interface WorkUnitMeta {
   projectTimeout: number;
   serialGroup: boolean;
   lockKey?: string;
+  lockKeys?: string[];
+  quietPass?: boolean;
+}
+
+function evaluateStrictReadinessViolation(page: Page | null, useOpts: UseOptions): Error | null {
+  if (!useOpts.strictReadiness || !page) return null;
+  return page._getStrictReadinessViolation();
+}
+
+function synthesizeHeuristicHint(
+  errorCode: string,
+  causalEvents: ReadonlyArray<{ kind: string; status?: number; summary: string }>,
+): string | undefined {
+  // Strictly controlled vocabulary — never interpolate untrusted page text or URLs into top-level hints.
+  const httpErr = [...causalEvents].reverse().find((e) => e.kind === "http_response");
+  if (httpErr) {
+    const code = typeof httpErr.status === "number" ? String(httpErr.status) : "error";
+    return `Preceding HTTP ${code} response detected; inspect untrusted_evidence.correlated_events.`;
+  }
+  const pageErr = [...causalEvents].reverse().find((e) => e.kind === "pageerror");
+  if (pageErr) {
+    return "Uncaught pageerror detected before failure; inspect untrusted_evidence.correlated_events.";
+  }
+  const consoleErr = [...causalEvents].reverse().find((e) => e.kind === "console_error");
+  if (consoleErr) {
+    return "Preceding console.error detected before failure; inspect untrusted_evidence.correlated_events.";
+  }
+  if (errorCode === "STRICT_READINESS_VIOLATION") {
+    return "Unexempted pageerror, console.error, or HTTP 5xx detected under strictReadiness; inspect untrusted_evidence.correlated_events.";
+  }
+  if (errorCode === "STRICT_MODE_VIOLATION") {
+    return "Narrow the locator with an exact accessible name, role, or .filter()/.first() to match one element.";
+  }
+  if (errorCode === "TIMEOUT") {
+    return "Target element or state did not settle in time; inspect untrusted_evidence.aria_snapshot and page_url.";
+  }
+  return undefined;
 }
 
 export interface WorkerFixtureEntry {
@@ -387,6 +425,19 @@ export async function executeSingleCaseInLane(
 
     teardowns.push(async () => {
       const routeErr = await page._drainActiveRoutes(2_000);
+      page.port.drainOnce();
+      // Final strictReadiness check AFTER custom fixture teardowns and BEFORE closing the page!
+      if (!primaryError && softErrors.length === 0 && mergedUse.strictReadiness) {
+        const tdReadinessErr = evaluateStrictReadinessViolation(page, mergedUse);
+        if (tdReadinessErr) {
+          primaryError = tdReadinessErr;
+          if (isFinalAttempt) {
+            failedAtMs = performance.now();
+            capturedCausalEvents = [...page._getCausalEvents()];
+            await snapshotAriaBeforeClose(tdReadinessErr.message);
+          }
+        }
+      }
       await ctx.close();
       if (routeErr) {
         if (routeErr.message.includes("RouteDrainTimeoutError")) {
@@ -478,6 +529,9 @@ export async function executeSingleCaseInLane(
         cookieBridge: null,
       });
       resolvedFixtures.request = reqCtx;
+      deadlineCtrl.onAbort(() => {
+        void reqCtx.dispose().catch(() => {});
+      });
       teardowns.push(async () => {
         await reqCtx.dispose();
       });
@@ -507,6 +561,16 @@ export async function executeSingleCaseInLane(
   let capturedAriaReason: "ax_timeout" | "page_closed" | "target_crashed" | undefined =
     "page_closed";
   let capturedPageUrl = "about:blank";
+  let capturedCausalEvents: Array<{
+    atMs: number;
+    kind: "http_response" | "http_failed" | "console_error" | "pageerror";
+    summary: string;
+    status?: number;
+    url?: string;
+    message?: string;
+  }> = [];
+  let failedAtMs = 0;
+  let capturedFailedStep: string | null = null;
 
   const snapshotAriaBeforeClose = async (errMsg: string) => {
     const p = holder.page;
@@ -627,10 +691,21 @@ export async function executeSingleCaseInLane(
       } finally {
         deadlineCtrl.dispose();
       }
-    });
+    }, expectTimeout);
 
     primaryError = collected.error;
     softErrors = collected.softErrors;
+    capturedFailedStep = getStepPathForError(
+      (primaryError instanceof TestSkippedSignal ? undefined : primaryError) ?? softErrors[0],
+    );
+
+    if (!primaryError && softErrors.length === 0 && mergedUse.strictReadiness && holder.page) {
+      holder.page.port.drainOnce();
+      const readinessErr = evaluateStrictReadinessViolation(holder.page, mergedUse);
+      if (readinessErr) {
+        primaryError = readinessErr;
+      }
+    }
 
     if (beforeAllFailed) {
       // Invalidate worker slot fixture graph and unwind partial suite setup so retries start clean (`R2-P1-07`)!
@@ -653,6 +728,11 @@ export async function executeSingleCaseInLane(
     const preTeardownErr =
       (primaryError instanceof TestSkippedSignal ? undefined : primaryError) ?? softErrors[0];
     if (preTeardownErr && isFinalAttempt) {
+      failedAtMs = performance.now();
+      if (holder.page) {
+        holder.page.port.drainOnce();
+        capturedCausalEvents = [...holder.page._getCausalEvents()];
+      }
       const m = preTeardownErr instanceof Error ? preTeardownErr.message : String(preTeardownErr);
       await snapshotAriaBeforeClose(m);
     }
@@ -725,6 +805,22 @@ export async function executeSingleCaseInLane(
       }
 
       if (!afterEachPoisoned) {
+        // Re-evaluate strictReadiness AFTER afterEach hooks complete and BEFORE fixture teardowns close the page.
+        if (!primaryError && softErrors.length === 0 && mergedUse.strictReadiness && holder.page) {
+          holder.page.port.drainOnce();
+          const postAfterEachReadinessErr = evaluateStrictReadinessViolation(
+            holder.page,
+            mergedUse,
+          );
+          if (postAfterEachReadinessErr) {
+            primaryError = postAfterEachReadinessErr;
+            if (isFinalAttempt) {
+              failedAtMs = performance.now();
+              capturedCausalEvents = [...holder.page._getCausalEvents()];
+              await snapshotAriaBeforeClose(postAfterEachReadinessErr.message);
+            }
+          }
+        }
         for (const td of [...teardowns].reverse()) {
           // Publish indeterminate fixture-teardown checkpoint BEFORE invoking `td()` (`R9-P1-01`)
           // so even a coordinator watchdog kill during teardown preserves the obligation!
@@ -775,16 +871,18 @@ export async function executeSingleCaseInLane(
     return "skipped";
   }
 
-  const finalError =
-    (primaryError instanceof TestSkippedSignal ? undefined : primaryError) ??
-    softErrors[0] ??
-    cleanupErrors[0];
+  const nonSkipPrimary = primaryError instanceof TestSkippedSignal ? undefined : primaryError;
+  const finalError = nonSkipPrimary ?? softErrors[0] ?? cleanupErrors[0];
+  const isCleanupOnlyFailure =
+    nonSkipPrimary === undefined && softErrors.length === 0 && cleanupErrors.length > 0;
 
   if (!finalError) {
     testInfo.status = "passed";
-    console.log(
-      `  ✓ [${unit.projectName}] ${relative(cwd, t.file)} › ${t.titlePath.join(" › ")} (${Math.round(performance.now() - startedCase)}ms)`,
-    );
+    if (!unit.quietPass) {
+      console.log(
+        `  ✓ [${unit.projectName}] ${relative(cwd, t.file)} › ${t.titlePath.join(" › ")} (${Math.round(performance.now() - startedCase)}ms)`,
+      );
+    }
     return "passed";
   }
 
@@ -794,13 +892,43 @@ export async function executeSingleCaseInLane(
   const waitedMs = Math.round(performance.now() - startedCase);
 
   if (isFinalAttempt) {
-    console.error(
-      `  ✗ [${unit.projectName}] ${relative(cwd, t.file)} › ${t.titlePath.join(" › ")} (${waitedMs}ms)\n    ${safeMsg}`,
-    );
+    if (!unit.quietPass) {
+      console.error(
+        `  ✗ [${unit.projectName}] ${relative(cwd, t.file)} › ${t.titlePath.join(" › ")} (${waitedMs}ms)\n    ${safeMsg}`,
+      );
+    }
 
     if (capturedPageUrl === "about:blank" && holder.page) {
       capturedPageUrl = holder.page.url();
     }
+
+    const errorCode = isCleanupOnlyFailure
+      ? "CLEANUP_INFRASTRUCTURE_ERROR"
+      : rawMsg.includes("TargetCrashedError")
+        ? "TARGET_CRASHED"
+        : rawMsg.includes("StrictReadinessError")
+          ? "STRICT_READINESS_VIOLATION"
+          : rawMsg.includes("StrictModeViolationError")
+            ? "STRICT_MODE_VIOLATION"
+            : deadlineCtrl.timedOut || rawMsg.includes("timed out") || rawMsg.includes("timeout")
+              ? "TIMEOUT"
+              : "ASSERTION_FAILED";
+
+    const refNow = failedAtMs > 0 ? failedAtMs : performance.now();
+    const correlatedEvents: Array<{ dt_ms: number; kind: string; summary: string }> =
+      capturedCausalEvents.slice(-5).map((ev) => ({
+        dt_ms: Math.min(0, Math.round(ev.atMs - refNow)),
+        kind: ev.kind,
+        summary: redactSensitiveNative(ev.summary).slice(0, 140),
+      }));
+    correlatedEvents.push({
+      dt_ms: 0,
+      kind: "failure_message",
+      summary: safeMsg.slice(0, 240),
+    });
+
+    const hint = synthesizeHeuristicHint(errorCode, capturedCausalEvents);
+    const failedStepLabel = capturedFailedStep as string | null;
 
     writeDiagnostic({
       schema_version: 1,
@@ -816,23 +944,15 @@ export async function executeSingleCaseInLane(
       location: relative(cwd, t.file),
       test_title: t.titlePath.join(" > "),
       waited_ms: waitedMs,
-      failed_op: "test",
-      error_code: rawMsg.includes("TargetCrashedError")
-        ? "TARGET_CRASHED"
-        : rawMsg.includes("StrictModeViolationError")
-          ? "STRICT_MODE_VIOLATION"
-          : deadlineCtrl.timedOut || rawMsg.includes("timed out") || rawMsg.includes("timeout")
-            ? "TIMEOUT"
-            : "ASSERTION_FAILED",
+      failed_op: isCleanupOnlyFailure
+        ? "cleanup"
+        : failedStepLabel
+          ? `test.step: ${failedStepLabel.slice(0, 120)}`
+          : "test",
+      error_code: errorCode,
       page_url: capturedPageUrl,
       untrusted_evidence: {
-        correlated_events: [
-          {
-            dt_ms: 0,
-            kind: "failure_message",
-            summary: safeMsg.slice(0, 240),
-          },
-        ],
+        correlated_events: correlatedEvents,
         aria_snapshot: {
           state: capturedAriaState,
           scope: "main (depth<=3)",
@@ -840,6 +960,7 @@ export async function executeSingleCaseInLane(
           nodes: capturedAriaNodes,
         },
       },
+      ...(hint ? { heuristic_hint: redactSensitiveNative(hint) } : {}),
     });
   }
 

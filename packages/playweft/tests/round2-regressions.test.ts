@@ -574,6 +574,7 @@ test.describe("ordered recovery", () => {
           timeout: 180,
           retries: 1,
           workers: 1,
+          isolateWorkers: true,
         });
         bunExpect(sumB.passed).toBe(2);
         bunExpect(sumB.flaky).toBe(1);
@@ -1838,7 +1839,7 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
                });
              });\n`,
           );
-          const pSum = await runPlayweftSuite({ cwd: poisonDir });
+          const pSum = await runPlayweftSuite({ cwd: poisonDir, isolateWorkers: true });
           bunExpect(pSum.passed).toBe(2);
           bunExpect(pSum.failed).toBe(5);
           bunExpect(pSum.skipped).toBe(0);
@@ -1911,7 +1912,7 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
           const t0 = performance.now();
           let cancelErr: Error | null = null;
           try {
-            await runPlayweftSuite({ cwd: cancelDir });
+            await runPlayweftSuite({ cwd: cancelDir, isolateWorkers: true });
           } catch (e) {
             cancelErr = e as Error;
           }
@@ -2047,7 +2048,7 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
            });
            test("first attempt hangs in hook1, second attempt passes cleanly", async () => {});\n`,
         );
-        const sum = await runPlayweftSuite({ cwd: dir });
+        const sum = await runPlayweftSuite({ cwd: dir, isolateWorkers: true });
         // Retry passed, but attempt 1's indeterminate hook1 timeout MUST keep the test failed!
         bunExpect(sum.failed).toBe(1);
         bunExpect(sum.passed).toBe(0);
@@ -2160,7 +2161,7 @@ test("ignored sibling", async () => { expect(1).toBe(2); });\n`,
                await new Promise(() => {});
              });\n`,
           );
-          const cSum = await runPlayweftSuite({ cwd: cleanTimeoutDir });
+          const cSum = await runPlayweftSuite({ cwd: cleanTimeoutDir, isolateWorkers: true });
           bunExpect(cSum.failed).toBe(1);
           bunExpect(readFileSync(cleanHook2Flag, "utf8")).toBe("ran-on-second-clean-lane");
           await Bun.sleep(350);

@@ -21,3 +21,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ```
+
+## Mozilla Public Suffix List Data (MPL-2.0)
+
+`packages/playweft/src/psl-data.ts` embeds the Public Suffix List dataset (https://publicsuffix.org/) maintained by the Mozilla Foundation and contributors under the Mozilla Public License, Version 2.0 (https://www.mozilla.org/en-US/MPL/2.0/). The compiled rule set is used solely as a read-only lookup table for RFC 6265 cookie domain and CHIPS partition boundary enforcement.

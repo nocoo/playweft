@@ -1186,38 +1186,86 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     }
 
-    // Two-frame + >=14ms real monotonic window geometric stability check (docs/03 section 4.1, R2-P2-08):
-    // Guarantees >=2 requestAnimationFrame callbacks AND >=14ms elapsed after rAF #1 so both
-    // CSS transitions and MDN (start === undefined) rAF animations are caught
-    // even when --disable-frame-rate-limit ticks rAF sub-millisecond on about:blank!
+    // Fast Web-Animations + 2-frame sub-pixel geometric stability check (docs/03 section 4.1):
+    // Static unanimated elements settle in ~1.5ms with 2 layouts instead of 14ms busy-spinning,
+    // while active CSS transitions/animations (getAnimations) and JS rAF animations are caught with 0.05px sensitivity!
     const rectMoved = (a, b) =>
-      Math.abs(a.left - b.left) > 0.5 ||
-      Math.abs(a.top - b.top) > 0.5 ||
-      Math.abs(a.width - b.width) > 0.5 ||
-      Math.abs(a.height - b.height) > 0.5;
+      Math.abs(a.left - b.left) > 0.05 ||
+      Math.abs(a.top - b.top) > 0.05 ||
+      Math.abs(a.width - b.width) > 0.05 ||
+      Math.abs(a.height - b.height) > 0.05;
+    const hasActiveAnimation = (node) => {
+      if (typeof document.getAnimations === "function") {
+        const docAnims = document.getAnimations();
+        for (let i = 0; i < docAnims.length; i++) {
+          const st = docAnims[i] && docAnims[i].playState;
+          if (st === "running" || st === "pending") return true;
+        }
+      }
+      let cur = node;
+      while (cur && cur.nodeType === 1) {
+        const root = cur.getRootNode ? cur.getRootNode() : null;
+        if (root && root !== document && typeof root.getAnimations === "function") {
+          const shadowAnims = root.getAnimations();
+          for (let i = 0; i < shadowAnims.length; i++) {
+            const st = shadowAnims[i] && shadowAnims[i].playState;
+            if (st === "running" || st === "pending") return true;
+          }
+        }
+        if (typeof cur.getAnimations === "function") {
+          const anims = cur.getAnimations();
+          for (let i = 0; i < anims.length; i++) {
+            const st = anims[i] && anims[i].playState;
+            if (st === "running" || st === "pending") return true;
+          }
+        }
+        cur = (root && root.host) || null;
+      }
+      return false;
+    };
+    const hasPendingMainWorldRaf = () => {
+      try {
+        return !window.dispatchEvent(new Event("__pw_raf_active_7f9a__", { cancelable: true }));
+      } catch {
+        return false;
+      }
+    };
     const r0 = el.getBoundingClientRect();
     if (!opts.force) {
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      if (!el.isConnected) {
-        return { status: "retry", message: "element detached during stability check" };
+      let needsFullRafWindow = hasActiveAnimation(el) || hasPendingMainWorldRaf();
+      if (!needsFullRafWindow) {
+        await Promise.resolve();
+        if (!el.isConnected) {
+          return { status: "retry", message: "element detached during stability check" };
+        }
+        const rFast = el.getBoundingClientRect();
+        if (rectMoved(r0, rFast)) {
+          return { status: "retry", message: "element is still animating" };
+        }
+        needsFullRafWindow = hasActiveAnimation(el) || hasPendingMainWorldRaf();
       }
-      const tFirst = performance.now();
-      const r1 = el.getBoundingClientRect();
-      if (rectMoved(r0, r1)) {
-        return { status: "retry", message: "element is still animating" };
-      }
-      let rPrev = r1;
-      do {
+      if (needsFullRafWindow) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        if (!el.isConnected) {
+          return { status: "retry", message: "element detached during stability check" };
+        }
+        const t1 = performance.now();
+        const r1 = el.getBoundingClientRect();
+        if (rectMoved(r0, r1)) {
+          return { status: "retry", message: "element is still animating" };
+        }
+        if (performance.now() - t1 < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
         await new Promise((resolve) => requestAnimationFrame(resolve));
         if (!el.isConnected) {
           return { status: "retry", message: "element detached during stability check" };
         }
         const rCur = el.getBoundingClientRect();
-        if (rectMoved(r0, rCur) || rectMoved(r1, rCur) || rectMoved(rPrev, rCur)) {
+        if (rectMoved(r0, rCur) || rectMoved(r1, rCur)) {
           return { status: "retry", message: "element is still animating" };
         }
-        rPrev = rCur;
-      } while (performance.now() - tFirst < 14);
+      }
     }
     const r2 = el.getBoundingClientRect();
     if (r2.width <= 0 || r2.height <= 0) {

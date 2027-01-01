@@ -13,18 +13,28 @@ export class ExpectError extends Error {
 }
 
 const softErrorStorage = new AsyncLocalStorage<Error[]>();
+const expectTimeoutStorage = new AsyncLocalStorage<number>();
 let globalDefaultExpectTimeoutMs = 5_000;
 
 export function setDefaultExpectTimeout(ms: number): void {
   globalDefaultExpectTimeoutMs = ms;
 }
 
+function currentDefaultExpectTimeout(): number {
+  return expectTimeoutStorage.getStore() ?? globalDefaultExpectTimeoutMs;
+}
+
 export async function withSoftErrorCollector<T>(
   fn: () => Promise<T>,
+  expectTimeoutMs?: number,
 ): Promise<{ result?: T; error?: unknown; softErrors: Error[] }> {
   const bucket: Error[] = [];
+  const runInner = () => softErrorStorage.run(bucket, fn);
   try {
-    const result = await softErrorStorage.run(bucket, fn);
+    const result =
+      expectTimeoutMs !== undefined
+        ? await expectTimeoutStorage.run(expectTimeoutMs, runInner)
+        : await runInner();
     return { result, softErrors: bucket };
   } catch (error) {
     return { error, softErrors: bucket };
@@ -332,7 +342,7 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
         slotId: actual.owner.slotId,
         slotGen: actual.owner.slotGen,
         timeoutMs:
-          options?.timeout ?? actual.owner.defaultExpectTimeoutMs ?? globalDefaultExpectTimeoutMs,
+          options?.timeout ?? actual.owner.defaultExpectTimeoutMs ?? currentDefaultExpectTimeout(),
         body: {
           pwFn: "evalAssertion",
           pwArgs: [actual.steps, { ...spec, isNot: ctx.isNot }],
@@ -559,7 +569,7 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
 
     // Retry block assertion (`expect(async () => { ... }).toPass()`, `P1-14`)
     async toPass(options: { timeout?: number; intervals?: number[] } = {}) {
-      const timeoutMs = options.timeout ?? globalDefaultExpectTimeoutMs;
+      const timeoutMs = options.timeout ?? currentDefaultExpectTimeout();
       const intervals = options.intervals ?? [100, 250, 500, 1000];
       const deadline = timeoutMs === 0 ? null : performance.now() + timeoutMs;
       let idx = 0;
@@ -794,7 +804,7 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
         throw new TypeError("toHaveURL requires a Page target");
       }
       const timeoutMs =
-        options?.timeout ?? actual.defaultExpectTimeoutMs ?? globalDefaultExpectTimeoutMs;
+        options?.timeout ?? actual.defaultExpectTimeoutMs ?? currentDefaultExpectTimeout();
       if (expected instanceof RegExp) {
         await actual._startEventSubscription();
         const deadline = timeoutMs === 0 ? null : performance.now() + timeoutMs;
@@ -856,7 +866,7 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
         throw new TypeError("toHaveTitle requires a Page target");
       }
       const timeoutMs =
-        options?.timeout ?? actual.defaultExpectTimeoutMs ?? globalDefaultExpectTimeoutMs;
+        options?.timeout ?? actual.defaultExpectTimeoutMs ?? currentDefaultExpectTimeout();
       await createMatchers(async () => actual.title(), {
         ...ctx,
         pollConfig: {
@@ -933,7 +943,7 @@ export const expect: ExpectFunction = Object.assign(
         customMessage: options.message,
         pollConfig: {
           fn,
-          timeoutMs: options.timeout ?? globalDefaultExpectTimeoutMs,
+          timeoutMs: options.timeout ?? currentDefaultExpectTimeout(),
           intervals: options.intervals ?? [10, 25, 50, 100, 250],
         },
       });

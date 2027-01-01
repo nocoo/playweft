@@ -73,6 +73,9 @@ export type LaneRequest =
   | {
       type: "shutdown";
       reqId: number;
+    }
+  | {
+      type: "abort";
     };
 
 export type LaneResponse =
@@ -134,7 +137,10 @@ export type LaneResponse =
 
 declare const self: Worker;
 
-export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => void) {
+export function createWorkerLaneHandler(
+  postMessage: (resp: LaneResponse) => void,
+  precollectedFiles?: ReadonlyMap<string, CollectedTest[]>,
+) {
   let engineId = 0n;
   let isDaemonMode = false;
   let completedCases = 0;
@@ -147,6 +153,8 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
   >();
 
   async function loadTestsForFile(file: string): Promise<CollectedTest[]> {
+    const pre = precollectedFiles?.get(file);
+    if (pre) return pre;
     const cached = fileCache.get(file);
     if (cached) return cached;
     const collected = await collectTestsFromFile(file);
@@ -445,6 +453,26 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
               reqId: msg.reqId,
             });
           }
+          break;
+        }
+        case "abort": {
+          if (port) {
+            const ph = port.portHandle;
+            try {
+              port.close();
+            } catch {
+              // ignore close errors on abort
+            }
+            if (!isDaemonMode && engineId !== 0n && ph !== 0n) {
+              try {
+                closeRawPortHandle(engineId, ph);
+              } catch {
+                // ignore if already closed by coordinator
+              }
+            }
+            port = null;
+          }
+          slot = null;
           break;
         }
       }

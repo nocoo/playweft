@@ -18,17 +18,21 @@ function parseNonNegInt(raw: string, flag: string): number {
 }
 
 export function parseCliArgs(argv: string[]): {
-  command: "test" | "check-compat" | "daemon" | "version" | "help";
+  command: "test" | "check-compat" | "audit" | "daemon" | "version" | "help";
   options: RunnerCliOptions;
   compatDir?: string;
+  auditDir?: string;
+  jsonOutput?: boolean;
   daemonAction?: "status" | "stop";
 } {
   const options: RunnerCliOptions = {
     fileFilters: [],
     projectsFilter: [],
   };
-  let command: "test" | "check-compat" | "daemon" | "version" | "help" = "test";
+  let command: "test" | "check-compat" | "audit" | "daemon" | "version" | "help" = "test";
   let compatDir: string | undefined;
+  let auditDir: string | undefined;
+  let jsonOutput = false;
   let daemonAction: "status" | "stop" | undefined;
 
   let i = 0;
@@ -63,6 +67,26 @@ export function parseCliArgs(argv: string[]): {
       } else {
         i += 1;
       }
+      continue;
+    }
+    if (arg === "audit" && i === 0) {
+      command = "audit";
+      if (argv[i + 1] && !argv[i + 1]!.startsWith("-")) {
+        auditDir = argv[i + 1];
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    if (arg === "--json") {
+      jsonOutput = true;
+      i += 1;
+      continue;
+    }
+    if (arg === "--isolate-workers") {
+      options.isolateWorkers = true;
+      i += 1;
       continue;
     }
     if (arg === "--") {
@@ -181,12 +205,24 @@ export function parseCliArgs(argv: string[]): {
       i += 1;
       continue;
     }
-    if (arg === "--reporter" || arg === "--output") {
+    if (arg === "--reporter") {
+      options.reporter = requireFlagValue(argv, ++i, arg);
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--reporter=")) {
+      const rep = arg.slice("--reporter=".length);
+      if (!rep) throw new Error("Missing value for --reporter");
+      options.reporter = rep;
+      i += 1;
+      continue;
+    }
+    if (arg === "--output") {
       requireFlagValue(argv, ++i, arg);
       i += 1;
       continue;
     }
-    if (arg.startsWith("--reporter=") || arg.startsWith("--output=")) {
+    if (arg.startsWith("--output=")) {
       i += 1;
       continue;
     }
@@ -197,7 +233,7 @@ export function parseCliArgs(argv: string[]): {
     i += 1;
   }
 
-  return { command, options, compatDir, daemonAction };
+  return { command, options, compatDir, auditDir, jsonOutput, daemonAction };
 }
 
 function parseShardSpec(raw: string): { index: number; total: number } {
@@ -221,9 +257,10 @@ export async function runCliMain(argv: string[] = process.argv.slice(2)): Promis
   }
   if (parsed.command === "help") {
     console.log(
-      "Usage: playweft [test] [--config <file>] [--project <name>] [--workers <n>] [--shard <i>/<n>] [--grep <re>] [--pass-with-no-tests] [--no-daemon] [--list]\n" +
+      "Usage: playweft [test] [--config <file>] [--project <name>] [--workers <n|adaptive>] [--reporter <line|ai|jsonl>] [--shard <i>/<n>] [--grep <re>] [--pass-with-no-tests] [--no-daemon] [--isolate-workers] [--list]\n" +
         "       playweft daemon [status|stop]\n" +
-        "       playweft check-compat [dir]",
+        "       playweft audit [dir] [--json]\n" +
+        "       playweft check-compat [dir] [--json]",
     );
     return;
   }
@@ -244,9 +281,38 @@ export async function runCliMain(argv: string[] = process.argv.slice(2)): Promis
     }
     return;
   }
+  if (parsed.command === "audit") {
+    const { auditTestSuiteDirectory } = await import("./suite-audit");
+    const report = auditTestSuiteDirectory(parsed.auditDir ?? process.cwd());
+    if (parsed.jsonOutput) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(
+      `Playweft suite audit scanned ${report.specsScanned} spec(s), ${report.totalTests} test(s), ${report.totalGotoCalls} page.goto() call(s) in ${report.elapsedMs.toFixed(1)}ms`,
+    );
+    if (report.appRoutesDetected.length > 0) {
+      console.log(
+        `  App routes: ${report.coveredRoutes.length}/${report.appRoutesDetected.length} covered` +
+          (report.uncoveredRoutes.length > 0
+            ? ` | uncovered: ${report.uncoveredRoutes.slice(0, 10).join(", ")}${report.uncoveredRoutes.length > 10 ? " ..." : ""}`
+            : ""),
+      );
+    }
+    for (const f of report.findings) {
+      console.log(
+        `  [${f.severity}] ${f.file}:${f.line} (${f.rule}) — ${f.message}\n    Fix: ${f.fixHint}`,
+      );
+    }
+    return;
+  }
   if (parsed.command === "check-compat") {
     const { scanDirectoryCompat } = await import("./compat-guard");
     const res = scanDirectoryCompat(parsed.compatDir ?? process.cwd());
+    if (parsed.jsonOutput) {
+      console.log(JSON.stringify(res, null, 2));
+      process.exit(res.findings.some((f) => f.confidence === "high") ? 1 : 0);
+    }
     console.log(
       `Playweft Safari/Edge guard scanned ${res.filesScanned} files in ${res.elapsedMs.toFixed(1)}ms (${res.findings.length} finding(s))`,
     );

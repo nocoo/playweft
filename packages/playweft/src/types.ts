@@ -29,6 +29,12 @@ export interface UseOptions {
   colorScheme?: "light" | "dark" | "no-preference" | null;
   defaultBrowserType?: string;
   browserName?: string;
+  /** Opt-in shift-left guard: fail tests on unexempted pageerror, console.error, or HTTP >= 500. */
+  strictReadiness?: boolean;
+  /** Exempt status codes (e.g. 503), URL substrings, or RegExps under `strictReadiness`. */
+  allowHttpErrors?: Array<number | string | RegExp>;
+  /** Exempt console.error / pageerror message substrings or RegExps under `strictReadiness`. */
+  allowConsoleErrors?: Array<string | RegExp>;
 }
 
 export interface PlaywrightProjectConfig {
@@ -44,7 +50,11 @@ export interface PlaywrightProjectConfig {
 }
 
 export interface WebServerConfig {
-  command: string;
+  command?: string;
+  /** Serve a prebuilt static directory natively via Bun.serve with 0 subprocesses (`<1ms` boot). */
+  staticDir?: string;
+  /** Fallback extensionless routes to `index.html` when `staticDir` is set (default `true`). */
+  spaFallback?: boolean;
   url?: string;
   port?: number;
   cwd?: string;
@@ -68,6 +78,7 @@ export interface PlaywrightTestConfig {
   projects?: PlaywrightProjectConfig[];
   webServer?: WebServerConfig | WebServerConfig[];
   failOnFlakyTests?: boolean;
+  isolateWorkers?: boolean;
 }
 
 export type SelectorStep =

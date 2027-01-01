@@ -115,7 +115,7 @@ impl Drop for ActiveRunGuard {
         if let Some(expected_ts) = idle_stamp {
             let st = Arc::clone(&self.state);
             self.state.engine.rt_handle().spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
                 let still_same_idle = {
                     matches!(
                         st.lifecycle.lock().phase,

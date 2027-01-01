@@ -11,7 +11,10 @@
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use playweft_cdp::{CdpBrowserMux, CdpError, ContextLeaseOptions, InputAction, RouteDecision};
+use playweft_cdp::{
+    CdpBrowserMux, CdpError, ContextLeaseOptions, InputAction, MAIN_WORLD_RAF_TRACKER,
+    RouteDecision,
+};
 use playweft_protocol::{
     CompletionHeader, FrameKind, HDR_FLAG_CHUNKED_LARGE_REQ, HEADER_LEN, INLINE_THRESHOLD,
     LARGE_BLOB_REF_LEN, LargeBlobRef, MAX_CHUNKED_REQ_BYTES, OpcodeKind, ProtocolError,
@@ -21,8 +24,8 @@ use playweft_recorder::{
     DiagnosticFrame, encode_failure_jsonl, encode_failure_yaml, redact_sensitive,
 };
 use playweft_scheduler::{
-    AimdController, HardwareProbe, HardwareTier, TickInput, TtfbRatio, compute_fd_slots,
-    compute_startup_hard_cap,
+    AimdController, BucketTelemetry, HardwareProbe, HardwareTier, TickInput, TtfbRatio,
+    aggregate_ttfb_ratio, compute_fd_slots, compute_startup_hard_cap,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1189,7 +1192,7 @@ impl Engine {
         completed_delta: usize,
         bun_lag_us: u32,
     ) -> i32 {
-        let (has_browser, browser_dead, a_max_ms) = self
+        let (has_browser, browser_dead, a_max_ms, r_ttfb) = self
             .mux
             .try_lock()
             .ok()
@@ -1197,10 +1200,20 @@ impl Engine {
                 g.as_ref().map(|m| {
                     let peak = m.peak_active_leases();
                     self.record_peak_leases(peak);
-                    (true, !m.is_healthy(), m.max_inflight_req_age_ms())
+                    let ttfb = m
+                        .take_ttfb_telemetry()
+                        .map(|(total_samples, base_p25_ms, window_samples)| {
+                            aggregate_ttfb_ratio(&[BucketTelemetry {
+                                total_samples,
+                                base_p25_ms,
+                                window_samples,
+                            }])
+                        })
+                        .unwrap_or(TtfbRatio::None);
+                    (true, !m.is_healthy(), m.max_inflight_req_age_ms(), ttfb)
                 })
             })
-            .unwrap_or((false, false, 0));
+            .unwrap_or((false, false, 0, TtfbRatio::None));
 
         let rlimit_now = query_rlimit_nofile();
         let fd_used = count_open_fds();
@@ -1263,7 +1276,7 @@ impl Engine {
             active_total,
             completed_delta,
             total_allowed: allowed,
-            r_ttfb: TtfbRatio::None,
+            r_ttfb,
             a_max_ms,
             rtt_cdp_ms,
             l_bun_ms,
@@ -2613,7 +2626,7 @@ impl Engine {
                     5 => {
                         let html = args.get("html").and_then(Value::as_str).unwrap_or("");
                         let expr = format!(
-                            "document.open(); document.write({}); document.close(); true",
+                            "document.open(); {MAIN_WORLD_RAF_TRACKER}; document.write({}); document.close(); true",
                             serde_json::to_string(html).unwrap_or_else(|_| "\"\"".into())
                         );
                         mux.eval_in_world(page_id, false, &expr, true, cdp_timeout)

@@ -582,10 +582,11 @@ impl CdpPipeTransport {
         let mut args = vec![
             "--headless".to_string(),
             "--remote-debugging-pipe".to_string(),
+            "--window-size=1280,720".to_string(),
             "--disable-gpu".to_string(),
             "--in-process-gpu".to_string(),
             "--num-raster-threads=1".to_string(),
-            "--enable-features=NetworkServiceInProcess2".to_string(),
+            "--enable-features=NetworkServiceInProcess2,NetworkServiceInProcess".to_string(),
             "--disable-dev-shm-usage".to_string(),
             "--disable-background-networking".to_string(),
             "--disable-background-timer-throttling".to_string(),
@@ -599,7 +600,11 @@ impl CdpPipeTransport {
             "--disable-site-isolation-trials".to_string(),
             "--disable-software-rasterizer".to_string(),
             "--disable-accelerated-2d-canvas".to_string(),
+            "--disable-gpu-compositing".to_string(),
             "--disable-gl-drawing-for-tests".to_string(),
+            "--disable-webgl".to_string(),
+            "--disable-3d-apis".to_string(),
+            "--disable-speech-api".to_string(),
             "--process-per-site".to_string(),
             "--disable-hang-monitor".to_string(),
             "--disable-ipc-flooding-protection".to_string(),
@@ -607,6 +612,7 @@ impl CdpPipeTransport {
             "--disable-prompt-on-repost".to_string(),
             "--disable-renderer-backgrounding".to_string(),
             "--disable-frame-rate-limit".to_string(),
+            "--disable-gpu-vsync".to_string(),
             "--disable-sync".to_string(),
             "--force-color-profile=srgb".to_string(),
             "--hide-scrollbars".to_string(),
@@ -621,7 +627,10 @@ impl CdpPipeTransport {
             "--skia-font-cache-limit-mb=1".to_string(),
             "--skia-resource-cache-limit-mb=2".to_string(),
             "--js-flags=--max-semi-space-size=1,--memory-saver-mode,--optimize-for-size,--expose-gc".to_string(),
-            format!("--renderer-process-limit={}", renderer_limit.max(1)),
+            format!(
+                "--renderer-process-limit={}",
+                if renderer_limit <= 3 { 1 } else { 2 }
+            ),
         ];
         if cfg!(target_os = "linux") {
             args.push("--no-sandbox".to_string());

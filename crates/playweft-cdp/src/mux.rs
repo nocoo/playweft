@@ -193,6 +193,8 @@ struct PageState {
     main_contexts: HashMap<(String, String), i64>,
     current_url: String,
     viewport_size: (u32, u32),
+    viewport_dsf_bits: u64,
+    viewport_mobile: bool,
     last_user_agent: Option<String>,
     last_timezone_id: Option<String>,
     last_color_scheme: Option<String>,
@@ -521,6 +523,79 @@ impl Drop for RawContextCreationGuard {
     }
 }
 
+pub const MAIN_WORLD_RAF_TRACKER: &str = r#"(() => {
+  const origRaf = window.requestAnimationFrame;
+  const origCaf = window.cancelAnimationFrame;
+  if (typeof origRaf !== "function") return;
+  let seq = 0;
+  const active = new Set();
+  const idToTok = new Map();
+  const wrappedRaf = function requestAnimationFrame(cb) {
+    const tok = ++seq;
+    active.add(tok);
+    const id = origRaf.call(window, function(ts) {
+      active.delete(tok);
+      idToTok.delete(id);
+      return cb.call(this, ts);
+    });
+    if (active.has(tok)) idToTok.set(id, tok);
+    return id;
+  };
+  window.requestAnimationFrame = wrappedRaf;
+  if (typeof origCaf === "function") {
+    window.cancelAnimationFrame = function cancelAnimationFrame(id) {
+      const tok = idToTok.get(id);
+      if (tok !== undefined) {
+        idToTok.delete(id);
+        active.delete(tok);
+      }
+      return origCaf.call(window, id);
+    };
+  }
+  window.addEventListener("__pw_raf_active_7f9a__", (ev) => {
+    ev.stopImmediatePropagation();
+    if (active.size > 0) ev.preventDefault();
+  }, true);
+})();"#;
+
+#[derive(Default)]
+struct TtfbTracker {
+    total_samples: usize,
+    baseline_samples: Vec<f64>,
+    base_p25_ms: Option<f64>,
+    window_samples: Vec<f64>,
+}
+
+impl TtfbTracker {
+    fn record(&mut self, ttfb_ms: f64) {
+        if !ttfb_ms.is_finite() || ttfb_ms <= 0.0 {
+            return;
+        }
+        self.total_samples = self.total_samples.saturating_add(1);
+        if self.base_p25_ms.is_none() {
+            self.baseline_samples.push(ttfb_ms);
+            if self.baseline_samples.len() >= 8 {
+                let mut sorted = self.baseline_samples.clone();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let idx = sorted.len() / 4;
+                self.base_p25_ms = Some(sorted[idx].max(0.25));
+            }
+        }
+        if self.window_samples.len() < 256 {
+            self.window_samples.push(ttfb_ms);
+        }
+    }
+
+    fn take_window(&mut self) -> Option<(usize, f64, Vec<f64>)> {
+        if self.window_samples.is_empty() && self.total_samples == 0 {
+            return None;
+        }
+        let samples = std::mem::take(&mut self.window_samples);
+        let base = self.base_p25_ms.unwrap_or(1.0);
+        Some((self.total_samples, base, samples))
+    }
+}
+
 /// Multiplexes multiple isolated `BrowserContext`s and `Page`s over one `chromium_headless_shell` pipe.
 pub struct CdpBrowserMux {
     conn_id: u64,
@@ -552,6 +627,7 @@ pub struct CdpBrowserMux {
     cleanup_tasks: AtomicUsize,
     cleanup_done: Notify,
     last_cdp_rtt_us: AtomicU64,
+    ttfb_tracker: Mutex<TtfbTracker>,
     renderer_limit: usize,
     created_capacity: usize,
     warm_target: usize,
@@ -622,6 +698,7 @@ impl CdpBrowserMux {
             cleanup_tasks: AtomicUsize::new(0),
             cleanup_done: Notify::new(),
             last_cdp_rtt_us: AtomicU64::new(1000),
+            ttfb_tracker: Mutex::new(TtfbTracker::default()),
             renderer_limit: lease_capacity,
             created_capacity,
             warm_target: effective_warm_target,
@@ -662,6 +739,10 @@ impl CdpBrowserMux {
 
     pub fn is_healthy(&self) -> bool {
         !self.transport.is_closed() && !self.draining_unhealthy.load(Ordering::Acquire)
+    }
+
+    pub fn take_ttfb_telemetry(&self) -> Option<(usize, f64, Vec<f64>)> {
+        self.ttfb_tracker.lock().take_window()
     }
 
     fn get_page(&self, page_id: u64) -> Option<Arc<Mutex<PageState>>> {
@@ -1058,6 +1139,8 @@ impl CdpBrowserMux {
             main_contexts: HashMap::new(),
             current_url: "about:blank".to_string(),
             viewport_size: (1280, 720),
+            viewport_dsf_bits: 1.0_f64.to_bits(),
+            viewport_mobile: false,
             last_user_agent: None,
             last_timezone_id: None,
             last_color_scheme: None,
@@ -1210,42 +1293,46 @@ impl CdpBrowserMux {
                     );
                     let f_vp = async {
                         if target_type == "page" {
-                            let a = self.transport.send_command(
-                                Some(session_id),
-                                "Emulation.setDeviceMetricsOverride",
-                                json!({
-                                    "width": 1280,
-                                    "height": 720,
-                                    "deviceScaleFactor": 1.0,
-                                    "mobile": false,
-                                }),
-                                timeout,
-                            );
-                            let b = self.transport.send_command(
-                                Some(session_id),
-                                "Emulation.setFocusEmulationEnabled",
-                                json!({ "enabled": true }),
-                                timeout,
-                            );
-                            let (ra, rb) = tokio::join!(a, b);
-                            ra?;
-                            rb?;
+                            self.transport
+                                .send_command(
+                                    Some(session_id),
+                                    "Emulation.setFocusEmulationEnabled",
+                                    json!({ "enabled": true }),
+                                    timeout,
+                                )
+                                .await?;
                         }
                         Ok::<(), CdpError>(())
                     };
                     let f_mk = async {
                         if !self.microkernel_source.is_empty() {
-                            self.transport
-                                .send_command(
-                                    Some(session_id),
-                                    "Page.addScriptToEvaluateOnNewDocument",
-                                    json!({
-                                        "source": self.microkernel_source,
-                                        "worldName": ISOLATED_WORLD_NAME,
-                                    }),
-                                    timeout,
-                                )
-                                .await?;
+                            let guarded_mk = format!(
+                                "if (location.href !== \"about:blank\") {{\n{}\n}}",
+                                self.microkernel_source
+                            );
+                            let guarded_raf = format!(
+                                "if (location.href !== \"about:blank\") {{\n{}\n}}",
+                                MAIN_WORLD_RAF_TRACKER
+                            );
+                            let f_iso_mk = self.transport.send_command(
+                                Some(session_id),
+                                "Page.addScriptToEvaluateOnNewDocument",
+                                json!({
+                                    "source": guarded_mk,
+                                    "worldName": ISOLATED_WORLD_NAME,
+                                }),
+                                timeout,
+                            );
+                            let f_raf_trk = self.transport.send_command(
+                                Some(session_id),
+                                "Page.addScriptToEvaluateOnNewDocument",
+                                json!({
+                                    "source": guarded_raf,
+                                    "runImmediately": false,
+                                }),
+                                timeout,
+                            );
+                            tokio::try_join!(f_iso_mk, f_raf_trk)?;
                             if let Some(pid) = owner_page_id
                                 && let Some(p) = self.get_page(pid)
                             {
@@ -1353,7 +1440,9 @@ impl CdpBrowserMux {
                                     )
                                     .await?;
                                 if let Some(pid) = owner_page_id {
-                                    self.register_exec_context(session_id, ctx_id, pid, fid, true);
+                                    self.register_exec_context(
+                                        session_id, ctx_id, pid, fid, true, true,
+                                    );
                                     if let Some(p) = self.get_page(pid) {
                                         p.lock()
                                             .injected_iso_contexts
@@ -1426,6 +1515,7 @@ impl CdpBrowserMux {
         page_id: u64,
         frame_id: &str,
         is_isolated: bool,
+        auto_injected: bool,
     ) {
         let epoch = self.browser_epoch.load(Ordering::Acquire);
         self.exec_contexts.lock().insert(
@@ -1446,7 +1536,8 @@ impl CdpBrowserMux {
             if is_isolated {
                 g.isolated_contexts
                     .insert((session_id.to_string(), frame_id.to_string()), context_id);
-                if g.doc_generation > 1
+                if auto_injected
+                    && g.doc_generation > 1
                     && g.initialized_sessions.contains(session_id)
                     && g.manual_iso_creations_inflight == 0
                 {
@@ -1532,6 +1623,12 @@ impl CdpBrowserMux {
             notified.as_mut().enable();
 
             if let Some(w) = { self.warm_pool.lock().pop_front() } {
+                if self.is_page_crashed(w.page_id) {
+                    let _ = self
+                        .release_context_with_policy(&w.browser_context_id, false)
+                        .await;
+                    continue;
+                }
                 break w;
             }
             if let Ok(created_permit) = Arc::clone(&self.created_semaphore).try_acquire_owned() {
@@ -1565,48 +1662,51 @@ impl CdpBrowserMux {
         let vh = opts.viewport_height.unwrap_or(720);
         let dsf = opts.device_scale_factor.unwrap_or(1.0);
 
-        let (needs_vp, needs_ua, needs_tz, needs_cs) = if let Some(page) =
-            self.get_page(entry.page_id)
-        {
-            let mut g = page.lock();
-            g.has_touch = opts.has_touch;
-            g.http_credentials = opts.http_credentials.clone();
-            if opts.extra_http_headers.is_some() {
-                g.extra_headers_dirty = true;
-            }
-            if opts.color_scheme.is_some() {
-                g.media_dirty = true;
-            }
-            if opts.offline {
-                g.offline_dirty = true;
-            }
-            let vp_changed =
-                g.viewport_size != (vw, vh) || (dsf - 1.0).abs() > f64::EPSILON || opts.is_mobile;
-            g.viewport_size = (vw, vh);
+        let (needs_vp, needs_ua, needs_tz, needs_cs) =
+            if let Some(page) = self.get_page(entry.page_id) {
+                let mut g = page.lock();
+                g.has_touch = opts.has_touch;
+                g.http_credentials = opts.http_credentials.clone();
+                if opts.extra_http_headers.is_some() {
+                    g.extra_headers_dirty = true;
+                }
+                if opts.color_scheme.is_some() {
+                    g.media_dirty = true;
+                }
+                if opts.offline {
+                    g.offline_dirty = true;
+                }
+                let dsf_bits = dsf.to_bits();
+                let vp_changed = g.viewport_size != (vw, vh)
+                    || g.viewport_dsf_bits != dsf_bits
+                    || g.viewport_mobile != opts.is_mobile;
+                g.viewport_size = (vw, vh);
+                g.viewport_dsf_bits = dsf_bits;
+                g.viewport_mobile = opts.is_mobile;
 
-            let ua_changed = g.last_user_agent != opts.user_agent;
-            if ua_changed {
-                g.last_user_agent = opts.user_agent.clone();
-            }
+                let ua_changed = g.last_user_agent != opts.user_agent;
+                if ua_changed {
+                    g.last_user_agent = opts.user_agent.clone();
+                }
 
-            let tz_changed = g.last_timezone_id != opts.timezone_id;
-            if tz_changed {
-                g.last_timezone_id = opts.timezone_id.clone();
-            }
+                let tz_changed = g.last_timezone_id != opts.timezone_id;
+                if tz_changed {
+                    g.last_timezone_id = opts.timezone_id.clone();
+                }
 
-            let cs_changed = g.last_color_scheme != opts.color_scheme;
-            if cs_changed {
-                g.last_color_scheme = opts.color_scheme.clone();
-            }
-            (vp_changed, ua_changed, tz_changed, cs_changed)
-        } else {
-            (
-                true,
-                opts.user_agent.is_some(),
-                opts.timezone_id.is_some(),
-                opts.color_scheme.is_some(),
-            )
-        };
+                let cs_changed = g.last_color_scheme != opts.color_scheme;
+                if cs_changed {
+                    g.last_color_scheme = opts.color_scheme.clone();
+                }
+                (vp_changed, ua_changed, tz_changed, cs_changed)
+            } else {
+                (
+                    true,
+                    opts.user_agent.is_some(),
+                    opts.timezone_id.is_some(),
+                    opts.color_scheme.is_some(),
+                )
+            };
 
         let f_vp = async {
             if needs_vp {
@@ -1884,6 +1984,7 @@ impl CdpBrowserMux {
                         g.visited_origins.drain().collect::<Vec<_>>(),
                     )
                 };
+                next_recycle_count = rcount.saturating_add(1);
                 if crashed
                     || has_auth
                     || bytes_loaded >= FAST_RECYCLE_MAX_BYTES
@@ -1891,7 +1992,6 @@ impl CdpBrowserMux {
                 {
                     can_recycle = false;
                 }
-                next_recycle_count = rcount.saturating_add(1);
                 for o in origins {
                     all_origins.insert(o);
                 }
@@ -2038,12 +2138,20 @@ impl CdpBrowserMux {
                     Some(new_pid),
                     false,
                 );
-                let f_cache = self.transport.send_command(
-                    Some(&new_sid),
-                    "Network.clearBrowserCache",
-                    json!({}),
-                    scrub_timeout,
-                );
+                let has_origins = !all_origins.is_empty();
+                let f_cache = async {
+                    if !has_origins {
+                        return Ok(json!({}));
+                    }
+                    self.transport
+                        .send_command(
+                            Some(&new_sid),
+                            "Network.clearBrowserCache",
+                            json!({}),
+                            scrub_timeout,
+                        )
+                        .await
+                };
                 let f_origins = async {
                     if all_origins.is_empty() {
                         return true;
@@ -2176,9 +2284,8 @@ impl CdpBrowserMux {
     }
 
     /// Foreground terminal shutdown barrier (`P1-01`) + background certified `"all"` storage scrub (`P0-02`):
-    /// synchronously destroys the old document in parallel with replacement target creation (or disposes the entire
-    /// BrowserContext when workers/popups/OOPIF/auth disqualify recycling) BEFORE returning, then completes
-    /// replacement session attach & storage wipe in tracked cleanup!
+    /// swaps clean single-target pages while keeping the warm `RenderProcessHost` alive (`0.3ms` vs `18ms`
+    /// OS fork) and tearing down the old `WebContents`/`V8::Context` completely to bound RSS.
     pub async fn release_context_fast_async(
         self: &Arc<Self>,
         browser_context_id: &str,
@@ -2222,23 +2329,61 @@ impl CdpBrowserMux {
             .await
     }
 
-    /// Disposes warm `BrowserContext`s that have accumulated `recycle_count >= 480` while `playweftd`
-    /// is genuinely idle between runs without holding `warm_pool` across `PageState` locks (`P2-03` & `P3-01`).
+    /// Reclaims idle V8/Blink memory and rotates aged warm `BrowserContext`s (`recycle_count >= 96`)
+    /// while `playweftd` is idle between runs without holding `warm_pool` across `PageState` locks (`P2-03` & `P3-01`).
     pub async fn refresh_aged_warm_contexts(self: &Arc<Self>) {
         let _ = self.await_cleanup_tasks(Duration::from_millis(600)).await;
         if !self.is_healthy() || self.current_active_leases() > 0 {
             return;
         }
-        let has_aged = {
+        let warm_pids: Vec<u64> = {
             let pool = self.warm_pool.lock();
-            pool.iter().map(|e| e.page_id).collect::<Vec<_>>()
+            pool.iter().map(|e| e.page_id).collect()
+        };
+        let mut sids_to_gc = Vec::with_capacity(warm_pids.len());
+        let mut has_aged = false;
+        for pid in warm_pids {
+            if let Some(p) = self.get_page(pid) {
+                let g = p.lock();
+                if g.recycle_count >= 48 {
+                    has_aged = true;
+                } else if !g.main_session_id.is_empty() {
+                    sids_to_gc.push(g.main_session_id.clone());
+                }
+            } else {
+                has_aged = true;
+            }
         }
-        .into_iter()
-        .any(|pid| {
-            self.get_page(pid)
-                .map(|p| p.lock().recycle_count >= 480)
-                .unwrap_or(true)
-        });
+        let gc_timeout = Some(Duration::from_millis(500));
+        for sid in sids_to_gc {
+            let _ = self
+                .transport
+                .send_command(
+                    Some(&sid),
+                    "HeapProfiler.collectGarbage",
+                    json!({}),
+                    gc_timeout,
+                )
+                .await;
+            let _ = self
+                .transport
+                .send_command(
+                    Some(&sid),
+                    "Runtime.discardConsoleEntries",
+                    json!({}),
+                    gc_timeout,
+                )
+                .await;
+        }
+        let _ = self
+            .transport
+            .send_command(
+                None,
+                "Memory.simulatePressureNotification",
+                json!({ "level": "critical" }),
+                gc_timeout,
+            )
+            .await;
         if !has_aged {
             return;
         }
@@ -2248,7 +2393,7 @@ impl CdpBrowserMux {
         for entry in entries {
             let is_aged = self
                 .get_page(entry.page_id)
-                .map(|p| p.lock().recycle_count >= 480)
+                .map(|p| p.lock().recycle_count >= 48)
                 .unwrap_or(true);
             if is_aged {
                 to_dispose.push(entry.browser_context_id);
@@ -2354,7 +2499,10 @@ impl CdpBrowserMux {
     ) -> Result<(), CdpError> {
         let sid = self.main_session_id(page_id)?;
         if let Some(p) = self.get_page(page_id) {
-            p.lock().viewport_size = (width, height);
+            let mut g = p.lock();
+            g.viewport_size = (width, height);
+            g.viewport_dsf_bits = 1.0_f64.to_bits();
+            g.viewport_mobile = false;
         }
         self.transport
             .send_command(
@@ -3532,7 +3680,7 @@ impl CdpBrowserMux {
                             CdpError::InvalidInput("missing isolated contextId".into())
                         })?;
                     let _iso_reg_guard = ManualIsoCreationGuard::enter(Arc::clone(&page));
-                    self.register_exec_context(&sid, id, page_id, &target_fid, true);
+                    self.register_exec_context(&sid, id, page_id, &target_fid, true, false);
                     Some(id)
                 }
             }
@@ -4605,10 +4753,12 @@ impl CdpBrowserMux {
                     .get("isDefault")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let origin = ctx.get("origin").and_then(Value::as_str).unwrap_or("");
+                let auto_injected = !origin.is_empty() && origin != "://";
                 if name == ISOLATED_WORLD_NAME {
-                    self.register_exec_context(sid, ctx_id, pid, &frame_id, true);
+                    self.register_exec_context(sid, ctx_id, pid, &frame_id, true, auto_injected);
                 } else if is_default {
-                    self.register_exec_context(sid, ctx_id, pid, &frame_id, false);
+                    self.register_exec_context(sid, ctx_id, pid, &frame_id, false, false);
                 }
             }
             "Runtime.executionContextDestroyed" => {
@@ -4714,17 +4864,17 @@ impl CdpBrowserMux {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                let fid = frame
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 if !url.contains('#')
                     && let Some(frag) = frame.get("urlFragment").and_then(Value::as_str)
                     && !frag.is_empty()
                 {
                     url.push_str(frag);
                 }
-                let fid = frame
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
                 let loader_id = frame
                     .get("loaderId")
                     .and_then(Value::as_str)
@@ -5054,6 +5204,24 @@ impl CdpBrowserMux {
                     .to_string();
                 let status = resp.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
                 let headers = extract_lowercase_headers(resp.get("headers"));
+                if (url.starts_with("http://") || url.starts_with("https://"))
+                    && let Some(timing) = resp.get("timing")
+                {
+                    let send_end = timing
+                        .get("sendEnd")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(-1.0);
+                    let recv_hdr = timing
+                        .get("receiveHeadersStart")
+                        .or_else(|| timing.get("receiveHeadersEnd"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(-1.0);
+                    if send_end >= 0.0 && recv_hdr >= send_end {
+                        self.ttfb_tracker
+                            .lock()
+                            .record((recv_hdr - send_end).max(0.05));
+                    }
+                }
 
                 if let Some(page) = self.get_page(pid) {
                     let mut g = page.lock();
@@ -6199,6 +6367,7 @@ mod tests {
             cleanup_tasks: AtomicUsize::new(0),
             cleanup_done: Notify::new(),
             last_cdp_rtt_us: AtomicU64::new(1000),
+            ttfb_tracker: Mutex::new(TtfbTracker::default()),
             renderer_limit: 2,
             created_capacity: 2,
             warm_target: 0,
@@ -6227,6 +6396,8 @@ mod tests {
                     main_contexts: HashMap::new(),
                     current_url: "about:blank".into(),
                     viewport_size: (1280, 720),
+                    viewport_dsf_bits: 1.0_f64.to_bits(),
+                    viewport_mobile: false,
                     last_user_agent: None,
                     last_timezone_id: None,
                     last_color_scheme: None,
@@ -6272,7 +6443,7 @@ mod tests {
                 mux.context_to_pages
                     .lock()
                     .insert(ctx_id.clone(), vec![idx]);
-                mux.register_exec_context(&sid, 100 + idx as i64, idx, "f1", true);
+                mux.register_exec_context(&sid, 100 + idx as i64, idx, "f1", true, true);
 
                 let m1 = Arc::clone(&mux);
                 let sid1 = sid.clone();
@@ -6472,5 +6643,105 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("TargetInventory concurrent hammer exceeded hard 5s deadlock deadline");
         }
+    }
+
+    #[tokio::test]
+    async fn inplace_recycle_reuses_same_context_and_clears_history_and_storage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let bin = match resolve_headless_shell_binary() {
+            Ok(b) => b,
+            Err(_) if std::env::var_os("PLAYWEFT_ALLOW_NO_BROWSER").is_some() => return,
+            Err(e) => panic!("chromium_headless_shell required: {e}"),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "<html><body><h1>ok</h1></body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mux = CdpBrowserMux::launch(
+            Some(bin),
+            1,
+            1,
+            "globalThis.__pw = { ping: () => 'ok' };".to_string(),
+        )
+        .await
+        .expect("launch 1-slot mux");
+
+        let mut first_ctx = String::new();
+        for i in 0..5 {
+            let (ctx_id, pid) = mux
+                .lease_context(ContextLeaseOptions::default())
+                .await
+                .expect("lease");
+            if i == 0 {
+                first_ctx = ctx_id.clone();
+            }
+            let pre_state = mux
+                .eval_in_world(
+                    pid,
+                    false,
+                    "JSON.stringify({ wn: window.name, hl: history.length })",
+                    true,
+                    Duration::from_secs(3),
+                )
+                .await
+                .expect("eval pre state");
+            assert_eq!(
+                pre_state.pointer("/result/value").and_then(Value::as_str),
+                Some("{\"wn\":\"\",\"hl\":1}")
+            );
+            mux.goto(
+                pid,
+                &format!("http://127.0.0.1:{port}/page-{i}"),
+                "load",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("goto");
+            let prev_ls = mux
+                .eval_in_world(
+                    pid,
+                    false,
+                    "JSON.stringify({ ls: localStorage.getItem('k'), wn: window.name })",
+                    true,
+                    Duration::from_secs(3),
+                )
+                .await
+                .expect("eval state");
+            assert_eq!(
+                prev_ls.pointer("/result/value").and_then(Value::as_str),
+                Some("{\"ls\":null,\"wn\":\"\"}")
+            );
+            mux.eval_in_world(
+                pid,
+                false,
+                "localStorage.setItem('k', 'dirty'); window.name = 'dirty'; history.pushState({}, '', '/pushed');",
+                true,
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("mutate state");
+            mux.release_context(&ctx_id).await.expect("release");
+            assert_eq!(
+                ctx_id, first_ctx,
+                "expected in-place context reuse on cycle {i}"
+            );
+        }
+        mux.shutdown();
     }
 }

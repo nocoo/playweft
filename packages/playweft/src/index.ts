@@ -4,6 +4,14 @@ export {
   scanDirectoryCompat,
   scanSourceForSafariEdgeIssues,
 } from "./compat-guard";
+export {
+  auditConfigSource,
+  auditSpecSource,
+  auditTestSuiteDirectory,
+  type RouteHotspot,
+  type SuiteAuditFinding,
+  type SuiteAuditReport,
+} from "./suite-audit";
 export { ExpectError, type ExpectFunction, expect } from "./expect";
 export {
   type ActionOptions,
