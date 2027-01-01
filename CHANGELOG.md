@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## v0.2.0
+
+### Added
+
+- Restore 10x runtime, psl and shift-left cli
+
+### Changed
+
+- Set 25s timeout on comprehensive runner test
+- Bump install examples to ^0.2.0
+- Add 5 orthogonal skills and sync handbooks
+
 ## v0.1.0
 
 ### Added
