@@ -2,13 +2,17 @@
 //!
 //! Guarantees:
 //! - Single-instance `flock(daemon.lock, LOCK_EX | LOCK_NB)` inside a `0700` user-private directory.
-//! - Same-UID peer credential verification (`UnixStream::peer_cred`) + version/ABI handshake.
-//! - Connection-scoped `run_id` lease tracking: client disconnect or `SIGKILL` UDS EOF immediately
-//!   closes all `PortHandle`s owned by that run, releasing `BrowserContext`s, `LargeBlob`s, and FDs.
-//! - 1 Worker Port = 1 dedicated UDS binary stream (`TransportControl::ReadBlob` streamed in <=64 KiB chunks).
-//! - Idle TTL auto-shutdown with clean socket/metadata unlink.
+//! - Same-UID peer credential verification (`UnixStream::peer_cred`) + version/ABI/fingerprint handshake.
+//! - Linearized lifecycle state machine (`Idle | Starting | Active | ShuttingDown`) serializing
+//!   admission, browser reconfiguration, idle timestamp updates, and TTL shutdown (`P1-06`, `P1-07`).
+//! - Cryptographic SHA-256 microkernel & configuration fingerprint verification (`P1-03`) + 128-bit
+//!   OS CSPRNG session tokens (`P2-06`).
+//! - Connection-scoped `RunLease`: client disconnect or `SIGKILL` UDS EOF immediately closes all
+//!   `PortHandle`s owned by that run, releasing `BrowserContext`s, `LargeBlob`s, and FDs.
+//! - Non-blocking UDS `port_open` (`P1-05`, `P2-01`, `P2-02`): bounded `ReadBlob` streaming without
+//!   untrusted pre-allocation, coupled reader/writer task lifetimes, and non-blocking server-side
+//!   backpressure queue so `OpCancel`, `OpRouteDecision`, and `ReadBlob` never suffer head-of-line blocking.
 
-use bytes::Bytes;
 use parking_lot::Mutex;
 use playweft::{ERR_BACKPRESSURE, Engine, EngineConfig};
 use playweft_protocol::{
@@ -17,15 +21,15 @@ use playweft_protocol::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{UnixListener, UnixStream};
@@ -35,19 +39,33 @@ const ABI_VERSION: u32 = 1;
 const DEFAULT_IDLE_TIMEOUT_MS: u64 = 300_000;
 const MAX_HANDSHAKE_LINE_BYTES: usize = 512 * 1024;
 const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
+const MAX_SERVER_PENDING_BUSINESS: usize = 256;
+const EXTRA_FRAME_CHAN_CAP: usize = 32;
 
 struct RunLease {
     ports: Mutex<HashSet<u64>>,
     closed: AtomicBool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LifecyclePhase {
+    Idle { idle_since_ms: u64 },
+    Starting,
+    Active { token: String },
+    ShuttingDown,
+}
+
+struct DaemonLifecycle {
+    phase: LifecyclePhase,
+    mk_hash: String,
+    config_fingerprint: String,
+}
+
 struct DaemonState {
     euid: u32,
     started_at: Instant,
     engine: Arc<Engine>,
-    run_reconfig_gate: tokio::sync::Mutex<()>,
-    active_runs: AtomicUsize,
-    last_idle_ms: AtomicU64,
+    lifecycle: Mutex<DaemonLifecycle>,
     next_run_seq: AtomicU64,
     runs_by_token: Mutex<HashMap<String, Arc<RunLease>>>,
     shutdown_flag: AtomicBool,
@@ -80,22 +98,34 @@ impl Drop for ActiveRunGuard {
         if let Some(ref tok) = self.token {
             self.state.cleanup_run_token(tok);
         }
-        let prev = self.state.active_runs.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            self.state
-                .last_idle_ms
-                .store(self.state.now_ms(), Ordering::Release);
-            if !self.state.shutdown_flag.load(Ordering::Acquire) {
-                let st = Arc::clone(&self.state);
-                self.state.engine.rt_handle().spawn(async move {
-                    let _reconfig = st.run_reconfig_gate.lock().await;
-                    if st.active_runs.load(Ordering::Acquire) == 0
-                        && !st.shutdown_flag.load(Ordering::Acquire)
-                    {
-                        st.engine.refresh_idle_warm_pool().await;
-                    }
-                });
+        let mut idle_stamp = None;
+        {
+            let mut lc = self.state.lifecycle.lock();
+            if matches!(
+                lc.phase,
+                LifecyclePhase::Active { .. } | LifecyclePhase::Starting
+            ) {
+                let ts = self.state.now_ms();
+                lc.phase = LifecyclePhase::Idle { idle_since_ms: ts };
+                if !self.state.shutdown_flag.load(Ordering::Acquire) {
+                    idle_stamp = Some(ts);
+                }
             }
+        }
+        if let Some(expected_ts) = idle_stamp {
+            let st = Arc::clone(&self.state);
+            self.state.engine.rt_handle().spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let still_same_idle = {
+                    matches!(
+                        st.lifecycle.lock().phase,
+                        LifecyclePhase::Idle { idle_since_ms } if idle_since_ms == expected_ts
+                    )
+                };
+                if still_same_idle && !st.shutdown_flag.load(Ordering::Acquire) {
+                    st.engine.refresh_idle_warm_pool().await;
+                }
+            });
         }
     }
 }
@@ -118,7 +148,17 @@ struct HandshakeLine {
     #[serde(default)]
     microkernel_source: String,
     #[serde(default)]
+    mk_hash: String,
+    #[serde(default)]
+    config_fingerprint: String,
+    #[serde(default)]
+    headless_executable: Option<String>,
+    #[serde(default)]
     global_workers_cap: Option<usize>,
+    #[serde(default)]
+    has_local_server: bool,
+    #[serde(default)]
+    force: Option<bool>,
 }
 
 fn default_one() -> usize {
@@ -139,6 +179,100 @@ struct ControlCmd {
     bun_lag_us: u32,
     #[serde(default)]
     port_handle: String,
+}
+
+/// Dependency-free FIPS 180-4 SHA-256 hex digest for cryptographic microkernel verification (`P1-03`).
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]
+    )
+}
+
+fn generate_csprng_token(seq: u64) -> String {
+    let mut rand_bytes = [0u8; 16];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut rand_bytes);
+    } else {
+        let fallback = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq;
+        rand_bytes[..8].copy_from_slice(&fallback.to_le_bytes());
+        rand_bytes[8..].copy_from_slice(&seq.to_be_bytes());
+    }
+    let mut hex = String::with_capacity(48);
+    hex.push_str(&format!("pw_tok_{seq}_"));
+    for b in rand_bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
 }
 
 fn query_host_mem_mb() -> f64 {
@@ -329,11 +463,67 @@ fn encode_inline_completion_frame(
         wire_len: payload.len() as u32,
     };
     let mut out = vec![0u8; HEADER_LEN + payload.len()];
-    let mut h = [0u8; HEADER_LEN];
-    hdr.encode_into(&mut h);
-    out[..HEADER_LEN].copy_from_slice(&h);
+    let mut hdr_bytes = [0u8; HEADER_LEN];
+    hdr.encode_into(&mut hdr_bytes);
+    out[..HEADER_LEN].copy_from_slice(&hdr_bytes);
     out[HEADER_LEN..].copy_from_slice(payload);
     out
+}
+
+fn drain_server_pending_business(
+    engine: &Engine,
+    port_handle: u64,
+    pending_business: &mut VecDeque<(Instant, RequestHeader, Vec<u8>)>,
+    extra_tx: &mpsc::Sender<Vec<u8>>,
+) {
+    let default_timeout_ms = engine.default_timeout_ms();
+    while let Some((queued_at, hdr, mut raw_frame)) = pending_business.pop_front() {
+        let elapsed_ms = queued_at.elapsed().as_millis() as u64;
+        let rem_opt = match hdr
+            .timeout
+            .remaining_budget_ms(elapsed_ms, Some(default_timeout_ms))
+        {
+            Ok(opt) => opt,
+            Err(status) => {
+                let err_frame = encode_inline_completion_frame(
+                    status,
+                    hdr.req_id,
+                    0,
+                    b"{\"error\":\"operation timed out in daemon backpressure queue\"}",
+                );
+                let _ = extra_tx.try_send(err_frame);
+                continue;
+            }
+        };
+        let encoded_timeout: u32 = match rem_opt {
+            None => 0,
+            Some(ms) => ms.clamp(1, u64::from(u32::MAX - 1)) as u32,
+        };
+        raw_frame[16..20].copy_from_slice(&encoded_timeout.to_le_bytes());
+
+        let rc = engine.submit_frame(port_handle, &raw_frame);
+        if rc == 0 {
+            continue;
+        }
+        if rc == ERR_BACKPRESSURE {
+            pending_business.push_front((queued_at, hdr, raw_frame));
+            break;
+        }
+        let err_msg = format!("{{\"error\":\"submit_frame failed ({rc})\"}}");
+        let err_frame =
+            encode_inline_completion_frame(WireStatus::InputErr, hdr.req_id, 0, err_msg.as_bytes());
+        let _ = extra_tx.try_send(err_frame);
+    }
+}
+
+async fn write_json_line<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    val: &serde_json::Value,
+) -> Result<(), ()> {
+    let mut b = serde_json::to_vec(val).map_err(|_| ())?;
+    b.push(b'\n');
+    writer.write_all(&b).await.map_err(|_| ())?;
+    writer.flush().await.map_err(|_| ())
 }
 
 async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
@@ -345,19 +535,14 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
     }
 
     let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::with_capacity(64 * 1024, read_half);
-    let mut writer = BufWriter::with_capacity(64 * 1024, write_half);
+    let mut reader = BufReader::with_capacity(16 * 1024, read_half);
+    let mut writer = BufWriter::with_capacity(16 * 1024, write_half);
 
-    let Ok(Ok(Some(line_bytes))) = tokio::time::timeout(
-        Duration::from_secs(3),
-        read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_BYTES),
-    )
-    .await
+    let Ok(Some(first_line)) = read_bounded_line(&mut reader, MAX_HANDSHAKE_LINE_BYTES).await
     else {
         return;
     };
-
-    let Ok(hs) = serde_json::from_slice::<HandshakeLine>(&line_bytes) else {
+    let Ok(hs) = serde_json::from_slice::<HandshakeLine>(&first_line) else {
         let _ = writer
             .write_all(b"{\"ok\":false,\"error\":\"invalid handshake JSON\"}\n")
             .await;
@@ -366,124 +551,233 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
     };
 
     match hs.kind.as_str() {
-        "ping" => {
+        "ping" | "status" => {
+            let (active_runs, phase_str, cfg_fp) = {
+                let lc = state.lifecycle.lock();
+                let (cnt, p) = match lc.phase {
+                    LifecyclePhase::Idle { .. } => (0usize, "idle"),
+                    LifecyclePhase::Starting => (1usize, "starting"),
+                    LifecyclePhase::Active { .. } => (1usize, "active"),
+                    LifecyclePhase::ShuttingDown => (0usize, "shutting_down"),
+                };
+                (cnt, p, lc.config_fingerprint.clone())
+            };
             let resp = json!({
                 "ok": true,
                 "pid": std::process::id(),
                 "version": env!("CARGO_PKG_VERSION"),
                 "abi_version": ABI_VERSION,
-                "active_runs": state.active_runs.load(Ordering::Acquire),
+                "active_runs": active_runs,
+                "phase": phase_str,
+                "config_fingerprint": cfg_fp,
+                "uptime_ms": state.now_ms(),
             });
-            if let Ok(mut b) = serde_json::to_vec(&resp) {
-                b.push(b'\n');
-                let _ = writer.write_all(&b).await;
-                let _ = writer.flush().await;
-            }
+            let _ = write_json_line(&mut writer, &resp).await;
         }
         "shutdown" => {
-            let _ = writer.write_all(b"{\"ok\":true}\n").await;
-            let _ = writer.flush().await;
-            state.shutdown_flag.store(true, Ordering::Release);
-            state.shutdown_notify.notify_waiters();
+            let force = hs.force.unwrap_or(true);
+            let allowed = {
+                let mut lc = state.lifecycle.lock();
+                if !force
+                    && matches!(
+                        lc.phase,
+                        LifecyclePhase::Starting | LifecyclePhase::Active { .. }
+                    )
+                {
+                    false
+                } else {
+                    lc.phase = LifecyclePhase::ShuttingDown;
+                    state.shutdown_flag.store(true, Ordering::Release);
+                    true
+                }
+            };
+            if allowed {
+                let _ = write_json_line(&mut writer, &json!({ "ok": true })).await;
+                state.shutdown_notify.notify_waiters();
+            } else {
+                let _ = write_json_line(
+                    &mut writer,
+                    &json!({ "ok": false, "code": "DAEMON_BUSY", "error": "daemon has an active run" }),
+                )
+                .await;
+            }
         }
         "control_init" => {
-            if hs.version != env!("CARGO_PKG_VERSION") || hs.abi_version != ABI_VERSION {
-                let resp = json!({
-                    "ok": false,
-                    "code": "VERSION_MISMATCH",
-                    "daemon_version": env!("CARGO_PKG_VERSION"),
-                    "abi_version": ABI_VERSION,
-                });
-                if let Ok(mut b) = serde_json::to_vec(&resp) {
-                    b.push(b'\n');
-                    let _ = writer.write_all(&b).await;
-                    let _ = writer.flush().await;
-                }
-                return;
-            }
-
-            if hs.microkernel_source.is_empty() && !state.engine.has_microkernel_source() {
-                let resp = json!({
-                    "ok": false,
-                    "code": "NEED_MICROKERNEL",
-                    "error": "microkernel_source required for cold daemon",
-                });
-                if let Ok(mut b) = serde_json::to_vec(&resp) {
-                    b.push(b'\n');
-                    let _ = writer.write_all(&b).await;
-                    let _ = writer.flush().await;
-                }
-                return;
-            }
-
-            let mut run_guard = {
-                let _reconfig = state.run_reconfig_gate.lock().await;
-                let was_idle = state.active_runs.fetch_add(1, Ordering::AcqRel) == 0;
-                let guard = ActiveRunGuard {
-                    state: Arc::clone(&state),
-                    token: None,
-                };
-                match state
-                    .engine
-                    .warm_or_reconfigure_browser(
-                        hs.renderer_limit.max(1),
-                        hs.warm_target,
-                        hs.default_timeout_ms,
-                        hs.microkernel_source,
-                        hs.global_workers_cap,
-                        was_idle,
+            let version_ok =
+                hs.version == env!("CARGO_PKG_VERSION") && hs.abi_version == ABI_VERSION;
+            let verified_new_mk_hash = if !hs.microkernel_source.is_empty() {
+                let computed = sha256_hex(hs.microkernel_source.as_bytes());
+                if !hs.mk_hash.is_empty() && hs.mk_hash != computed {
+                    let _ = write_json_line(
+                        &mut writer,
+                        &json!({
+                            "ok": false,
+                            "code": "MICROKERNEL_HASH_MISMATCH",
+                            "error": "supplied microkernel_source failed SHA-256 verification",
+                        }),
                     )
-                    .await
-                {
-                    Ok(browser_pid) => {
-                        if was_idle {
-                            state.engine.reset_peak_active_leases();
+                    .await;
+                    return;
+                }
+                Some(computed)
+            } else {
+                None
+            };
+
+            let admission_err: Option<serde_json::Value> = {
+                let mut lc = state.lifecycle.lock();
+                match lc.phase {
+                    LifecyclePhase::ShuttingDown => Some(json!({
+                        "ok": false,
+                        "code": "DAEMON_SHUTTING_DOWN",
+                        "error": "daemon is shutting down",
+                    })),
+                    LifecyclePhase::Starting | LifecyclePhase::Active { .. } => {
+                        if !version_ok {
+                            Some(json!({
+                                "ok": false,
+                                "code": "VERSION_MISMATCH_BUSY",
+                                "daemon_version": env!("CARGO_PKG_VERSION"),
+                                "abi_version": ABI_VERSION,
+                            }))
+                        } else {
+                            Some(json!({
+                                "ok": false,
+                                "code": "DAEMON_BUSY",
+                                "error": "daemon already owns an active run",
+                            }))
                         }
-                        let seq = state.next_run_seq.fetch_add(1, Ordering::Relaxed);
-                        let nonce = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                            ^ state.started_at.elapsed().as_nanos() as u64;
-                        let token = format!("pw_tok_{seq}_{nonce:016x}");
-                        state.runs_by_token.lock().insert(
-                            token.clone(),
-                            Arc::new(RunLease {
-                                ports: Mutex::new(HashSet::new()),
-                                closed: AtomicBool::new(false),
-                            }),
-                        );
-                        let initial_cap = state.engine.recommend_target_concurrency(0, 0, 0);
-                        let resp = json!({
-                            "ok": true,
-                            "session_token": token,
-                            "daemon_pid": std::process::id(),
-                            "browser_pid": browser_pid,
-                            "initial_cap": initial_cap,
-                        });
-                        if let Ok(mut b) = serde_json::to_vec(&resp) {
-                            b.push(b'\n');
-                            if writer.write_all(&b).await.is_err() || writer.flush().await.is_err()
-                            {
-                                state.cleanup_run_token(&token);
-                                return;
+                    }
+                    LifecyclePhase::Idle { .. } => {
+                        if !version_ok {
+                            Some(json!({
+                                "ok": false,
+                                "code": "VERSION_MISMATCH",
+                                "daemon_version": env!("CARGO_PKG_VERSION"),
+                                "abi_version": ABI_VERSION,
+                            }))
+                        } else {
+                            let need_mk = verified_new_mk_hash.is_none()
+                                && (!state.engine.has_microkernel_source()
+                                    || lc.mk_hash.is_empty()
+                                    || (!hs.mk_hash.is_empty() && lc.mk_hash != hs.mk_hash));
+                            if need_mk {
+                                Some(json!({
+                                    "ok": false,
+                                    "code": "NEED_MICROKERNEL",
+                                    "error": "microkernel_source required for cold or updated daemon",
+                                }))
+                            } else {
+                                lc.phase = LifecyclePhase::Starting;
+                                None
                             }
                         }
-                        let mut armed = guard;
-                        armed.token = Some(token);
-                        armed
-                    }
-                    Err(e) => {
-                        let resp = json!({
-                            "ok": false,
-                            "error": e.to_string(),
-                        });
-                        if let Ok(mut b) = serde_json::to_vec(&resp) {
-                            b.push(b'\n');
-                            let _ = writer.write_all(&b).await;
-                            let _ = writer.flush().await;
-                        }
-                        return;
                     }
                 }
             };
+
+            if let Some(resp) = admission_err {
+                let _ = write_json_line(&mut writer, &resp).await;
+                return;
+            }
+
+            let mut run_guard = ActiveRunGuard {
+                state: Arc::clone(&state),
+                token: None,
+            };
+
+            let effective_mk_hash = verified_new_mk_hash.unwrap_or_else(|| {
+                if !hs.mk_hash.is_empty() {
+                    hs.mk_hash.clone()
+                } else {
+                    state.lifecycle.lock().mk_hash.clone()
+                }
+            });
+            let effective_fp = if !hs.config_fingerprint.is_empty() {
+                hs.config_fingerprint.clone()
+            } else {
+                format!(
+                    "{}:{}:{}:{}:{}",
+                    env!("CARGO_PKG_VERSION"),
+                    ABI_VERSION,
+                    effective_mk_hash,
+                    hs.headless_executable.as_deref().unwrap_or("default"),
+                    hs.renderer_limit.max(1)
+                )
+            };
+
+            match state
+                .engine
+                .warm_or_reconfigure_browser(
+                    hs.renderer_limit.max(1),
+                    hs.warm_target,
+                    hs.default_timeout_ms,
+                    hs.microkernel_source,
+                    effective_fp.clone(),
+                    hs.headless_executable,
+                    hs.global_workers_cap,
+                    hs.has_local_server,
+                )
+                .await
+            {
+                Ok(browser_pid) => {
+                    state.engine.reset_peak_active_leases();
+                    let seq = state.next_run_seq.fetch_add(1, Ordering::Relaxed);
+                    let token = generate_csprng_token(seq);
+                    state.runs_by_token.lock().insert(
+                        token.clone(),
+                        Arc::new(RunLease {
+                            ports: Mutex::new(HashSet::new()),
+                            closed: AtomicBool::new(false),
+                        }),
+                    );
+                    let committed = {
+                        let mut lc = state.lifecycle.lock();
+                        if matches!(lc.phase, LifecyclePhase::ShuttingDown) {
+                            false
+                        } else {
+                            lc.mk_hash = effective_mk_hash;
+                            lc.config_fingerprint = effective_fp;
+                            lc.phase = LifecyclePhase::Active {
+                                token: token.clone(),
+                            };
+                            true
+                        }
+                    };
+                    if !committed {
+                        state.cleanup_run_token(&token);
+                        let _ = write_json_line(
+                            &mut writer,
+                            &json!({ "ok": false, "code": "DAEMON_SHUTTING_DOWN" }),
+                        )
+                        .await;
+                        return;
+                    }
+                    run_guard.token = Some(token.clone());
+                    let initial_cap = state.engine.recommend_target_concurrency(0, 0, 0);
+                    let resp = json!({
+                        "ok": true,
+                        "session_token": token,
+                        "daemon_pid": std::process::id(),
+                        "browser_pid": browser_pid,
+                        "initial_cap": initial_cap,
+                    });
+                    if write_json_line(&mut writer, &resp).await.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = write_json_line(
+                        &mut writer,
+                        &json!({
+                            "ok": false,
+                            "error": e.to_string(),
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+            }
 
             let token = run_guard.token.clone().unwrap_or_default();
             while let Ok(Some(cmd_line)) =
@@ -499,13 +793,11 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                             cmd.completed_delta,
                             cmd.bun_lag_us,
                         );
-                        let resp = json!({ "ok": true, "rc": rc });
-                        if let Ok(mut b) = serde_json::to_vec(&resp) {
-                            b.push(b'\n');
-                            if writer.write_all(&b).await.is_err() || writer.flush().await.is_err()
-                            {
-                                break;
-                            }
+                        if write_json_line(&mut writer, &json!({ "ok": true, "rc": rc }))
+                            .await
+                            .is_err()
+                        {
+                            break;
                         }
                     }
                     "close_port" => {
@@ -519,8 +811,9 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                                 state.engine.close_port(ph);
                             }
                         }
-                        if writer.write_all(b"{\"ok\":true}\n").await.is_err()
-                            || writer.flush().await.is_err()
+                        if write_json_line(&mut writer, &json!({ "ok": true }))
+                            .await
+                            .is_err()
                         {
                             break;
                         }
@@ -529,22 +822,30 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                         let peak = state.engine.peak_active_leases();
                         state.cleanup_run_token(&token);
                         run_guard.token = None;
-                        let resp = json!({
-                            "ok": true,
-                            "peak_active_leases": peak,
-                        });
-                        if let Ok(mut b) = serde_json::to_vec(&resp) {
-                            b.push(b'\n');
-                            let _ = writer.write_all(&b).await;
-                            let _ = writer.flush().await;
+                        {
+                            let mut lc = state.lifecycle.lock();
+                            if matches!(lc.phase, LifecyclePhase::Active { .. }) {
+                                lc.phase = LifecyclePhase::Idle {
+                                    idle_since_ms: state.now_ms(),
+                                };
+                            }
                         }
+                        let _ = write_json_line(
+                            &mut writer,
+                            &json!({
+                                "ok": true,
+                                "peak_active_leases": peak,
+                            }),
+                        )
+                        .await;
                         break;
                     }
                     _ => {
-                        let _ = writer
-                            .write_all(b"{\"ok\":false,\"error\":\"unknown cmd\"}\n")
-                            .await;
-                        let _ = writer.flush().await;
+                        let _ = write_json_line(
+                            &mut writer,
+                            &json!({ "ok": false, "error": "unknown cmd" }),
+                        )
+                        .await;
                     }
                 }
             }
@@ -552,21 +853,17 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
         "port_open" => {
             let Some(lease) = ({ state.runs_by_token.lock().get(&hs.session_token).cloned() })
             else {
-                let _ = writer
-                    .write_all(b"{\"ok\":false,\"error\":\"invalid session_token\"}\n")
-                    .await;
-                let _ = writer.flush().await;
+                let _ = write_json_line(
+                    &mut writer,
+                    &json!({ "ok": false, "error": "invalid session_token" }),
+                )
+                .await;
                 return;
             };
             let (port_handle, comp_notify) = match state.engine.open_port_uds() {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let resp = json!({ "ok": false, "error": e });
-                    if let Ok(mut b) = serde_json::to_vec(&resp) {
-                        b.push(b'\n');
-                        let _ = writer.write_all(&b).await;
-                        let _ = writer.flush().await;
-                    }
+                    let _ = write_json_line(&mut writer, &json!({ "ok": false, "error": e })).await;
                     return;
                 }
             };
@@ -580,20 +877,24 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                 ports.insert(port_handle);
             }
 
-            let resp = json!({
-                "ok": true,
-                "port_handle": port_handle.to_string(),
-            });
-            if let Ok(mut b) = serde_json::to_vec(&resp) {
-                b.push(b'\n');
-                if writer.write_all(&b).await.is_err() || writer.flush().await.is_err() {
-                    lease.ports.lock().remove(&port_handle);
-                    state.engine.close_port(port_handle);
-                    return;
-                }
+            if write_json_line(
+                &mut writer,
+                &json!({
+                    "ok": true,
+                    "port_handle": port_handle.to_string(),
+                }),
+            )
+            .await
+            .is_err()
+            {
+                lease.ports.lock().remove(&port_handle);
+                state.engine.close_port(port_handle);
+                return;
             }
 
-            let (extra_tx, mut extra_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (extra_tx, mut extra_rx) = mpsc::channel::<Vec<u8>>(EXTRA_FRAME_CHAN_CAP);
+            let port_cancel = Arc::new(Notify::new());
+            let port_cancel_writer = Arc::clone(&port_cancel);
             let eng_writer = Arc::clone(&state.engine);
             let notify_writer = Arc::clone(&comp_notify);
             let writer_task = tokio::spawn(async move {
@@ -602,10 +903,14 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                     let notified = notify_writer.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
+                    let cancelled = port_cancel_writer.notified();
+                    tokio::pin!(cancelled);
+                    cancelled.as_mut().enable();
 
                     let mut wrote_any = false;
                     while let Ok(extra_frame) = extra_rx.try_recv() {
                         if writer.write_all(&extra_frame).await.is_err() {
+                            port_cancel_writer.notify_waiters();
                             return;
                         }
                         wrote_any = true;
@@ -615,6 +920,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                         let rc = eng_writer.drain_port(port_handle, &mut drain_buf);
                         if rc == isize::MIN {
                             let _ = writer.flush().await;
+                            port_cancel_writer.notify_waiters();
                             return;
                         }
                         if rc == 0 {
@@ -626,23 +932,30 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                             continue;
                         }
                         if writer.write_all(&drain_buf[..(rc as usize)]).await.is_err() {
+                            port_cancel_writer.notify_waiters();
                             return;
                         }
                         wrote_any = true;
                     }
 
                     if wrote_any && writer.flush().await.is_err() {
+                        port_cancel_writer.notify_waiters();
                         return;
                     }
 
                     tokio::select! {
-                        _ = notified => {}
+                        _ = &mut cancelled => {
+                            let _ = writer.flush().await;
+                            return;
+                        }
+                        _ = &mut notified => {}
                         maybe_extra = extra_rx.recv() => {
                             match maybe_extra {
                                 Some(frame) => {
                                     if writer.write_all(&frame).await.is_err()
                                         || writer.flush().await.is_err()
                                     {
+                                        port_cancel_writer.notify_waiters();
                                         return;
                                     }
                                 }
@@ -657,11 +970,44 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             });
 
             let mut frame_buf = vec![0u8; 4096];
+            let mut pending_business: VecDeque<(Instant, RequestHeader, Vec<u8>)> = VecDeque::new();
             loop {
+                drain_server_pending_business(
+                    &state.engine,
+                    port_handle,
+                    &mut pending_business,
+                    &extra_tx,
+                );
+
                 let mut hdr_bytes = [0u8; HEADER_LEN];
-                if reader.read_exact(&mut hdr_bytes).await.is_err() {
-                    break;
+                let cancelled = port_cancel.notified();
+                tokio::pin!(cancelled);
+                cancelled.as_mut().enable();
+
+                if pending_business.is_empty() {
+                    let read_res = tokio::select! {
+                        _ = &mut cancelled => break,
+                        r = reader.read_exact(&mut hdr_bytes) => r,
+                    };
+                    if read_res.is_err() {
+                        break;
+                    }
+                } else {
+                    let comp_wait = comp_notify.notified();
+                    tokio::pin!(comp_wait);
+                    comp_wait.as_mut().enable();
+                    tokio::select! {
+                        _ = &mut cancelled => break,
+                        _ = &mut comp_wait => continue,
+                        _ = tokio::time::sleep(Duration::from_millis(5)) => continue,
+                        r = reader.read_exact(&mut hdr_bytes) => {
+                            if r.is_err() {
+                                break;
+                            }
+                        }
+                    }
                 }
+
                 let Ok(hdr) = RequestHeader::decode(&hdr_bytes) else {
                     break;
                 };
@@ -679,7 +1025,8 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                     break;
                 }
 
-                // UDS-specific `TransportControl::ReadBlob` (`docs/02` §2.2.3): streams `<= 64 KiB` chunks and destroys blob!
+                // UDS-specific `TransportControl::ReadBlob` (`docs/02` §2.2.3 & `P2-01`):
+                // verifies exact stored blob identity & length before streaming bounded `<= 64 KiB` chunks!
                 if hdr.opcode == OpcodeKind::Transport(TransportControl::ReadBlob) {
                     if hdr.wire_len as usize != LARGE_BLOB_REF_LEN {
                         let err_frame = encode_inline_completion_frame(
@@ -688,86 +1035,133 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                             0,
                             b"{\"error\":\"invalid ReadBlob ref length\"}",
                         );
-                        let _ = extra_tx.send(err_frame);
+                        let _ = extra_tx.send(err_frame).await;
                         continue;
                     }
                     let Ok(bref) = LargeBlobRef::decode(&frame_buf[HEADER_LEN..total_len]) else {
                         break;
                     };
-                    let mut blob = vec![0u8; bref.logical_len as usize];
-                    let taken =
-                        state
-                            .engine
-                            .take_blob(port_handle, bref.blob_id, bref.blob_gen, &mut blob);
-                    if taken < 0 {
-                        let err_frame = encode_inline_completion_frame(
-                            WireStatus::InputErr,
-                            hdr.req_id,
-                            0,
-                            Bytes::from(format!("{{\"error\":\"ERR_BLOB_GONE ({taken})\"}}"))
-                                .as_ref(),
-                        );
-                        let _ = extra_tx.send(err_frame);
-                    } else if blob.is_empty() {
-                        let ok_frame =
-                            encode_inline_completion_frame(WireStatus::Ok, hdr.req_id, 0, &[]);
-                        let _ = extra_tx.send(ok_frame);
-                    } else {
-                        let chunks: Vec<&[u8]> = blob.chunks(INLINE_THRESHOLD).collect();
-                        let total_chunks = chunks.len();
-                        for (idx, chunk) in chunks.into_iter().enumerate() {
-                            let rem = (total_chunks - 1 - idx) as u32;
-                            let frame = encode_inline_completion_frame(
-                                WireStatus::Ok,
+                    match state.engine.take_blob_owned(
+                        port_handle,
+                        bref.blob_id,
+                        bref.blob_gen,
+                        bref.logical_len,
+                    ) {
+                        Err(code) => {
+                            let err_msg = format!("{{\"error\":\"ERR_BLOB_GONE ({code})\"}}");
+                            let err_frame = encode_inline_completion_frame(
+                                WireStatus::InputErr,
                                 hdr.req_id,
-                                rem,
-                                chunk,
+                                0,
+                                err_msg.as_bytes(),
                             );
-                            if extra_tx.send(frame).is_err() {
-                                break;
+                            let _ = extra_tx.send(err_frame).await;
+                        }
+                        Ok(blob) if blob.is_empty() => {
+                            let ok_frame =
+                                encode_inline_completion_frame(WireStatus::Ok, hdr.req_id, 0, &[]);
+                            let _ = extra_tx.send(ok_frame).await;
+                        }
+                        Ok(blob) => {
+                            let total_chunks = blob.len().div_ceil(INLINE_THRESHOLD);
+                            for (idx, chunk) in blob.chunks(INLINE_THRESHOLD).enumerate() {
+                                let rem = (total_chunks - 1 - idx) as u32;
+                                let frame = encode_inline_completion_frame(
+                                    WireStatus::Ok,
+                                    hdr.req_id,
+                                    rem,
+                                    chunk,
+                                );
+                                if extra_tx.send(frame).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
                     continue;
                 }
 
-                loop {
-                    let notified = comp_notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    let rc = state
-                        .engine
-                        .submit_frame(port_handle, &frame_buf[..total_len]);
-                    if rc == 0 {
-                        break;
+                // Priority control frames (`OpCancel`, `OpRouteDecision`, `TransportControl`) always
+                // attempt direct submission even if `pending_business` has queued business items (`P1-05`)!
+                let is_priority = matches!(
+                    hdr.opcode,
+                    OpcodeKind::Transport(_)
+                        | OpcodeKind::Business(playweft_protocol::RequestOpcode::OpCancel)
+                        | OpcodeKind::Business(playweft_protocol::RequestOpcode::OpRouteDecision)
+                );
+
+                if !is_priority && !pending_business.is_empty() {
+                    if pending_business.len() >= MAX_SERVER_PENDING_BUSINESS {
+                        let err_frame = encode_inline_completion_frame(
+                            WireStatus::Timeout,
+                            hdr.req_id,
+                            0,
+                            b"{\"error\":\"daemon backpressure queue saturated\"}",
+                        );
+                        let _ = extra_tx.send(err_frame).await;
+                    } else {
+                        pending_business.push_back((
+                            Instant::now(),
+                            hdr,
+                            frame_buf[..total_len].to_vec(),
+                        ));
                     }
-                    if rc == ERR_BACKPRESSURE {
-                        let _ = tokio::time::timeout(Duration::from_millis(5), notified).await;
-                        continue;
-                    }
-                    // Terminal port/protocol error
-                    let err_msg = format!("{{\"error\":\"submit_frame failed ({rc})\"}}");
-                    let err_frame = encode_inline_completion_frame(
-                        WireStatus::InputErr,
-                        hdr.req_id,
-                        0,
-                        err_msg.as_bytes(),
-                    );
-                    let _ = extra_tx.send(err_frame);
-                    break;
+                    continue;
                 }
+
+                let rc = state
+                    .engine
+                    .submit_frame(port_handle, &frame_buf[..total_len]);
+                if rc == 0 {
+                    continue;
+                }
+                if rc == ERR_BACKPRESSURE {
+                    if pending_business.len() >= MAX_SERVER_PENDING_BUSINESS {
+                        let err_frame = encode_inline_completion_frame(
+                            WireStatus::Timeout,
+                            hdr.req_id,
+                            0,
+                            b"{\"error\":\"daemon backpressure queue saturated\"}",
+                        );
+                        let _ = extra_tx.send(err_frame).await;
+                    } else {
+                        pending_business.push_back((
+                            Instant::now(),
+                            hdr,
+                            frame_buf[..total_len].to_vec(),
+                        ));
+                    }
+                    continue;
+                }
+                let err_msg = format!("{{\"error\":\"submit_frame failed ({rc})\"}}");
+                let err_frame = encode_inline_completion_frame(
+                    WireStatus::InputErr,
+                    hdr.req_id,
+                    0,
+                    err_msg.as_bytes(),
+                );
+                let _ = extra_tx.send(err_frame).await;
             }
 
+            port_cancel.notify_waiters();
             drop(extra_tx);
             lease.ports.lock().remove(&port_handle);
             state.engine.close_port(port_handle);
-            let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
+            let mut writer_handle = writer_task;
+            if tokio::time::timeout(Duration::from_millis(500), &mut writer_handle)
+                .await
+                .is_err()
+            {
+                writer_handle.abort();
+                let _ = writer_handle.await;
+            }
         }
         _ => {
-            let _ = writer
-                .write_all(b"{\"ok\":false,\"error\":\"unknown handshake kind\"}\n")
-                .await;
-            let _ = writer.flush().await;
+            let _ = write_json_line(
+                &mut writer,
+                &json!({ "ok": false, "error": "unknown handshake kind" }),
+            )
+            .await;
         }
     }
 }
@@ -790,7 +1184,6 @@ fn main() {
             std::process::exit(1);
         }
     }) else {
-        // Another instance already holds `daemon.lock`.
         return;
     };
 
@@ -826,9 +1219,11 @@ fn main() {
         euid,
         started_at: Instant::now(),
         engine: Arc::clone(&engine),
-        run_reconfig_gate: tokio::sync::Mutex::new(()),
-        active_runs: AtomicUsize::new(0),
-        last_idle_ms: AtomicU64::new(0),
+        lifecycle: Mutex::new(DaemonLifecycle {
+            phase: LifecyclePhase::Idle { idle_since_ms: 0 },
+            mk_hash: String::new(),
+            config_fingerprint: String::new(),
+        }),
         next_run_seq: AtomicU64::new(1),
         runs_by_token: Mutex::new(HashMap::new()),
         shutdown_flag: AtomicBool::new(false),
@@ -855,7 +1250,7 @@ fn main() {
 
         let idle_state = Arc::clone(&state);
         tokio::spawn(async move {
-            let check_ms = (idle_timeout_ms / 4).clamp(50, 5_000);
+            let check_ms = (idle_timeout_ms / 4).clamp(25, 5_000);
             let mut ticker = tokio::time::interval(Duration::from_millis(check_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -863,13 +1258,21 @@ fn main() {
                 if idle_state.shutdown_flag.load(Ordering::Acquire) {
                     break;
                 }
-                if idle_state.active_runs.load(Ordering::Acquire) == 0 {
-                    let idle_since = idle_state.last_idle_ms.load(Ordering::Acquire);
-                    if idle_state.now_ms().saturating_sub(idle_since) >= idle_timeout_ms {
+                let expired = {
+                    let mut lc = idle_state.lifecycle.lock();
+                    if let LifecyclePhase::Idle { idle_since_ms } = lc.phase
+                        && idle_state.now_ms().saturating_sub(idle_since_ms) >= idle_timeout_ms
+                    {
+                        lc.phase = LifecyclePhase::ShuttingDown;
                         idle_state.shutdown_flag.store(true, Ordering::Release);
-                        idle_state.shutdown_notify.notify_waiters();
-                        break;
+                        true
+                    } else {
+                        false
                     }
+                };
+                if expired {
+                    idle_state.shutdown_notify.notify_waiters();
+                    break;
                 }
             }
         });
@@ -907,6 +1310,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_hex_matches_nist_vectors_and_csprng_token_is_unique() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let t1 = generate_csprng_token(1);
+        let t2 = generate_csprng_token(2);
+        assert_ne!(t1, t2);
+        assert!(t1.starts_with("pw_tok_1_") && t1.len() == 9 + 32);
+    }
 
     #[test]
     fn secure_daemon_dir_creates_0700_and_single_instance_lock_blocks_second_holder() {

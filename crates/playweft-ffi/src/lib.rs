@@ -727,6 +727,9 @@ struct SchedulerRuntimeState {
     controller: AimdController,
     tier: HardwareTier,
     c_hard: usize,
+    cpu_cores: f64,
+    mem_limit_mb: f64,
+    fd_used_initial: usize,
     rlimit_nofile: usize,
     mem_budget_mb: f64,
     tick_seq: u64,
@@ -736,6 +739,7 @@ struct SchedulerRuntimeState {
 pub struct Engine {
     pub id: u64,
     config: Mutex<EngineConfig>,
+    browser_fingerprint: Mutex<String>,
     default_timeout_ms: AtomicU64,
     rt: Mutex<Option<tokio::runtime::Runtime>>,
     rt_handle: tokio::runtime::Handle,
@@ -1087,6 +1091,7 @@ impl Engine {
         let engine = Arc::new(Self {
             id,
             config: Mutex::new(config),
+            browser_fingerprint: Mutex::new(String::new()),
             default_timeout_ms: AtomicU64::new(default_timeout_ms),
             rt: Mutex::new(Some(rt)),
             rt_handle: rt_handle.clone(),
@@ -1102,6 +1107,9 @@ impl Engine {
                 controller,
                 tier,
                 c_hard,
+                cpu_cores,
+                mem_limit_mb: mem_mb,
+                fd_used_initial,
                 rlimit_nofile,
                 mem_budget_mb,
                 tick_seq: 0,
@@ -1311,42 +1319,67 @@ impl Engine {
         self.peak_active_leases.store(cur, Ordering::Release);
     }
 
+    pub fn default_timeout_ms(&self) -> u64 {
+        self.default_timeout_ms.load(Ordering::Acquire)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn warm_or_reconfigure_browser(
         &self,
         renderer_limit: usize,
         warm_target: usize,
         default_timeout_ms: u64,
         microkernel_source: String,
+        config_fingerprint: String,
+        headless_executable: Option<String>,
         global_workers_cap: Option<usize>,
-        allow_reconfigure: bool,
+        has_local_server: bool,
     ) -> Result<Option<u32>, CdpError> {
         self.default_timeout_ms
             .store(default_timeout_ms, Ordering::Release);
+        let c_hard = {
+            let mut st = self.scheduler.lock();
+            let rlimit_now = query_rlimit_nofile();
+            st.rlimit_nofile = rlimit_now;
+            let probe = HardwareProbe {
+                cpu_cores: st.cpu_cores,
+                mem_limit_mb: st.mem_limit_mb,
+                mem_base_mb: 160.0,
+                mem_server_resv_mb: if has_local_server { 256.0 } else { 0.0 },
+                has_local_dynamic_server: has_local_server,
+                rlimit_nofile: rlimit_now,
+                fd_used_initial: st.fd_used_initial,
+            };
+            let recomputed = compute_startup_hard_cap(&probe).unwrap_or(1).max(1);
+            st.c_hard = recomputed;
+            let u_cap = global_workers_cap.unwrap_or(recomputed).max(1);
+            let tier = st.tier;
+            st.controller = AimdController::new(tier, recomputed, u_cap);
+            recomputed
+        };
+
+        let eff_r_lim = renderer_limit.max(1).min(c_hard).max(1);
         {
             let mut cfg = self.config.lock();
             cfg.default_timeout_ms = default_timeout_ms;
-            if !microkernel_source.is_empty() && cfg.microkernel_source.is_empty() {
-                cfg.microkernel_source = microkernel_source.clone();
+            cfg.renderer_limit = eff_r_lim;
+            cfg.warm_target = warm_target;
+            cfg.has_local_server = has_local_server;
+            cfg.headless_executable = headless_executable;
+            if !microkernel_source.is_empty() {
+                cfg.microkernel_source = microkernel_source;
             }
-            if allow_reconfigure {
-                cfg.renderer_limit = renderer_limit.max(1);
-                cfg.warm_target = warm_target;
-                if !microkernel_source.is_empty() {
-                    cfg.microkernel_source = microkernel_source;
-                }
-            }
-        }
-        if allow_reconfigure && let Some(u_cap) = global_workers_cap {
-            let mut st = self.scheduler.lock();
-            let tier = st.tier;
-            let c_hard = st.c_hard;
-            st.controller = AimdController::new(tier, c_hard, u_cap.max(1));
         }
 
         let mut guard = self.mux.lock().await;
+        let same_fingerprint = {
+            let prev = self.browser_fingerprint.lock();
+            !config_fingerprint.is_empty() && *prev == config_fingerprint
+        };
         if let Some(ref existing) = *guard
             && existing.is_healthy()
-            && (!allow_reconfigure || existing.renderer_limit() == renderer_limit.max(1))
+            && same_fingerprint
+            && existing.renderer_limit() == eff_r_lim
         {
             let m = Arc::clone(existing);
             drop(guard);
@@ -1366,7 +1399,10 @@ impl Engine {
                 cfg.microkernel_source.clone(),
             )
         };
-        let mux = CdpBrowserMux::launch(exe, r_lim, w_tgt, mk_src).await?;
+        let max_created = c_hard.max(r_lim);
+        let mux =
+            CdpBrowserMux::launch_with_reserve(exe, r_lim, max_created, w_tgt, mk_src).await?;
+        *self.browser_fingerprint.lock() = config_fingerprint;
         let pid = mux.child_pid();
         *guard = Some(mux);
         Ok(pid)
@@ -1397,12 +1433,14 @@ impl Engine {
             let cfg = self.config.lock();
             (
                 cfg.headless_executable.as_ref().map(PathBuf::from),
-                cfg.renderer_limit,
+                cfg.renderer_limit.max(1),
                 cfg.warm_target,
                 cfg.microkernel_source.clone(),
             )
         };
-        let mux = CdpBrowserMux::launch(exe, r_lim, w_tgt, mk_src).await?;
+        let max_created = self.scheduler.lock().c_hard.max(r_lim);
+        let mux =
+            CdpBrowserMux::launch_with_reserve(exe, r_lim, max_created, w_tgt, mk_src).await?;
         *guard = Some(Arc::clone(&mux));
         Ok(mux)
     }
@@ -1973,6 +2011,31 @@ impl Engine {
         len as isize
     }
 
+    pub fn take_blob_owned(
+        &self,
+        port_handle: u64,
+        blob_id: u64,
+        blob_gen: u32,
+        expected_len: u32,
+    ) -> Result<Bytes, isize> {
+        let Some(port) = self.ports.lock().get(&port_handle).cloned() else {
+            return Err(ERR_PORT_CLOSED);
+        };
+        let mut g = port.inbox.lock();
+        let Some(existing) = g.blobs.get(&blob_id) else {
+            return Err(ERR_BLOB_GONE);
+        };
+        if existing.blob_gen != blob_gen {
+            return Err(ERR_BLOB_GONE);
+        }
+        if existing.data.len() != expected_len as usize {
+            return Err(ERR_INVALID_ARG);
+        }
+        let stored = g.blobs.remove(&blob_id).unwrap();
+        g.blob_bytes_total = g.blob_bytes_total.saturating_sub(stored.data.len());
+        Ok(stored.data)
+    }
+
     pub fn shutdown(&self) {
         if self.shutdown_flag.swap(true, Ordering::AcqRel) {
             return;
@@ -2339,8 +2402,23 @@ impl Engine {
                     .map_err(|e| (WireStatus::TargetClosed, e.to_string()))?;
                 let mux_conn_id = mux.conn_id();
                 let browser_epoch = mux.current_epoch();
-                let opts: ContextLeaseOptions =
-                    serde_json::from_value(args.clone()).unwrap_or_default();
+                let mut lease_args = args.clone();
+                let auto_sub_id = lease_args
+                    .as_object_mut()
+                    .and_then(|m| m.remove("auto_subscribe_sub_id"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32)
+                    .filter(|&n| n > 0);
+                let opts: ContextLeaseOptions = if lease_args.is_null() {
+                    ContextLeaseOptions::default()
+                } else {
+                    serde_json::from_value(lease_args).map_err(|e| {
+                        (
+                            WireStatus::InputErr,
+                            format!("invalid ContextLeaseOptions: {e}"),
+                        )
+                    })?
+                };
                 let (ctx_id, page_id) = mux
                     .lease_context(opts)
                     .await
@@ -2354,6 +2432,7 @@ impl Engine {
                     }
                 };
                 let lifecycle = Arc::new(LeaseLifecycle::new());
+                let sub_stop = Arc::new(AtomicBool::new(false));
                 port.slots.lock().insert(
                     slot_id,
                     SlotLease {
@@ -2363,14 +2442,15 @@ impl Engine {
                         browser_epoch,
                         browser_context_id: ctx_id.clone(),
                         page_id,
-                        sub_id: None,
-                        sub_stop: Arc::new(AtomicBool::new(false)),
+                        sub_id: auto_sub_id,
+                        sub_stop: Arc::clone(&sub_stop),
                         lifecycle: Arc::clone(&lifecycle),
                     },
                 );
                 // Linearized post-insert close/cancel check (`P1-05`):
                 // `close_port_internal` sets `inbox.closing = true` BEFORE draining `slots`.
                 if port.inbox.lock().closing || cancel_flag.load(Ordering::Acquire) {
+                    sub_stop.store(true, Ordering::Release);
                     let should_release = {
                         let mut slots = port.slots.lock();
                         if slots
@@ -2391,12 +2471,42 @@ impl Engine {
                     return Err((WireStatus::Cancelled, "context lease cancelled".into()));
                 }
                 let seq = mux.current_event_seq(page_id) as u32;
+                if let Some(sub_id) = auto_sub_id
+                    && let Some(notify) = mux.page_notify(page_id)
+                {
+                    let mux_sub = Arc::clone(&mux);
+                    let port_sub = Arc::clone(port);
+                    let mut cursor = seq as u64;
+                    tokio::spawn(async move {
+                        loop {
+                            let notified = notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if sub_stop.load(Ordering::Acquire) || port_sub.inbox.lock().closing {
+                                break;
+                            }
+                            let batch = mux_sub.events_since(page_id, cursor);
+                            for ev in batch {
+                                cursor = ev.seq;
+                                port_sub.push_subscription_event(
+                                    sub_id,
+                                    slot_id,
+                                    slot_gen,
+                                    ev.seq as u32,
+                                    json_bytes(&ev),
+                                );
+                            }
+                            notified.await;
+                        }
+                    });
+                }
                 let resp = json!({
                     "slotId": slot_id,
                     "slotGen": slot_gen,
                     "pageId": page_id,
                     "browserContextId": ctx_id,
                     "eventSeq": seq,
+                    "subscribed": auto_sub_id.is_some(),
                 });
                 Ok((seq, json_bytes(&resp)))
             }
@@ -3000,18 +3110,49 @@ impl Engine {
                     lease_cancelled.as_mut().enable();
                     let eval_timeout =
                         step_timeout(deadline, WireStatus::AssertFail, &last_reason)?;
-                    let eval_res = if let Some(fn_name) = pw_fn {
-                        mux.call_pw_fn(page_id, fn_name, pw_args, true, eval_timeout)
+                    let rem_ms = deadline
+                        .map(|dl| dl.saturating_duration_since(Instant::now()).as_millis() as u64)
+                        .unwrap_or(200);
+                    // Reserve >=40ms headroom before `eval_timeout` so `evalAssertionWait` always
+                    // returns rich (>64KiB) DOM failure diagnostics before CDP timeout (`P1-07`)!
+                    let in_world_wait_ms = rem_ms.saturating_sub(40).min(120);
+                    let eval_fut = async {
+                        if let Some(fn_name) = pw_fn {
+                            if fn_name == "evalAssertion"
+                                && pw_args.len() >= 2
+                                && in_world_wait_ms >= 10
+                            {
+                                let wait_args = [
+                                    pw_args[0].clone(),
+                                    pw_args[1].clone(),
+                                    json!(in_world_wait_ms),
+                                ];
+                                mux.call_pw_fn(
+                                    page_id,
+                                    "evalAssertionWait",
+                                    &wait_args,
+                                    true,
+                                    eval_timeout,
+                                )
+                                .await
+                            } else {
+                                mux.call_pw_fn(page_id, fn_name, pw_args, true, eval_timeout)
+                                    .await
+                            }
+                        } else {
+                            mux.eval_in_world(
+                                page_id,
+                                true,
+                                expr.unwrap_or_default(),
+                                true,
+                                eval_timeout,
+                            )
                             .await
-                    } else {
-                        mux.eval_in_world(
-                            page_id,
-                            true,
-                            expr.unwrap_or_default(),
-                            true,
-                            eval_timeout,
-                        )
-                        .await
+                        }
+                    };
+                    let eval_res = tokio::select! {
+                        _ = &mut lease_cancelled => return Err((WireStatus::TargetClosed, "context lease closed".into())),
+                        r = eval_fut => r,
                     };
 
                     match eval_res {
@@ -3264,7 +3405,10 @@ impl Engine {
                     match action_kind {
                         "click" | "check" | "uncheck" | "dblclick" => {
                             if !force && (verify_hit_steps.is_some() || verify_hit_fn.is_some()) {
-                                // Two-phase hover + pre-press hit verification (`docs/03` §4.1, `P1-16`, `R2-P1-09`, `R2-P2-08`)!
+                                // Two-phase hover + pre-press hit verification (`docs/03` §4.1, `P1-16`, `R2-P1-09`, `R2-P2-08`):
+                                // MUST await `Input.dispatchMouseEvent` ACK before `Runtime.callFunctionOn` because
+                                // Chromium routes `Input.*` (browser WidgetInputHandler Mojo pipe) separately from
+                                // `Runtime.*` (renderer DevToolsAgent Mojo pipe) — verified by Gate 5 hover-evasion!
                                 mux.dispatch_input(page_id, InputAction::Hover { x, y }, deadline)
                                     .await
                                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;

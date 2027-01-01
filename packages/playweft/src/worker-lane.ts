@@ -146,14 +146,11 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
     { beforeAllDone: Set<SuiteNode>; afterAllPending: SuiteNode[] }
   >();
 
-  let dirtyImportsSinceGc = false;
-
   async function loadTestsForFile(file: string): Promise<CollectedTest[]> {
     const cached = fileCache.get(file);
     if (cached) return cached;
     const collected = await collectTestsFromFile(file);
     fileCache.set(file, collected.tests);
-    dirtyImportsSinceGc = true;
     return collected.tests;
   }
 
@@ -264,17 +261,50 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
           ) {
             scopeState.delete(msg.suiteScopeKey);
             scopeFinished = true;
-            if (sc.afterAllPending.length > 0) {
+            const totalAfterAllHooks = sc.afterAllPending.reduce(
+              (acc, s) => acc + s.afterAll.length,
+              0,
+            );
+            if (totalAfterAllHooks > 0) {
+              // Grant a dedicated teardown deadline for fused `afterAll` execution (`P1-09`)
+              // and publish per-hook checkpoints so interrupted `afterAll` hooks are never replayed!
+              postMessage({
+                type: "deadline_update",
+                reqId: msg.reqId,
+                timeoutMs: TEARDOWN_TIMEOUT_MS * totalAfterAllHooks + 4_000,
+              });
+              let interruptedAfterAll = false;
               const err = await runSuiteAfterAllHooks(
                 sc.afterAllPending,
                 msg.unit.projectName,
                 msg.unit.projectTimeout,
+                (remainingSuiteIds, indetHook) => {
+                  lastPendingAfterAllSuiteIds = remainingSuiteIds;
+                  if (indetHook !== null) {
+                    lastIndeterminateHook = indetHook;
+                    interruptedAfterAll = true;
+                  } else {
+                    lastIndeterminateHook = null;
+                    interruptedAfterAll = false;
+                  }
+                  postMessage({
+                    type: "lifecycle_update",
+                    reqId: msg.reqId,
+                    pendingAfterAllSuiteIds: lastPendingAfterAllSuiteIds,
+                    pendingAfterEachKeys: lastPendingAfterEachKeys,
+                    indeterminateHook: lastIndeterminateHook,
+                  });
+                },
               );
               if (err) {
                 scopeError = err instanceof Error ? err.message : String(err);
               }
+              if (interruptedAfterAll) {
+                slot.quarantined = true;
+              }
+            } else {
+              lastPendingAfterAllSuiteIds = [];
             }
-            lastPendingAfterAllSuiteIds = [];
           }
           postMessage({
             type: "case_done",
@@ -290,10 +320,7 @@ export function createWorkerLaneHandler(postMessage: (resp: LaneResponse) => voi
             diagnostics,
           });
           completedCases += 1;
-          if (dirtyImportsSinceGc) {
-            dirtyImportsSinceGc = false;
-            Bun.gc(true);
-          } else if (completedCases % 6 === 0) {
+          if (completedCases % 16 === 0) {
             Bun.gc(false);
           }
           break;

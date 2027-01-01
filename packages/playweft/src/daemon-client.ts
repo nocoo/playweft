@@ -3,20 +3,20 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync } from "node:
 import { createConnection, type Socket } from "node:net";
 import { join } from "node:path";
 import { resolveDaemonBinPath } from "./ffi-client";
+import { EXPECTED_MICROKERNEL_SHA256 } from "./microkernel-hash";
 
 export const PLAYWEFT_ABI_VERSION = 1;
 export const PLAYWEFT_DAEMON_VERSION = "0.1.0";
+const CONTROL_RPC_TIMEOUT_MS = 3_000;
 
 const DAEMON_BYPASS_ENV_VARS = [
   "PLAYWEFT_MEM_LIMIT_MB",
   "PLAYWEFT_RLIMIT_NOFILE",
-  "PLAYWEFT_FD_USED",
   "PLAYWEFT_FORCE_M_RATIO",
   "PLAYWEFT_MAX_RENDERERS",
   "PLAYWEFT_SCHED_TICK_STEP_MS",
   "PLAYWEFT_SCHED_NOW_MS",
   "PLAYWEFT_RECYCLE_CAP",
-  "PLAYWEFT_CHROMIUM_EXECUTABLE",
   "PLAYWEFT_NATIVE_LIB",
 ] as const;
 
@@ -33,6 +33,50 @@ export interface EngineController {
   ): number;
   closePortFromCoordinator(portHandle: bigint): void;
   finishAndShutdown(): Promise<number>;
+}
+
+/**
+ * Resolves the effective IANA timezone ID of the client process (`P1-03`),
+ * preferring a validated `process.env.TZ` and falling back to the host's
+ * `Intl.DateTimeFormat().resolvedOptions().timeZone` so warm `playweftd`
+ * browsers never inherit a stale timezone across different CLI environments.
+ */
+let cachedTzEnvKey: string | null = null;
+let cachedEffectiveTz: string | null = null;
+
+export function resolveEffectiveTimezoneId(): string | null {
+  const envKey = process.env.TZ ?? "";
+  if (cachedTzEnvKey === envKey) {
+    return cachedEffectiveTz;
+  }
+  let resolved: string | null = null;
+  const raw = envKey.trim().replace(/^:/, "");
+  if (raw) {
+    try {
+      Intl.DateTimeFormat(undefined, { timeZone: raw });
+      resolved = raw;
+    } catch {
+      // ignore invalid TZ override and fall back to resolved host IANA zone
+    }
+  }
+  if (!resolved) {
+    try {
+      const hostTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (hostTz) {
+        Intl.DateTimeFormat(undefined, { timeZone: hostTz });
+        resolved = hostTz;
+      }
+    } catch {
+      // ignore host timezone lookup failure
+    }
+  }
+  cachedTzEnvKey = envKey;
+  cachedEffectiveTz = resolved;
+  return resolved;
+}
+
+export function computeMicrokernelSha256(source: string): string {
+  return new Bun.CryptoHasher("sha256").update(source).digest("hex");
 }
 
 export function shouldUseDaemon(explicitDisable = false): boolean {
@@ -143,6 +187,8 @@ export async function queryDaemonStatus(): Promise<{
   pid?: number;
   version?: string;
   activeRuns?: number;
+  phase?: string;
+  configFingerprint?: string;
   socketPath: string;
 }> {
   const dir = resolveSecureDaemonDir();
@@ -156,13 +202,17 @@ export async function queryDaemonStatus(): Promise<{
       pid?: number;
       version?: string;
       active_runs?: number;
-    }>(socketPath, { kind: "ping" }, 800);
+      phase?: string;
+      config_fingerprint?: string;
+    }>(socketPath, { kind: "status" }, 800);
     if (res.ok) {
       return {
         running: true,
         pid: res.pid,
         version: res.version,
         activeRuns: res.active_runs ?? 0,
+        phase: res.phase,
+        configFingerprint: res.config_fingerprint,
         socketPath,
       };
     }
@@ -172,19 +222,26 @@ export async function queryDaemonStatus(): Promise<{
   return { running: false, socketPath };
 }
 
-export async function stopRunningDaemon(): Promise<boolean> {
+export async function stopRunningDaemon(force = true): Promise<boolean> {
   const dir = resolveSecureDaemonDir();
   const socketPath = join(dir, "daemon.sock");
   if (!existsSync(socketPath)) {
     return false;
   }
   try {
-    await sendOneShotJsonRpc(socketPath, { kind: "shutdown" }, 1_500);
+    const res = await sendOneShotJsonRpc<{ ok?: boolean }>(
+      socketPath,
+      { kind: "shutdown", force },
+      1_500,
+    );
+    if (!res.ok) {
+      return false;
+    }
     const deadline = performance.now() + 2_000;
     while (existsSync(socketPath) && performance.now() < deadline) {
       await Bun.sleep(15);
     }
-    return true;
+    return !existsSync(socketPath);
   } catch {
     return false;
   }
@@ -207,7 +264,9 @@ export interface DaemonControlInitParams {
   warmTarget: number;
   defaultTimeoutMs: number;
   microkernelSource?: string;
+  microkernelHash?: string;
   loadMicrokernelSource?: () => Promise<string>;
+  headlessExecutable?: string;
   globalWorkersCap: number;
   hasLocalServer: boolean;
 }
@@ -221,11 +280,13 @@ export class DaemonEngineClient implements EngineController {
   private readonly sock: Socket;
   private cachedCap: number;
   private terminalErr: Error | null = null;
+  private gracefulFinishStarted = false;
   private closed = false;
   private recvBuf = "";
   private readonly pendingReplies: Array<{
     resolve: (val: Record<string, unknown>) => void;
     reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
   }> = [];
   private concurrencyRefreshInFlight = false;
 
@@ -245,8 +306,16 @@ export class DaemonEngineClient implements EngineController {
     this.recvBuf = leftoverBuf;
 
     sock.on("data", (chunk: Buffer) => this.onData(chunk.toString("utf8")));
-    sock.on("error", (err) => this.failAll(err));
-    sock.on("close", () => this.failAll(new Error("Daemon control connection closed")));
+    sock.on("error", (err) =>
+      this.failAll(
+        new Error(`DaemonDisconnectedError: daemon control socket error: ${err.message}`),
+      ),
+    );
+    sock.on("close", () =>
+      this.failAll(
+        new Error("DaemonDisconnectedError: daemon control connection closed unexpectedly"),
+      ),
+    );
     sock.unref();
     if (this.recvBuf.includes("\n")) {
       this.onData("");
@@ -256,12 +325,42 @@ export class DaemonEngineClient implements EngineController {
   static async connectOrStart(params: DaemonControlInitParams): Promise<DaemonEngineClient> {
     const dir = resolveSecureDaemonDir();
     const socketPath = join(dir, "daemon.sock");
+    const headlessExe =
+      params.headlessExecutable ?? process.env.PLAYWEFT_CHROMIUM_EXECUTABLE?.trim() ?? "";
+    const browsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH?.trim() ?? "";
+    const effectiveTz = resolveEffectiveTimezoneId() ?? "default";
+
+    let resolvedMk = params.microkernelSource ?? "";
+    const ensureMk = async (): Promise<string> => {
+      if (!resolvedMk) {
+        resolvedMk = params.loadMicrokernelSource
+          ? await params.loadMicrokernelSource()
+          : (await import("./injected-microkernel")).MICROKERNEL_SOURCE;
+      }
+      return resolvedMk;
+    };
+
+    const currentMkHash = resolvedMk
+      ? computeMicrokernelSha256(resolvedMk)
+      : (params.microkernelHash ?? EXPECTED_MICROKERNEL_SHA256);
+    const buildFingerprint = (mkHash: string): string =>
+      [
+        PLAYWEFT_DAEMON_VERSION,
+        String(PLAYWEFT_ABI_VERSION),
+        mkHash,
+        headlessExe || "auto",
+        browsersPath || "default-cache",
+        effectiveTz,
+        String(Math.max(1, params.rendererLimit)),
+      ].join("|");
 
     const tryConnectOnce = (
       mkSource: string,
+      mkHash: string,
     ): Promise<
       | { kind: "ok"; client: DaemonEngineClient }
       | { kind: "mismatch" }
+      | { kind: "busy"; err: Error }
       | { kind: "need_microkernel" }
       | { kind: "unavailable"; err: Error }
     > =>
@@ -286,6 +385,9 @@ export class DaemonEngineClient implements EngineController {
             warm_target: params.warmTarget,
             default_timeout_ms: params.defaultTimeoutMs,
             microkernel_source: mkSource,
+            mk_hash: mkHash,
+            config_fingerprint: buildFingerprint(mkHash),
+            headless_executable: headlessExe || undefined,
             global_workers_cap: params.globalWorkersCap,
             has_local_server: params.hasLocalServer,
           });
@@ -316,6 +418,11 @@ export class DaemonEngineClient implements EngineController {
               sock.destroy();
               if (parsed.code === "VERSION_MISMATCH") {
                 resolve({ kind: "mismatch" });
+              } else if (parsed.code === "DAEMON_BUSY" || parsed.code === "VERSION_MISMATCH_BUSY") {
+                resolve({
+                  kind: "busy",
+                  err: new Error(`${parsed.code}: ${parsed.error ?? "Daemon busy"}`),
+                });
               } else if (parsed.code === "NEED_MICROKERNEL") {
                 resolve({ kind: "need_microkernel" });
               } else {
@@ -362,39 +469,47 @@ export class DaemonEngineClient implements EngineController {
         });
       });
 
-    let resolvedMk = params.microkernelSource ?? "";
-    const ensureMk = async (): Promise<string> => {
-      if (!resolvedMk && params.loadMicrokernelSource) {
-        resolvedMk = await params.loadMicrokernelSource();
-      }
-      return resolvedMk;
-    };
-
     if (existsSync(socketPath)) {
-      const first = await tryConnectOnce(resolvedMk);
+      const first = await tryConnectOnce(resolvedMk, currentMkHash);
       if (first.kind === "ok") {
         return first.client;
       }
+      if (first.kind === "busy") {
+        throw first.err;
+      }
       if (first.kind === "need_microkernel") {
-        const withMk = await tryConnectOnce(await ensureMk());
+        const fullMk = await ensureMk();
+        const fullHash = computeMicrokernelSha256(fullMk);
+        const withMk = await tryConnectOnce(fullMk, fullHash);
         if (withMk.kind === "ok") {
           return withMk.client;
         }
+        if (withMk.kind === "busy") {
+          throw withMk.err;
+        }
       }
       if (first.kind === "mismatch") {
-        await stopRunningDaemon();
+        // Non-force shutdown (`P1-06`): never terminate an incompatible daemon that owns an active run!
+        const stopped = await stopRunningDaemon(false);
+        if (!stopped) {
+          throw new Error("Incompatible playweftd is currently busy with an active run");
+        }
       }
     }
 
     const coldMk = await ensureMk();
+    const coldHash = computeMicrokernelSha256(coldMk);
     spawnDaemonDetached();
     const deadline = performance.now() + 5_000;
     let lastErr = new Error("Failed to connect to playweftd");
     while (performance.now() < deadline) {
       if (existsSync(socketPath)) {
-        const res = await tryConnectOnce(coldMk);
+        const res = await tryConnectOnce(coldMk, coldHash);
         if (res.kind === "ok") {
           return res.client;
+        }
+        if (res.kind === "busy") {
+          throw res.err;
         }
         if (res.kind === "unavailable") {
           lastErr = res.err;
@@ -414,6 +529,7 @@ export class DaemonEngineClient implements EngineController {
       this.recvBuf = this.recvBuf.slice(nl + 1);
       const waiter = this.pendingReplies.shift();
       if (!waiter) continue;
+      clearTimeout(waiter.timer);
       try {
         waiter.resolve(JSON.parse(line) as Record<string, unknown>);
       } catch (err) {
@@ -426,18 +542,51 @@ export class DaemonEngineClient implements EngineController {
   }
 
   private failAll(err: Error): void {
+    if (!this.gracefulFinishStarted && !this.terminalErr) {
+      this.terminalErr = err;
+    }
     this.closed = true;
     while (this.pendingReplies.length > 0) {
-      this.pendingReplies.shift()?.reject(err);
+      const w = this.pendingReplies.shift();
+      if (w) {
+        clearTimeout(w.timer);
+        w.reject(err);
+      }
     }
   }
 
-  private sendCmd(cmdObj: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private sendCmd(
+    cmdObj: Record<string, unknown>,
+    timeoutMs = CONTROL_RPC_TIMEOUT_MS,
+  ): Promise<Record<string, unknown>> {
+    if (this.terminalErr) {
+      return Promise.reject(this.terminalErr);
+    }
     if (this.closed) {
-      return Promise.reject(new Error("Daemon control client is closed"));
+      return Promise.reject(new Error("DaemonDisconnectedError: daemon control client is closed"));
     }
     return new Promise((resolve, reject) => {
-      this.pendingReplies.push({ resolve, reject });
+      const entry = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          const idx = this.pendingReplies.indexOf(entry);
+          if (idx !== -1) {
+            this.pendingReplies.splice(idx, 1);
+          }
+          const err = new Error(
+            `DaemonDisconnectedError: control command '${String(cmdObj.cmd ?? "")}' timed out after ${timeoutMs}ms`,
+          );
+          this.failAll(err);
+          try {
+            this.sock.destroy();
+          } catch {
+            // ignore destroy error
+          }
+          reject(err);
+        }, timeoutMs),
+      };
+      this.pendingReplies.push(entry);
       this.sock.ref();
       this.sock.write(`${JSON.stringify(cmdObj)}\n`);
     });
@@ -448,6 +597,9 @@ export class DaemonEngineClient implements EngineController {
       throw this.terminalErr;
     }
     if (this.closed) {
+      if (!this.gracefulFinishStarted) {
+        throw new Error("DaemonDisconnectedError: daemon control connection closed unexpectedly");
+      }
       return 0;
     }
     if (!this.concurrencyRefreshInFlight) {
@@ -468,7 +620,11 @@ export class DaemonEngineClient implements EngineController {
             this.cachedCap = rc;
           }
         })
-        .catch(() => {})
+        .catch((err) => {
+          if (!this.gracefulFinishStarted && !this.terminalErr) {
+            this.terminalErr = err instanceof Error ? err : new Error(String(err));
+          }
+        })
         .finally(() => {
           this.concurrencyRefreshInFlight = false;
         });
@@ -485,18 +641,16 @@ export class DaemonEngineClient implements EngineController {
   }
 
   async finishAndShutdown(): Promise<number> {
+    this.gracefulFinishStarted = true;
     if (this.closed) return 0;
     let peak = 0;
     try {
-      const res = await Promise.race([
-        this.sendCmd({ cmd: "run_finish" }),
-        Bun.sleep(2_000).then(() => ({ peak_active_leases: 0 })),
-      ]);
+      const res = await this.sendCmd({ cmd: "run_finish" }, 2_000);
       if (typeof res.peak_active_leases === "number") {
         peak = res.peak_active_leases;
       }
     } catch {
-      // ignore disconnect error on teardown
+      // ignore disconnect error during graceful teardown
     } finally {
       this.closed = true;
       try {

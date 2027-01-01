@@ -598,8 +598,16 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
       const timeoutMs =
         options?.timeout ?? actual.defaultExpectTimeoutMs ?? globalDefaultExpectTimeoutMs;
       if (expected instanceof RegExp) {
+        await actual._startEventSubscription();
         const deadline = timeoutMs === 0 ? null : performance.now() + timeoutMs;
-        let step = 0;
+        if (!ctx.isNot && actual._isEventSubscribed()) {
+          actual.port.drainOnce();
+          const cachedUrl = actual.url();
+          expected.lastIndex = 0;
+          if (expected.test(cachedUrl)) {
+            return;
+          }
+        }
         while (true) {
           const { value } = await actual.port.requestJson<{ url?: string }>({
             opcode: Opcode.OpWaitLoad,
@@ -614,18 +622,15 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
           const matched = expected.test(lastUrl);
           const ok = ctx.isNot ? !matched : matched;
           if (ok) return;
-          if (deadline !== null && performance.now() >= deadline) {
+          const rem = deadline !== null ? deadline - performance.now() : 40;
+          if (deadline !== null && rem <= 0) {
             handleFailure(
               ctx,
               `Expected page URL ${ctx.isNot ? "not to match" : "to match"} ${String(expected)}, received '${lastUrl}'`,
             );
             return;
           }
-          const delay = step === 0 ? 2 : step === 1 ? 4 : step === 2 ? 8 : 16;
-          step += 1;
-          await Bun.sleep(
-            deadline === null ? delay : Math.min(delay, Math.max(1, deadline - performance.now())),
-          );
+          await actual._waitForUrlChange(rem);
         }
       }
       const baseURL = actual.context().useOptions.baseURL;
@@ -659,7 +664,7 @@ function createMatchers(actual: any, ctx: MatcherContext): any {
         pollConfig: {
           fn: () => actual.title(),
           timeoutMs,
-          intervals: [25, 50, 100],
+          intervals: [4, 10, 25, 50],
         },
       }).toMatch(
         expected instanceof RegExp

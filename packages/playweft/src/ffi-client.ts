@@ -471,6 +471,25 @@ interface BackpressureEntry {
 
 export type SubscriptionListener = (targetSeq: number, payload: unknown) => void;
 
+interface BlobReaderState {
+  origFrameKind: number;
+  origStatus: number;
+  origReqId: number;
+  origTargetSeq: number;
+  expectedLen: number;
+  chunks: Uint8Array[];
+  totalBytes: number;
+  subQueueSlot?: { ready: boolean; targetSeq: number; payload: Uint8Array | null };
+}
+
+interface SubQueueSlot {
+  ready: boolean;
+  targetSeq: number;
+  payload: Uint8Array | null;
+}
+
+const UDS_BUSINESS_INFLIGHT_CAP = 64;
+
 export class PortClient {
   readonly engineId: bigint;
   readonly portHandle: bigint;
@@ -481,17 +500,18 @@ export class PortClient {
   private drainBuf = new Uint8Array(16 * 1024);
   private readonly pending = new Map<number, PendingCall>();
   private readonly subs = new Map<number, SubscriptionListener>();
+  private readonly subEventQueues = new Map<number, SubQueueSlot[]>();
   private readonly controlBackpressureQueue: BackpressureEntry[] = [];
   private readonly backpressureQueue: BackpressureEntry[] = [];
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private backpressureExpiryTimer: ReturnType<typeof setInterval> | null = null;
   private notifySocket: Socket | null = null;
   private udsSocket: Socket | null = null;
+  private udsSocketWritable = true;
+  private udsBusinessInFlight = 0;
+  private readonly udsBusinessReqIds = new Set<number>();
   private udsRecvBuf = new Uint8Array(0);
-  private readonly blobReaders = new Map<
-    number,
-    { origReqId: number; targetSeq: number; chunks: Uint8Array[]; totalBytes: number }
-  >();
+  private readonly blobReaders = new Map<number, BlobReaderState>();
   private readonly onClosedHook: () => void;
 
   constructor(
@@ -509,6 +529,10 @@ export class PortClient {
     if (udsSocket) {
       this.udsSocket = udsSocket;
       udsSocket.on("data", (chunk: Buffer) => this.onUdsData(chunk));
+      udsSocket.on("drain", () => {
+        this.udsSocketWritable = true;
+        this.flushBackpressureQueue();
+      });
       udsSocket.on("error", () => this.close());
       udsSocket.on("close", () => this.close());
       udsSocket.unref();
@@ -608,14 +632,27 @@ export class PortClient {
 
   unregisterSubscription(subId: number): void {
     this.subs.delete(subId);
+    this.subEventQueues.delete(subId);
   }
 
-  private submitRawFrame(frame: Uint8Array): number {
+  private submitRawFrame(frame: Uint8Array, isPriorityControl = true, reqId?: number): number {
     if (this.closed) {
       return -4;
     }
     if (this.udsSocket) {
-      this.udsSocket.write(frame);
+      if (!isPriorityControl) {
+        if (!this.udsSocketWritable || this.udsBusinessInFlight >= UDS_BUSINESS_INFLIGHT_CAP) {
+          return ERR_BACKPRESSURE;
+        }
+        if (reqId !== undefined) {
+          this.udsBusinessReqIds.add(reqId);
+          this.udsBusinessInFlight = this.udsBusinessReqIds.size;
+        }
+      }
+      const ok = this.udsSocket.write(frame);
+      if (!ok) {
+        this.udsSocketWritable = false;
+      }
       return 0;
     }
     return Number(
@@ -883,7 +920,11 @@ export class PortClient {
   }
 
   private isPriorityControlSpec(spec: RawRequestSpec): boolean {
-    return spec.opcode === Opcode.OpRouteDecision || spec.opcode === Opcode.OpCancel;
+    return (
+      ((spec.hdrFlags ?? 0) & HDR_FLAG_TRANSPORT_CONTROL) !== 0 ||
+      spec.opcode === Opcode.OpRouteDecision ||
+      spec.opcode === Opcode.OpCancel
+    );
   }
 
   private trySubmitOrEnqueue(
@@ -908,14 +949,13 @@ export class PortClient {
       reject(new PlayweftWireError(WireStatus.Timeout, "operation timed out before submission"));
       return;
     }
-    const rc = this.submitRawFrame(frame);
+    const isPriority = this.isPriorityControlSpec(spec);
+    const rc = this.submitRawFrame(frame, isPriority, reqId);
     if (rc === 0) {
       return;
     }
     if (rc === ERR_BACKPRESSURE) {
-      const targetQueue = this.isPriorityControlSpec(spec)
-        ? this.controlBackpressureQueue
-        : this.backpressureQueue;
+      const targetQueue = isPriority ? this.controlBackpressureQueue : this.backpressureQueue;
       targetQueue.push({ reqId, spec, deadlineAtMs, uploadedChunkId, onRejected: reject });
       return;
     }
@@ -972,7 +1012,8 @@ export class PortClient {
         );
         continue;
       }
-      const rc = this.submitRawFrame(frame);
+      const isPriority = this.isPriorityControlSpec(head.spec);
+      const rc = this.submitRawFrame(frame, isPriority, head.reqId);
       if (rc === 0) {
         q.shift();
       } else if (rc === ERR_BACKPRESSURE) {
@@ -993,12 +1034,45 @@ export class PortClient {
     this.flushSingleQueue(this.backpressureQueue);
   }
 
+  private releaseUdsBusinessCredit(reqId: number): boolean {
+    if (this.udsBusinessReqIds.delete(reqId)) {
+      this.udsBusinessInFlight = this.udsBusinessReqIds.size;
+      return true;
+    }
+    return false;
+  }
+
+  private deliverSubscriptionEventNow(subId: number, targetSeq: number, payload: Uint8Array): void {
+    const listener = this.subs.get(subId);
+    if (!listener) return;
+    try {
+      listener(targetSeq, JSON.parse(textDecoder.decode(payload)));
+    } catch {
+      // ignore malformed event payload
+    }
+  }
+
+  private flushOrderedSubscriptionQueue(subId: number): void {
+    const q = this.subEventQueues.get(subId);
+    if (!q) return;
+    while (q.length > 0 && q[0]!.ready) {
+      const head = q.shift()!;
+      if (head.payload !== null) {
+        this.deliverSubscriptionEventNow(subId, head.targetSeq, head.payload);
+      }
+    }
+    if (q.length === 0) {
+      this.subEventQueues.delete(subId);
+    }
+  }
+
   private settlePendingResult(
     reqId: number,
     status: number,
     targetSeq: number,
     payload: Uint8Array,
   ) {
+    this.releaseUdsBusinessCredit(reqId);
     const waiter = this.pending.get(reqId);
     if (!waiter) return;
     this.pending.delete(reqId);
@@ -1049,13 +1123,45 @@ export class PortClient {
       }
 
       if (hdr.storageMode === StorageMode.LargeBlobRef) {
+        if (hdr.wireLen !== 16) {
+          if (hdr.frameKind === FrameKind.CommandResult) {
+            sawWriteCredit = this.releaseUdsBusinessCredit(hdr.reqId) || sawWriteCredit;
+            this.settlePendingResult(
+              hdr.reqId,
+              WireStatus.InputErr,
+              hdr.targetSeq,
+              encodeJsonPayload({ error: `Invalid LargeBlobRef wireLen ${hdr.wireLen}` }),
+            );
+          }
+          offset = bodyEnd;
+          continue;
+        }
+        const bref = decodeLargeBlobRef(this.udsRecvBuf, bodyStart);
         const refBytes = this.udsRecvBuf.slice(bodyStart, bodyStart + 16);
         const readReqId = this.allocateReqId();
+        let subQueueSlot: SubQueueSlot | undefined;
+        if (hdr.frameKind === FrameKind.SubscriptionEvent) {
+          subQueueSlot = { ready: false, targetSeq: hdr.targetSeq, payload: null };
+          let q = this.subEventQueues.get(hdr.reqId);
+          if (!q) {
+            q = [];
+            this.subEventQueues.set(hdr.reqId, q);
+          }
+          q.push(subQueueSlot);
+        } else if (hdr.frameKind === FrameKind.CommandResult) {
+          sawWriteCredit = this.releaseUdsBusinessCredit(hdr.reqId) || sawWriteCredit;
+        }
+        // Preserve the COMPLETE original envelope (`origFrameKind`, `origStatus`, `expectedLen`)
+        // so >64 KiB `AssertFail`/`ScriptException` NEVER becomes `WireStatus.Ok` (`P0-01`)!
         this.blobReaders.set(readReqId, {
+          origFrameKind: hdr.frameKind,
+          origStatus: hdr.status,
           origReqId: hdr.reqId,
-          targetSeq: hdr.targetSeq,
+          origTargetSeq: hdr.targetSeq,
+          expectedLen: bref.logicalLen,
           chunks: [],
           totalBytes: 0,
+          subQueueSlot,
         });
         const readFrame = encodeRequestFrame({
           hdrFlags: HDR_FLAG_TRANSPORT_CONTROL,
@@ -1065,7 +1171,7 @@ export class PortClient {
           timeoutMs: 30_000,
           payload: refBytes,
         });
-        this.submitRawFrame(readFrame);
+        this.submitRawFrame(readFrame, true);
         offset = bodyEnd;
         continue;
       }
@@ -1076,42 +1182,88 @@ export class PortClient {
         if (blobState) {
           if (hdr.status !== WireStatus.Ok) {
             this.blobReaders.delete(hdr.reqId);
-            this.settlePendingResult(blobState.origReqId, hdr.status, blobState.targetSeq, payload);
+            if (blobState.origFrameKind === FrameKind.SubscriptionEvent) {
+              if (blobState.subQueueSlot) {
+                blobState.subQueueSlot.ready = true;
+                blobState.subQueueSlot.payload = null;
+                this.flushOrderedSubscriptionQueue(blobState.origReqId);
+              }
+            } else {
+              this.settlePendingResult(
+                blobState.origReqId,
+                hdr.status,
+                blobState.origTargetSeq,
+                payload,
+              );
+            }
           } else {
             blobState.chunks.push(payload);
             blobState.totalBytes += payload.byteLength;
             if (hdr.targetSeq === 0) {
               this.blobReaders.delete(hdr.reqId);
-              let assembled: Uint8Array;
-              if (blobState.chunks.length === 1) {
-                assembled = blobState.chunks[0]!;
+              if (blobState.totalBytes !== blobState.expectedLen) {
+                if (blobState.origFrameKind === FrameKind.SubscriptionEvent) {
+                  if (blobState.subQueueSlot) {
+                    blobState.subQueueSlot.ready = true;
+                    blobState.subQueueSlot.payload = null;
+                    this.flushOrderedSubscriptionQueue(blobState.origReqId);
+                  }
+                } else {
+                  this.settlePendingResult(
+                    blobState.origReqId,
+                    WireStatus.InputErr,
+                    blobState.origTargetSeq,
+                    encodeJsonPayload({
+                      error: `LargeBlobRef length mismatch (expected ${blobState.expectedLen}, received ${blobState.totalBytes})`,
+                    }),
+                  );
+                }
               } else {
-                assembled = new Uint8Array(blobState.totalBytes);
-                let pos = 0;
-                for (const c of blobState.chunks) {
-                  assembled.set(c, pos);
-                  pos += c.byteLength;
+                let assembled: Uint8Array;
+                if (blobState.chunks.length === 1) {
+                  assembled = blobState.chunks[0]!;
+                } else {
+                  assembled = new Uint8Array(blobState.totalBytes);
+                  let pos = 0;
+                  for (const c of blobState.chunks) {
+                    assembled.set(c, pos);
+                    pos += c.byteLength;
+                  }
+                }
+                if (blobState.origFrameKind === FrameKind.SubscriptionEvent) {
+                  if (blobState.subQueueSlot) {
+                    blobState.subQueueSlot.payload = assembled;
+                    blobState.subQueueSlot.ready = true;
+                    this.flushOrderedSubscriptionQueue(blobState.origReqId);
+                  } else {
+                    this.deliverSubscriptionEventNow(
+                      blobState.origReqId,
+                      blobState.origTargetSeq,
+                      assembled,
+                    );
+                  }
+                } else {
+                  this.settlePendingResult(
+                    blobState.origReqId,
+                    blobState.origStatus,
+                    blobState.origTargetSeq,
+                    assembled,
+                  );
                 }
               }
-              this.settlePendingResult(
-                blobState.origReqId,
-                WireStatus.Ok,
-                blobState.targetSeq,
-                assembled,
-              );
             }
           }
         } else {
+          sawWriteCredit = this.releaseUdsBusinessCredit(hdr.reqId) || sawWriteCredit;
           this.settlePendingResult(hdr.reqId, hdr.status, hdr.targetSeq, payload);
         }
       } else if (hdr.frameKind === FrameKind.SubscriptionEvent) {
-        const listener = this.subs.get(hdr.reqId);
-        if (listener) {
-          try {
-            listener(hdr.targetSeq, JSON.parse(textDecoder.decode(payload)));
-          } catch {
-            // ignore malformed event payload
-          }
+        const q = this.subEventQueues.get(hdr.reqId);
+        if (q && q.length > 0) {
+          q.push({ ready: true, targetSeq: hdr.targetSeq, payload });
+          this.flushOrderedSubscriptionQueue(hdr.reqId);
+        } else {
+          this.deliverSubscriptionEventNow(hdr.reqId, hdr.targetSeq, payload);
         }
       }
       offset = bodyEnd;
@@ -1273,12 +1425,16 @@ export class PortClient {
       getNative().symbols.pw_port_close(this.engineId, this.portHandle);
     }
     this.blobReaders.clear();
+    this.subEventQueues.clear();
+    this.udsBusinessReqIds.clear();
+    this.udsBusinessInFlight = 0;
     const err = new Error("PlayweftPortClosedError: port closed");
     for (const waiter of this.pending.values()) {
       waiter.reject(err);
     }
     this.pending.clear();
     this.subs.clear();
+    this.controlBackpressureQueue.length = 0;
     this.backpressureQueue.length = 0;
     this.onClosedHook();
   }

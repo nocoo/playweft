@@ -222,14 +222,15 @@ async function runSampledCommand(
   let running = true;
   let nextDeadline = performance.now();
 
-  // Fixed 20ms (50Hz) deadline sampler (`docs/01` §3.1-3.2 & `P2-09`):
-  // includes `playweftd` + warm Chromium process tree whenever daemon mode is active!
-  const includeDaemon = extraEnv.PLAYWEFT_NO_DAEMON !== "1";
+  // Fixed 20ms (50Hz) deadline sampler (`docs/01` §3.1-3.2 & `P2-07`/`P2-09`):
+  // includes `playweftd` + warm Chromium process tree ONLY for daemon-mode candidate runs!
+  const daemonDirForSample =
+    extraEnv.PLAYWEFT_NO_DAEMON === "1" ? null : (extraEnv.PLAYWEFT_DAEMON_DIR ?? null);
   const sampler = (async () => {
     while (running) {
       const roots = [child.pid];
-      if (includeDaemon) {
-        const meta = readRunningDaemonMeta();
+      if (daemonDirForSample) {
+        const meta = readRunningDaemonMeta(daemonDirForSample);
         if (meta && meta.pid > 0) {
           roots.push(meta.pid);
         }
@@ -279,7 +280,8 @@ async function runTrack(
 
   if (pairedPwDir) {
     createBenchmarkSuite(pairedPwDir, "@playwright/test", baseUrl, workers);
-    const pwWarm = await runSampledCommand(["bunx", "playwright", "test"], pairedPwDir);
+    const pwEnv = { PLAYWEFT_NO_DAEMON: "1" };
+    const pwWarm = await runSampledCommand(["bunx", "playwright", "test"], pairedPwDir, pwEnv);
     if (pwWarm.code !== 0) {
       throw new Error(`Paired Playwright warmup failed:\n${pwWarm.out}\n${pwWarm.err}`);
     }
@@ -287,7 +289,7 @@ async function runTrack(
     const pwRsses: number[] = [];
     const pwRounds = Math.min(rounds, 5);
     for (let i = 1; i <= pwRounds; i++) {
-      const s = await runSampledCommand(["bunx", "playwright", "test"], pairedPwDir);
+      const s = await runSampledCommand(["bunx", "playwright", "test"], pairedPwDir, pwEnv);
       if (s.code !== 0 || s.sampleCount === 0) {
         throw new Error(`Paired Playwright baseline round ${i} failed:\n${s.out}\n${s.err}`);
       }
@@ -301,17 +303,37 @@ async function runTrack(
   }
 
   const benchDir = mkdtempSync(join(tmpdir(), `playweft-${track.id}-`));
+  const gateDaemonDir = mkdtempSync("/tmp/pw-gate-");
+  const candidateEnv: Record<string, string> = {
+    ...track.candidateEnv,
+    PLAYWEFT_DAEMON_DIR: gateDaemonDir,
+  };
+  const expectDaemon = candidateEnv.PLAYWEFT_NO_DAEMON !== "1";
   const summaryJsonPath = join(benchDir, ".playweft", "last-run.json");
   const requiredPeakLeases = Math.min(workers, track.minPeakLeases);
+  let expectedWarmDaemonPid: number | null = null;
   try {
     createBenchmarkSuite(benchDir, playweftEntry, baseUrl, workers);
     const warm = await runSampledCommand(
       ["bun", "--smol", cliEntry, "test"],
       benchDir,
-      track.candidateEnv,
+      candidateEnv,
     );
     if (warm.code !== 0) {
       throw new Error(`Playweft warmup failed:\n${warm.out}\n${warm.err}`);
+    }
+    if (expectDaemon && existsSync(summaryJsonPath)) {
+      const warmSummary = JSON.parse(readFileSync(summaryJsonPath, "utf8")) as {
+        actualTransport?: string;
+        daemonPid?: number | null;
+        daemonFallbackReason?: string | null;
+      };
+      if (warmSummary.actualTransport !== "daemon" || !warmSummary.daemonPid) {
+        throw new Error(
+          `${track.label} warmup fell back from daemon transport (${warmSummary.daemonFallbackReason ?? "unknown"})`,
+        );
+      }
+      expectedWarmDaemonPid = warmSummary.daemonPid;
     }
 
     const samples: RoundSample[] = [];
@@ -320,7 +342,7 @@ async function runTrack(
       const res = await runSampledCommand(
         ["bun", "--smol", cliEntry, "test"],
         benchDir,
-        track.candidateEnv,
+        candidateEnv,
       );
       if (res.code !== 0 || !res.out.includes("45 passed")) {
         throw new Error(
@@ -335,7 +357,26 @@ async function runTrack(
       }
       const runSummary = JSON.parse(readFileSync(summaryJsonPath, "utf8")) as {
         peakActiveLeases?: number;
+        actualTransport?: string;
+        daemonPid?: number | null;
+        daemonFallbackReason?: string | null;
       };
+      if (expectDaemon) {
+        if (runSummary.actualTransport !== "daemon" || !runSummary.daemonPid) {
+          throw new Error(
+            `${track.label} round ${r} did not execute on daemon (${runSummary.daemonFallbackReason ?? "unknown"})`,
+          );
+        }
+        if (expectedWarmDaemonPid !== null && runSummary.daemonPid !== expectedWarmDaemonPid) {
+          throw new Error(
+            `${track.label} round ${r} changed daemonPid from ${expectedWarmDaemonPid} to ${runSummary.daemonPid}`,
+          );
+        }
+      } else if (runSummary.actualTransport !== "ffi") {
+        throw new Error(
+          `${track.label} round ${r} expected FFI transport, got '${runSummary.actualTransport ?? "unknown"}'`,
+        );
+      }
       const peakActiveLeases = runSummary.peakActiveLeases ?? 0;
       if (peakActiveLeases < requiredPeakLeases) {
         throw new Error(
@@ -376,6 +417,14 @@ async function runTrack(
 
     return medScore <= 1.0 && passRate >= 0.8 && minObservedLeases >= requiredPeakLeases;
   } finally {
+    const stopChild = Bun.spawn(["bun", cliEntry, "daemon", "stop"], {
+      cwd: benchDir,
+      env: { ...process.env, PLAYWEFT_DAEMON_DIR: gateDaemonDir },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    await stopChild.exited.catch(() => {});
+    rmSync(gateDaemonDir, { recursive: true, force: true });
     rmSync(benchDir, { recursive: true, force: true });
   }
 }

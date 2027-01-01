@@ -289,7 +289,7 @@ describe("playweftd persistent warm daemon & UDS port transport", () => {
         if (nl === -1) return;
         const msg = JSON.parse(buf.slice(0, nl)) as Record<string, unknown>;
         buf = buf.slice(nl + 1);
-        if (msg.kind === "ping") {
+        if (msg.kind === "ping" || msg.kind === "status") {
           conn.end("not-json\n");
           return;
         }

@@ -1,13 +1,10 @@
 #!/usr/bin/env bun
-import { spawnSync } from "node:child_process";
-import { dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
-const dir = dirname(fileURLToPath(import.meta.url));
-const entry = resolve(dir, "src/cli-main.ts");
+const entryUrl = new URL("./src/cli-main.ts", import.meta.url);
 
 if (!("bun" in process.versions)) {
-  const res = spawnSync("bun", ["--smol", entry, ...process.argv.slice(2)], {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const res = spawnSync("bun", ["--smol", fileURLToPath(entryUrl), ...process.argv.slice(2)], {
     stdio: "inherit",
     env: process.env,
   });
@@ -18,5 +15,5 @@ if (!("bun" in process.versions)) {
   process.exit(res.status ?? 1);
 }
 
-const mod = await import(entry);
+const mod = await import(entryUrl.href);
 await mod.runCliMain();

@@ -1,4 +1,4 @@
-import type { PortClient } from "./ffi-client";
+import { PlayweftWireError, type PortClient } from "./ffi-client";
 import { matchesUrl, resolveWithBaseUrl } from "./glob";
 import {
   ElementHandle,
@@ -24,11 +24,16 @@ import {
   Route,
   type RouteHandler,
 } from "./network";
-import { Opcode } from "./protocol";
+import { Opcode, WireStatus } from "./protocol";
 import type { UrlMatcher, UseOptions, ViewportSize } from "./types";
 
 let nextGlobalSubId = 1;
 const MAX_CACHED_NETWORK_ENTRIES = 512;
+
+/** @internal */
+export function allocatePageSubId(): number {
+  return nextGlobalSubId++;
+}
 
 export class Clock {
   private readonly page: Page;
@@ -553,6 +558,8 @@ export class Page implements LocatorOwner {
   private readonly activeWaiters = new Set<ActiveWaiter>();
   private readonly pageRoutes: RegisteredRoute[] = [];
   private readonly activeRouteTasks = new Set<Promise<void>>();
+  private readonly urlWaiters = new Set<() => void>();
+  private subscriptionReady = false;
   private drainingRoutes = false;
   private readonly unhandledRouteErrors: Error[] = [];
   private routeEnabledOnBackend = false;
@@ -568,6 +575,8 @@ export class Page implements LocatorOwner {
     useOptions: UseOptions;
     defaultTimeoutMs: number;
     expectTimeoutMs: number;
+    preSubscribedSubId?: number;
+    earlyEvents?: Array<{ seq: number; rawEv: unknown }>;
   }) {
     this.port = init.port;
     this.ctx = init.context;
@@ -587,6 +596,28 @@ export class Page implements LocatorOwner {
     this.keyboard = new Keyboard(this);
     this.mouse = new Mouse(this);
     this.request = init.context.request;
+    if (init.preSubscribedSubId && init.preSubscribedSubId > 0) {
+      const subId = init.preSubscribedSubId;
+      this.subId = subId;
+      this.subscriptionReady = true;
+      this.subscriptionPromise = Promise.resolve();
+      this.port.registerSubscription(subId, (seq, rawEv) => {
+        if (seq > this.lastDrainedSeq) {
+          this.lastDrainedSeq = seq;
+        }
+        this.handleBackendEvent(rawEv as { seq: number; kind: string; data: Record<string, any> });
+      });
+      if (init.earlyEvents && init.earlyEvents.length > 0) {
+        for (const item of init.earlyEvents) {
+          if (item.seq > this.lastDrainedSeq) {
+            this.lastDrainedSeq = item.seq;
+          }
+          this.handleBackendEvent(
+            item.rawEv as { seq: number; kind: string; data: Record<string, any> },
+          );
+        }
+      }
+    }
   }
 
   mainFrame(): Frame {
@@ -689,7 +720,37 @@ export class Page implements LocatorOwner {
     return this._takeUnhandledRouteError();
   }
 
+  private notifyUrlWaiters(): void {
+    for (const fn of [...this.urlWaiters]) {
+      this.urlWaiters.delete(fn);
+      fn();
+    }
+  }
+
+  /** @internal */
+  _isEventSubscribed(): boolean {
+    return this.subscriptionReady && !this.closed;
+  }
+
+  /** @internal */
+  _waitForUrlChange(maxWaitMs: number): Promise<void> {
+    if (this.closed || maxWaitMs <= 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const wake = () => {
+        this.urlWaiters.delete(wake);
+        if (timer !== null) clearTimeout(timer);
+        resolve();
+      };
+      this.urlWaiters.add(wake);
+      timer = setTimeout(wake, Math.min(Math.max(1, Math.ceil(maxWaitMs)), 40));
+    });
+  }
+
   private rejectAllWaiters(err: Error): void {
+    this.notifyUrlWaiters();
     for (const w of [...this.activeWaiters]) {
       this.activeWaiters.delete(w);
       w.reject(err);
@@ -733,6 +794,7 @@ export class Page implements LocatorOwner {
         body: { subId, sinceSeq: this.lastDrainedSeq },
       })
       .then(() => {
+        this.subscriptionReady = true;
         this.port.drainOnce();
       })
       .catch((err) => {
@@ -766,6 +828,7 @@ export class Page implements LocatorOwner {
       case "framenavigated": {
         if (d.isMainFrame && typeof d.url === "string") {
           this.currentUrlValue = d.url;
+          this.notifyUrlWaiters();
         }
         this.emit("framenavigated", d);
         break;
@@ -874,7 +937,9 @@ export class Page implements LocatorOwner {
         }
         const combined = [...this.ctx._contextRoutes(), ...this.pageRoutes];
         const task = executeRouteChain(combined, route, this.baseURL, (err) => {
-          this.unhandledRouteErrors.push(err);
+          if (!this.closed) {
+            this.unhandledRouteErrors.push(err);
+          }
         }).finally(() => {
           this.activeRouteTasks.delete(task);
         });
@@ -1064,8 +1129,29 @@ export class Page implements LocatorOwner {
       timeout?: number;
     } = {},
   ): Promise<Response | null> {
-    const subPromise = this._startEventSubscription();
     const targetUrl = resolveWithBaseUrl(urlOrPath, this.baseURL);
+    if (this.subscriptionReady && !this.closed) {
+      const { value } = await this.port.requestJson<{
+        url?: string;
+        hasResponse?: boolean;
+        status?: number;
+        headers?: Record<string, string>;
+        networkId?: string | null;
+      }>({
+        opcode: Opcode.OpNav,
+        subcode: 1,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        timeoutMs: options.timeout ?? this.defaultNavigationTimeoutMs,
+        body: {
+          url: targetUrl,
+          waitUntil: options.waitUntil ?? "load",
+        },
+      });
+      this.port.drainOnce();
+      return this.materializeNavigationResponse(value);
+    }
+    const subPromise = this._startEventSubscription();
     const navPromise = this.port.requestJson<{
       url?: string;
       hasResponse?: boolean;
@@ -1126,6 +1212,7 @@ export class Page implements LocatorOwner {
     this.port.drainOnce();
     if (value && typeof value === "object" && value.url) {
       this.currentUrlValue = value.url;
+      this.notifyUrlWaiters();
     }
     return null;
   }
@@ -1141,6 +1228,7 @@ export class Page implements LocatorOwner {
     this.port.drainOnce();
     if (value && typeof value === "object" && value.url) {
       this.currentUrlValue = value.url;
+      this.notifyUrlWaiters();
     }
     return null;
   }
@@ -1454,10 +1542,11 @@ export class Page implements LocatorOwner {
       if (matchesUrl(this.currentUrlValue, url, this.baseURL)) {
         return;
       }
-      if (deadline !== null && performance.now() >= deadline) {
+      const rem = deadline !== null ? deadline - performance.now() : 40;
+      if (deadline !== null && rem <= 0) {
         throw new Error(`page.waitForURL timed out: current URL is '${this.currentUrlValue}'`);
       }
-      await Bun.sleep(15);
+      await this._waitForUrlChange(rem);
     }
   }
 
@@ -1537,7 +1626,8 @@ export class Page implements LocatorOwner {
         this.port.unregisterSubscription(this.subId);
       }
     }
-    // Always release the native lease idempotently even if browser-side close/crash already set `this.closed` (`R3-P1-02`)!
+    // Always release the native lease idempotently (`R3-P1-02`), propagating unexpected operational
+    // failures while tolerating already-closed browser/port teardown (`P1-01`).
     if (!this.leaseReleasePromise) {
       this.leaseReleasePromise = this.port
         .requestJson({
@@ -1546,7 +1636,16 @@ export class Page implements LocatorOwner {
           slotGen: this.slotGen,
         })
         .then(() => undefined)
-        .catch(() => undefined);
+        .catch((err) => {
+          if (err instanceof PlayweftWireError && err.status === WireStatus.TargetClosed) {
+            return undefined;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes("PlayweftPortClosedError") || msg.includes("TargetClosed")) {
+            return undefined;
+          }
+          throw err;
+        });
     }
     await this.leaseReleasePromise;
   }

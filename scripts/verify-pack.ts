@@ -26,7 +26,10 @@ async function main() {
   const daemonDir = mkdtempSync("/tmp/pw-pack-");
   const packOutDir = join(consumerDir, "packed");
   mkdirSync(packOutDir, { recursive: true });
-  const consumerEnv = { ...process.env, PLAYWEFT_DAEMON_DIR: daemonDir };
+  const consumerEnv: Record<string, string | undefined> = {
+    ...process.env,
+    PLAYWEFT_DAEMON_DIR: daemonDir,
+  };
 
   try {
     const packProc = Bun.spawn(["bun", "pm", "pack", "--destination", packOutDir], {
@@ -115,20 +118,61 @@ test("packed consumer browser smoke", async ({ page }) => {
     const runErr = await new Response(runProc.stderr).text();
     if (runCode !== 0 || !runOut.includes("1 passed")) {
       throw new Error(
-        `Packed consumer test execution failed (exit=${runCode}):\nSTDOUT:\n${runOut}\nSTDERR:\n${runErr}`,
+        `Packed consumer daemon test execution failed (exit=${runCode}):\nSTDOUT:\n${runOut}\nSTDERR:\n${runErr}`,
       );
     }
+    const summaryPath = join(consumerDir, ".playweft", "last-run.json");
+    if (process.platform !== "win32" && consumerEnv.PLAYWEFT_NO_DAEMON !== "1") {
+      const daemonSummary = JSON.parse(await Bun.file(summaryPath).text()) as {
+        actualTransport?: string;
+        daemonPid?: number | null;
+        daemonFallbackReason?: string;
+      };
+      if (daemonSummary.actualTransport !== "daemon" || !daemonSummary.daemonPid) {
+        throw new Error(
+          `Packed consumer expected daemon transport, got ${JSON.stringify(daemonSummary)}`,
+        );
+      }
+    }
 
-    const stopProc = Bun.spawn([cliBin, "daemon", "stop"], {
+    const ffiProc = Bun.spawn([cliBin, "test", "--no-daemon"], {
       cwd: consumerDir,
       env: consumerEnv,
       stdout: "pipe",
       stderr: "pipe",
     });
-    await stopProc.exited;
+    const ffiCode = await ffiProc.exited;
+    const ffiOut = await new Response(ffiProc.stdout).text();
+    const ffiErr = await new Response(ffiProc.stderr).text();
+    if (ffiCode !== 0 || !ffiOut.includes("1 passed")) {
+      throw new Error(
+        `Packed consumer --no-daemon test execution failed (exit=${ffiCode}):\nSTDOUT:\n${ffiOut}\nSTDERR:\n${ffiErr}`,
+      );
+    }
+    const ffiSummary = JSON.parse(await Bun.file(summaryPath).text()) as {
+      actualTransport?: string;
+      daemonPid?: number | null;
+    };
+    if (ffiSummary.actualTransport !== "ffi" || ffiSummary.daemonPid !== null) {
+      throw new Error(
+        `Packed consumer --no-daemon expected ffi transport, got ${JSON.stringify(ffiSummary)}`,
+      );
+    }
 
-    console.log(`✅ Verified packed tarball ${tgzName} in isolated consumer (${verOut})`);
+    console.log(
+      `✅ Verified packed tarball ${tgzName} in isolated consumer (${verOut}, daemon + ffi)`,
+    );
   } finally {
+    const cliBin = join(consumerDir, "node_modules/.bin/playwright");
+    if (existsSync(cliBin)) {
+      const stopProc = Bun.spawn([cliBin, "daemon", "stop"], {
+        cwd: consumerDir,
+        env: consumerEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      await stopProc.exited;
+    }
     rmSync(daemonDir, { recursive: true, force: true });
     rmSync(consumerDir, { recursive: true, force: true });
   }

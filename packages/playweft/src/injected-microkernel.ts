@@ -1,3 +1,5 @@
+import { EXPECTED_MICROKERNEL_SHA256 } from "./microkernel-hash";
+
 /**
  * Isolated-world DOM & ARIA microkernel (`__playweft_world__`, `docs/03` §3-4).
  *
@@ -8,13 +10,21 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
   if (globalThis.__pw) return true;
 
   const observedRoots = new WeakSet();
+  const domWakeListeners = new Set();
   let wakeScheduled = false;
+  let domMutationEpoch = 0;
+  let cachedDocShadowRoots = null;
+  let shadowCacheEpoch = -1;
 
   function triggerWake() {
+    domMutationEpoch += 1;
     if (wakeScheduled) return;
     wakeScheduled = true;
     queueMicrotask(() => {
       wakeScheduled = false;
+      for (const fn of [...domWakeListeners]) {
+        try { fn(); } catch {}
+      }
       try {
         if (typeof globalThis.__pw_wake === "function") {
           globalThis.__pw_wake("dom");
@@ -24,7 +34,8 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
   }
 
   function observeRoot(root) {
-    if (!root || observedRoots.has(root)) return;
+    // Strictly observe ONLY Document (9) and ShadowRoot (11) boundaries — never ordinary Elements!
+    if (!root || (root.nodeType !== 9 && root.nodeType !== 11) || observedRoots.has(root)) return;
     observedRoots.add(root);
     try {
       const mo = new MutationObserver(() => triggerWake());
@@ -45,15 +56,53 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     addEventListener("popstate", triggerWake, { passive: true });
     addEventListener("transitionend", triggerWake, { passive: true });
     addEventListener("animationend", triggerWake, { passive: true });
+    addEventListener("input", triggerWake, { passive: true });
+    addEventListener("change", triggerWake, { passive: true });
+    addEventListener("focusin", triggerWake, { passive: true });
+    addEventListener("focusout", triggerWake, { passive: true });
   }
 
   function normWs(s) {
     return String(s ?? "").replace(/\\s+/g, " ").trim();
   }
 
+  function findOpenShadowRootsIn(root) {
+    if (root === document && shadowCacheEpoch === domMutationEpoch && cachedDocShadowRoots !== null) {
+      return cachedDocShadowRoots;
+    }
+    const found = [];
+    function scanShadow(scope) {
+      if (!scope) return;
+      observeRoot(scope);
+      const walker = document.createTreeWalker(scope, 1);
+      let node = walker.nextNode();
+      while (node) {
+        if (node.shadowRoot) {
+          observeRoot(node.shadowRoot);
+          found.push(node.shadowRoot);
+          scanShadow(node.shadowRoot);
+        }
+        node = walker.nextNode();
+      }
+    }
+    if (root && root.nodeType === 1 && root.shadowRoot) {
+      observeRoot(root.shadowRoot);
+      found.push(root.shadowRoot);
+      scanShadow(root.shadowRoot);
+    }
+    scanShadow(root);
+    if (root === document) {
+      cachedDocShadowRoots = found;
+      shadowCacheEpoch = domMutationEpoch;
+    }
+    return found;
+  }
+
   function collectAllElements(root, out) {
     if (!root) return;
-    observeRoot(root);
+    if (root.nodeType === 9 || root.nodeType === 11) {
+      observeRoot(root);
+    }
     const children = root.children || root.childNodes;
     if (!children) return;
     for (let i = 0; i < children.length; i++) {
@@ -69,11 +118,34 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
   }
 
   function queryCssAll(roots, selector) {
+    if (roots.length === 1 && roots[0] === document) {
+      const shadowRoots = findOpenShadowRootsIn(document);
+      if (shadowRoots.length === 0) {
+        return Array.from(document.querySelectorAll(selector));
+      }
+      const seen = new Set();
+      const out = [];
+      const docList = document.querySelectorAll(selector);
+      for (let i = 0; i < docList.length; i++) {
+        seen.add(docList[i]);
+        out.push(docList[i]);
+      }
+      for (let s = 0; s < shadowRoots.length; s++) {
+        const sList = shadowRoots[s].querySelectorAll(selector);
+        for (let j = 0; j < sList.length; j++) {
+          if (!seen.has(sList[j])) {
+            seen.add(sList[j]);
+            out.push(sList[j]);
+          }
+        }
+      }
+      return out;
+    }
     const seen = new Set();
     const out = [];
-    function scan(root) {
-      if (!root) return;
-      observeRoot(root);
+    for (const root of roots) {
+      if (!root) continue;
+      if (root.nodeType === 9 || root.nodeType === 11) observeRoot(root);
       if (typeof root.querySelectorAll === "function") {
         const list = root.querySelectorAll(selector);
         for (let i = 0; i < list.length; i++) {
@@ -83,21 +155,17 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
           }
         }
       }
-      const all = [];
-      collectAllElements(root, all);
-      for (let i = 0; i < all.length; i++) {
-        if (all[i].shadowRoot) {
-          const sList = all[i].shadowRoot.querySelectorAll(selector);
-          for (let j = 0; j < sList.length; j++) {
-            if (!seen.has(sList[j])) {
-              seen.add(sList[j]);
-              out.push(sList[j]);
-            }
+      const shadowRoots = findOpenShadowRootsIn(root);
+      for (let s = 0; s < shadowRoots.length; s++) {
+        const sList = shadowRoots[s].querySelectorAll(selector);
+        for (let j = 0; j < sList.length; j++) {
+          if (!seen.has(sList[j])) {
+            seen.add(sList[j]);
+            out.push(sList[j]);
           }
         }
       }
     }
-    for (const r of roots) scan(r);
     return out;
   }
 
@@ -811,33 +879,38 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     }
 
-    // Documented two-frame geometric stability check (docs/03 section 4.1, R2-P2-08):
-    // Unconditionally samples bounding boxes across two consecutive requestAnimationFrame ticks
-    // (when !opts.force) so JS-driven movement and CSS animations are both caught!
+    // Two-frame + >=14ms real monotonic window geometric stability check (docs/03 section 4.1, R2-P2-08):
+    // Guarantees >=2 requestAnimationFrame callbacks AND >=14ms elapsed after rAF #1 so both
+    // CSS transitions and MDN (start === undefined) rAF animations are caught
+    // even when --disable-frame-rate-limit ticks rAF sub-millisecond on about:blank!
+    const rectMoved = (a, b) =>
+      Math.abs(a.left - b.left) > 0.5 ||
+      Math.abs(a.top - b.top) > 0.5 ||
+      Math.abs(a.width - b.width) > 0.5 ||
+      Math.abs(a.height - b.height) > 0.5;
     const r0 = el.getBoundingClientRect();
     if (!opts.force) {
       await new Promise((resolve) => requestAnimationFrame(resolve));
       if (!el.isConnected) {
         return { status: "retry", message: "element detached during stability check" };
       }
+      const tFirst = performance.now();
       const r1 = el.getBoundingClientRect();
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      if (!el.isConnected) {
-        return { status: "retry", message: "element detached during stability check" };
-      }
-      const r2 = el.getBoundingClientRect();
-      if (
-        Math.abs(r0.left - r1.left) > 0.5 ||
-        Math.abs(r0.top - r1.top) > 0.5 ||
-        Math.abs(r0.width - r1.width) > 0.5 ||
-        Math.abs(r0.height - r1.height) > 0.5 ||
-        Math.abs(r1.left - r2.left) > 0.5 ||
-        Math.abs(r1.top - r2.top) > 0.5 ||
-        Math.abs(r1.width - r2.width) > 0.5 ||
-        Math.abs(r1.height - r2.height) > 0.5
-      ) {
+      if (rectMoved(r0, r1)) {
         return { status: "retry", message: "element is still animating" };
       }
+      let rPrev = r1;
+      do {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        if (!el.isConnected) {
+          return { status: "retry", message: "element detached during stability check" };
+        }
+        const rCur = el.getBoundingClientRect();
+        if (rectMoved(r0, rCur) || rectMoved(r1, rCur) || rectMoved(rPrev, rCur)) {
+          return { status: "retry", message: "element is still animating" };
+        }
+        rPrev = rCur;
+      } while (performance.now() - tFirst < 14);
     }
     const r2 = el.getBoundingClientRect();
     if (r2.width <= 0 || r2.height <= 0) {
@@ -1094,6 +1167,55 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     return finalOk
       ? { status: "pass" }
       : { status: "retry", message: "Assertion " + (isNot ? "not." : "") + kind + " failed (" + detail + ")" };
+  }
+
+  function evalAssertionWait(steps, spec, maxWaitMs) {
+    const first = evalAssertion(steps, spec);
+    if (first.status === "pass" || first.status === "strict_violation" || !(maxWaitMs > 0)) {
+      return first;
+    }
+    const budgetMs = Math.min(Number(maxWaitMs) || 0, 180);
+    if (budgetMs <= 0) return first;
+    return new Promise((resolve) => {
+      let lastRes = first;
+      let settled = false;
+      let pollId = null;
+      let deadlineId = null;
+      const cleanup = () => {
+        domWakeListeners.delete(onSignal);
+        if (pollId !== null) clearInterval(pollId);
+        if (deadlineId !== null) clearTimeout(deadlineId);
+      };
+      const onSignal = () => {
+        if (settled) return;
+        try {
+          lastRes = evalAssertion(steps, spec);
+          if (lastRes.status === "pass" || lastRes.status === "strict_violation") {
+            settled = true;
+            cleanup();
+            resolve(lastRes);
+          }
+        } catch (err) {
+          settled = true;
+          cleanup();
+          throw err;
+        }
+      };
+      domWakeListeners.add(onSignal);
+      pollId = setInterval(onSignal, 16);
+      deadlineId = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          lastRes = evalAssertion(steps, spec);
+        } catch (err) {
+          resolve({ status: "retry", message: String(err) });
+          return;
+        }
+        resolve(lastRes);
+      }, budgetMs);
+    });
   }
 
   function parseScalarOrRegex(raw) {
@@ -1426,6 +1548,7 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
     prepareAction,
     verifyHitAtPoint,
     evalAssertion,
+    evalAssertionWait,
     isCheckedBySteps: (steps, expected) => {
       const els = evalSteps([document], steps);
       return els.length === 1 && isChecked(els[0]) === expected;
@@ -1468,3 +1591,13 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
 export const MICROKERNEL_SOURCE = RAW_MICROKERNEL_SOURCE.replace(/^[ \t]*\/\/.*$/gm, "")
   .replace(/\n[ \t]+/g, "\n")
   .trim();
+
+export const MICROKERNEL_SHA256 = new Bun.CryptoHasher("sha256")
+  .update(MICROKERNEL_SOURCE)
+  .digest("hex");
+
+if (MICROKERNEL_SHA256 !== EXPECTED_MICROKERNEL_SHA256) {
+  throw new Error(
+    `MICROKERNEL_SHA256 drift: expected ${EXPECTED_MICROKERNEL_SHA256}, computed ${MICROKERNEL_SHA256}`,
+  );
+}

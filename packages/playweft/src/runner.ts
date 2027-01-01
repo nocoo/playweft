@@ -14,6 +14,7 @@ import {
 } from "./ffi-client";
 import { globToRegExp } from "./glob";
 import { type LifecycleCheckpoint, TEARDOWN_TIMEOUT_MS, type WorkUnitMeta } from "./lane-exec";
+import { EXPECTED_MICROKERNEL_SHA256 } from "./microkernel-hash";
 import { type CollectedTest, collectTestsFromFile, type SuiteNode } from "./test-api";
 import type {
   PlaywrightProjectConfig,
@@ -60,6 +61,9 @@ export interface RunSummary {
   durationMs: number;
   peakActiveLeases?: number;
   daemonPid?: number | null;
+  requestedTransport?: "daemon" | "ffi";
+  actualTransport?: "daemon" | "ffi";
+  daemonFallbackReason?: string | null;
   failureFramesPath: string | null;
   failureYamlPath: string | null;
 }
@@ -91,9 +95,13 @@ function effectiveCaseTimeout(t: CollectedTest, projectTimeout: number): number 
 }
 
 class TerminableWorkerLane {
-  readonly engine: EngineController;
+  private engine: EngineController | null;
+  private readonly defaultTimeoutMs: number;
+  private readonly initProjectIdx: number;
+  private initSent = false;
   projectIdx: number | null;
   quarantined = false;
+  readonly loadedFiles = new Set<string>();
   private readonly registry: Set<TerminableWorkerLane>;
   private readonly worker: Worker;
   private portHandle = 0n;
@@ -114,12 +122,14 @@ class TerminableWorkerLane {
   private resolveExit!: () => void;
 
   constructor(
-    engine: EngineController,
+    engine: EngineController | null,
     defaultTimeoutMs: number,
     projectIdx: number,
     registry: Set<TerminableWorkerLane>,
   ) {
     this.engine = engine;
+    this.defaultTimeoutMs = defaultTimeoutMs;
+    this.initProjectIdx = projectIdx;
     this.projectIdx = projectIdx;
     this.registry = registry;
 
@@ -233,14 +243,25 @@ class TerminableWorkerLane {
 
     this.registry.add(this);
 
+    if (engine) {
+      this.attachEngine(engine);
+    }
+  }
+
+  attachEngine(engine: EngineController): void {
+    if (this.terminated || this.initSent) {
+      return;
+    }
+    this.engine = engine;
+    this.initSent = true;
     try {
       const initMsg: LaneRequest = {
         type: "init",
         engineId: engine.engineId.toString(),
         daemonSocketPath: engine.socketPath,
         daemonSessionToken: engine.sessionToken,
-        defaultTimeoutMs,
-        projectIdx,
+        defaultTimeoutMs: this.defaultTimeoutMs,
+        projectIdx: this.initProjectIdx,
       };
       this.worker.postMessage(initMsg);
     } catch (err) {
@@ -332,6 +353,7 @@ class TerminableWorkerLane {
     scopeError: string | null;
     diagnostics: Array<Record<string, unknown>>;
   }> {
+    this.loadedFiles.add(params.file);
     const reqId = this.nextReqId++;
     this.lifecycleByReq.set(reqId, {
       pendingAfterAllSuiteIds: [],
@@ -528,7 +550,7 @@ class TerminableWorkerLane {
     } catch {
       this.resolveExit();
     }
-    if (this.portHandle !== 0n) {
+    if (this.portHandle !== 0n && this.engine) {
       const ph = this.portHandle;
       this.portHandle = 0n;
       try {
@@ -974,33 +996,79 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
   let failureYamlPath: string | null = null;
   let shutdownTimeoutErr: Error | null = null;
 
+  const requestedTransport: "daemon" | "ffi" = shouldUseDaemon(Boolean(cli.noDaemon))
+    ? "daemon"
+    : "ffi";
+  let actualTransport: "daemon" | "ffi" = "ffi";
+  let daemonFallbackReason: string | null = null;
+
   try {
-    let prewarmLanesPromise: Promise<void> | null = null;
-    if (!cli.listOnly && primaryProjects.length > 0) {
+    // Discover primary spec files ONCE per project and overlap Engine/Daemon boot + Worker prewarm
+    // concurrently with spec module imports on the main thread!
+    const discoveredFilesByProj = new Map<PlaywrightProjectConfig, string[]>();
+    for (const proj of primaryProjects) {
+      discoveredFilesByProj.set(
+        proj,
+        discoverSpecFiles(
+          resolve(configDir, proj.testDir ?? config.testDir ?? "."),
+          cli.fileFilters,
+          cli.shard,
+          proj.testMatch ?? config.testMatch,
+          proj.testIgnore ?? config.testIgnore,
+        ),
+      );
+    }
+
+    // Pre-spawn Bun Worker threads SYNCHRONOUSLY before spec collection & UDS handshake so
+    // JSC isolate startup + worker-lane.ts compilation run concurrently on idle CPU cores!
+    const prewarmedLanes: TerminableWorkerLane[] = [];
+    if (
+      !cli.listOnly &&
+      primaryProjects.length === 1 &&
+      !primaryProjects[0]?.dependencies?.length
+    ) {
+      const p0 = primaryProjects[0]!;
+      const p0Files = discoveredFilesByProj.get(p0) ?? [];
+      const prewarmWorkers = Math.min(
+        prelimCaps.globalCap,
+        fullyParallel ? Math.max(p0Files.length, prelimCaps.globalCap) : p0Files.length,
+      );
+      for (let i = 0; i < prewarmWorkers; i++) {
+        prewarmedLanes.push(new TerminableWorkerLane(null, defaultTimeout, 0, allLanes));
+      }
+    }
+
+    const engineAndPrewarmPromise: Promise<void> = (async () => {
+      if (cli.listOnly || primaryProjects.length === 0) {
+        return;
+      }
       const loadMicrokernelSource = async () =>
         (await import("./injected-microkernel")).MICROKERNEL_SOURCE;
       const totalMemMb = Math.round(totalmem() / (1024 * 1024));
       const rendererLimit = Math.max(1, prelimCaps.globalCap);
       const warmTarget = Math.min(rendererLimit, 6);
-      if (shouldUseDaemon(Boolean(cli.noDaemon))) {
+      if (requestedTransport === "daemon") {
         try {
           const daemonClient = await DaemonEngineClient.connectOrStart({
             runId,
             rendererLimit,
             warmTarget,
             defaultTimeoutMs: defaultTimeout,
+            microkernelHash: EXPECTED_MICROKERNEL_SHA256,
             loadMicrokernelSource,
             globalWorkersCap: prelimCaps.globalCap,
             hasLocalServer: wsList.length > 0,
           });
           engine = daemonClient;
+          actualTransport = "daemon";
           daemonPid = daemonClient.daemonPid;
-        } catch {
-          // Fall back seamlessly to isolated in-process NativeEngine if UDS daemon cannot start.
+        } catch (err) {
+          daemonFallbackReason = err instanceof Error ? err.message : String(err);
           engine = null;
         }
       }
       if (!engine) {
+        actualTransport = "ffi";
         engine = new NativeEngine({
           renderer_limit: rendererLimit,
           warm_target: warmTarget,
@@ -1014,43 +1082,26 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
         });
       }
 
-      if (primaryProjects.length === 1 && !primaryProjects[0]?.dependencies?.length) {
-        const p0 = primaryProjects[0]!;
-        const p0Files = discoverSpecFiles(
-          resolve(configDir, p0.testDir ?? config.testDir ?? "."),
-          cli.fileFilters,
-          cli.shard,
-          p0.testMatch ?? config.testMatch,
-          p0.testIgnore ?? config.testIgnore,
-        );
-        const prewarmWorkers = Math.min(
-          prelimCaps.globalCap,
-          fullyParallel ? Math.max(p0Files.length, prelimCaps.globalCap) : p0Files.length,
-        );
-        if (prewarmWorkers > 0) {
-          const spawned = Array.from(
-            { length: prewarmWorkers },
-            () => new TerminableWorkerLane(engine!, defaultTimeout, 0, allLanes),
-          );
-          prewarmLanesPromise = Promise.all(
-            spawned.map(async (lane) => {
-              try {
-                await lane.waitReady();
-                if (!runCancelled && !lane.quarantined) {
-                  idleLanes.push(lane);
-                } else {
-                  lane.terminateHard();
-                }
-              } catch {
+      if (prewarmedLanes.length > 0) {
+        await Promise.all(
+          prewarmedLanes.map(async (lane) => {
+            try {
+              lane.attachEngine(engine!);
+              await lane.waitReady();
+              if (!runCancelled && !lane.quarantined) {
+                idleLanes.push(lane);
+              } else {
                 lane.terminateHard();
               }
-            }),
-          ).then(() => {});
-        }
+            } catch {
+              lane.terminateHard();
+            }
+          }),
+        );
       }
-    }
+    })();
 
-    // Step 1: Collect primary tests first under CLI file filters, `--grep`, and `--shard` (`R2-P1-11`).
+    // Step 1: Collect primary tests concurrently with Engine/Daemon warmup under CLI filters (`R2-P1-11`).
     const collectForProject = async (
       pIdx: number,
       proj: PlaywrightProjectConfig,
@@ -1060,14 +1111,22 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       listed: Array<{ project: string; file: string; titlePath: string[] }>;
       hasOnly: boolean;
     }> => {
-      const testDir = resolve(configDir, proj.testDir ?? config.testDir ?? ".");
-      const files = discoverSpecFiles(
-        testDir,
-        exemptFromPrimaryFilters ? [] : cli.fileFilters,
-        exemptFromPrimaryFilters ? undefined : cli.shard,
-        proj.testMatch ?? config.testMatch,
-        proj.testIgnore ?? config.testIgnore,
-      );
+      const files = !exemptFromPrimaryFilters
+        ? (discoveredFilesByProj.get(proj) ??
+          discoverSpecFiles(
+            resolve(configDir, proj.testDir ?? config.testDir ?? "."),
+            cli.fileFilters,
+            cli.shard,
+            proj.testMatch ?? config.testMatch,
+            proj.testIgnore ?? config.testIgnore,
+          ))
+        : discoverSpecFiles(
+            resolve(configDir, proj.testDir ?? config.testDir ?? "."),
+            [],
+            undefined,
+            proj.testMatch ?? config.testMatch,
+            proj.testIgnore ?? config.testIgnore,
+          );
       const mergedUse: UseOptions = { ...(config.use ?? {}), ...(proj.use ?? {}) };
       const retries =
         cli.retries ?? proj.retries ?? (config.retries === "smart" ? 2 : (config.retries ?? 0));
@@ -1108,9 +1167,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     for (const proj of primaryProjects) {
       primaryCollectedByProj.set(proj, await collectForProject(0, proj, false));
     }
-    if (prewarmLanesPromise) {
-      await prewarmLanesPromise;
-    }
+    await engineAndPrewarmPromise;
 
     // Step 2: Expand transitive dependency projects ONLY for primary projects that actually matched >=1 test (`R2-P1-11`).
     const matchedPrimaryProjs = new Set<PlaywrightProjectConfig>();
@@ -1195,7 +1252,9 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       unitsByProject.set(pIdx, col.units);
     }
     primaryCollectedByProj.clear();
-    Bun.gc(true);
+    if (actualTransport === "ffi") {
+      Bun.gc(true);
+    }
 
     if (sawOnly) {
       if (cli.forbidOnly || config.forbidOnly || process.env.CI) {
@@ -1291,7 +1350,18 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       return lane;
     };
 
-    const acquireLaneForProject = async (projectIdx: number): Promise<TerminableWorkerLane> => {
+    const acquireLaneForProject = async (
+      projectIdx: number,
+      preferredFile?: string,
+    ): Promise<TerminableWorkerLane> => {
+      if (preferredFile) {
+        const affineIdx = idleLanes.findIndex(
+          (l) => !l.quarantined && l.projectIdx === projectIdx && l.loadedFiles.has(preferredFile),
+        );
+        if (affineIdx !== -1) {
+          return idleLanes.splice(affineIdx, 1)[0]!;
+        }
+      }
       const matchingIdx = idleLanes.findIndex((l) => !l.quarantined && l.projectIdx === projectIdx);
       if (matchingIdx !== -1) {
         return idleLanes.splice(matchingIdx, 1)[0]!;
@@ -1326,7 +1396,12 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       }
       if (waveUnits.length === 0) continue;
 
+      // Dispatch multi-test serial groups before single-test units while preserving per-file
+      // locality so worker lanes reuse cached spec modules without redundant re-imports.
       const pendingUnits = [...waveUnits];
+      if (globalCap > 1 && pendingUnits.some((u) => u.tests.length > 1)) {
+        pendingUnits.sort((a, b) => b.tests.length - a.tests.length);
+      }
       let activeTotal = 0;
       const activeByProjectIdx = new Map<number, number>();
       const heldLocks = new Set<string>();
@@ -1425,7 +1500,7 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
                   if (runCancelled) throw new RunCancelledError();
                   // Slot/lane acquisition is strictly INSIDE `try/finally` (`R3-P1-06`) so any
                   // prior teardown error or port init failure settles wave accounting cleanly!
-                  lane = await acquireLaneForProject(cand.projectIdx);
+                  lane = await acquireLaneForProject(cand.projectIdx, cand.tests[0]?.file);
                   const replaceQuarantinedLane = async (): Promise<TerminableWorkerLane> => {
                     lane?.terminateHard();
                     if (runCancelled) throw new RunCancelledError();
@@ -1544,6 +1619,9 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     durationMs,
     peakActiveLeases,
     daemonPid,
+    requestedTransport,
+    actualTransport,
+    daemonFallbackReason,
     failureFramesPath,
     failureYamlPath,
   };
@@ -1966,6 +2044,9 @@ async function executeWorkUnitInLanes(
           scopeFinishedInline = true;
           inlineScopeError = res.scopeError;
           scopePendingAfterAllSuiteIds.length = 0;
+          for (const sid of res.pendingAfterAllSuiteIds) {
+            scopePendingAfterAllSuiteIds.push(sid);
+          }
         }
         if (res.indeterminateHook) {
           outcome = "failed";
@@ -1976,9 +2057,11 @@ async function executeWorkUnitInLanes(
             formatIndeterminateMsg(res.indeterminateHook, "timed out inside poisoned Worker"),
           );
         }
-        for (const sid of res.pendingAfterAllSuiteIds) {
-          if (!scopePendingAfterAllSuiteIds.includes(sid)) {
-            scopePendingAfterAllSuiteIds.push(sid);
+        if (!res.scopeFinished) {
+          for (const sid of res.pendingAfterAllSuiteIds) {
+            if (!scopePendingAfterAllSuiteIds.includes(sid)) {
+              scopePendingAfterAllSuiteIds.push(sid);
+            }
           }
         }
       } catch (err) {
@@ -1989,9 +2072,18 @@ async function executeWorkUnitInLanes(
         outcome = "failed";
         const lc = (err as Error & { lifecycle?: LifecycleCheckpoint }).lifecycle;
         if (lc) {
-          for (const sid of lc.pendingAfterAllSuiteIds) {
-            if (!scopePendingAfterAllSuiteIds.includes(sid)) {
+          if (lc.indeterminateHook?.startsWith("afterAll:")) {
+            // Fused `afterAll` already popped started suites from `lc.pendingAfterAllSuiteIds` (`P1-09`)!
+            scopeFinishedInline = true;
+            scopePendingAfterAllSuiteIds.length = 0;
+            for (const sid of lc.pendingAfterAllSuiteIds) {
               scopePendingAfterAllSuiteIds.push(sid);
+            }
+          } else {
+            for (const sid of lc.pendingAfterAllSuiteIds) {
+              if (!scopePendingAfterAllSuiteIds.includes(sid)) {
+                scopePendingAfterAllSuiteIds.push(sid);
+              }
             }
           }
           if (lc.indeterminateHook) {

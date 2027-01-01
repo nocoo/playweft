@@ -2,7 +2,8 @@ import { relative } from "node:path";
 import { setDefaultExpectTimeout, withSoftErrorCollector } from "./expect";
 import { type PortClient, redactSensitiveNative } from "./ffi-client";
 import { APIRequestContext } from "./network";
-import { BrowserContext, Page } from "./page";
+import { resolveEffectiveTimezoneId } from "./daemon-client";
+import { allocatePageSubId, BrowserContext, Page } from "./page";
 import { Opcode } from "./protocol";
 import {
   type CollectedTest,
@@ -138,6 +139,7 @@ export async function runSuiteAfterAllHooks(
   suites: SuiteNode[],
   projectName: string,
   timeout: number,
+  onCheckpoint?: (remainingSuiteIds: number[], indeterminateHook: string | null) => void,
 ): Promise<unknown | null> {
   let firstErr: unknown | null = null;
   const dummyInfo: TestInfo = {
@@ -151,17 +153,39 @@ export async function runSuiteAfterAllHooks(
       dummyInfo.timeout = ms;
     },
   };
-  for (const s of [...suites].reverse()) {
-    for (const hook of s.afterAll) {
+  const orderedSuites = [...suites].reverse().filter((s) => s.afterAll.length > 0);
+  const remainingSuiteIds = orderedSuites.map((s) => s.suiteId);
+  for (const s of orderedSuites) {
+    // Remove `s.suiteId` from unstarted `remainingSuiteIds` BEFORE invoking its hooks (`P1-09`)
+    // so coordinator interruption recovery never replays an already-started suite's `afterAll`!
+    const sIdx = remainingSuiteIds.indexOf(s.suiteId);
+    if (sIdx !== -1) {
+      remainingSuiteIds.splice(sIdx, 1);
+    }
+    for (let j = 0; j < s.afterAll.length; j++) {
+      const hook = s.afterAll[j]!;
+      const hookId = `afterAll:${s.suiteId}:${j}`;
+      onCheckpoint?.([...remainingSuiteIds], hookId);
+      let settled = false;
+      const hookPromise = Promise.resolve().then(() => hook({}, dummyInfo));
+      void hookPromise.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
       try {
-        await withBoundedTeardown(
-          Promise.resolve(hook({}, dummyInfo)),
-          TEARDOWN_TIMEOUT_MS,
-          "afterAll hook",
-        );
+        await withBoundedTeardown(hookPromise, TEARDOWN_TIMEOUT_MS, "afterAll hook");
       } catch (err) {
         if (firstErr === null) firstErr = err;
+        if (!settled) {
+          onCheckpoint?.([...remainingSuiteIds], hookId);
+          return firstErr;
+        }
       }
+      onCheckpoint?.([...remainingSuiteIds], null);
     }
   }
   return firstErr;
@@ -284,47 +308,53 @@ export async function executeSingleCaseInLane(
     context: null,
   };
 
-  const resolveEnvTimezoneId = (): string | null => {
-    const raw = process.env.TZ?.trim().replace(/^:/, "");
-    if (!raw) return null;
-    try {
-      Intl.DateTimeFormat(undefined, { timeZone: raw });
-      return raw;
-    } catch {
-      return null;
-    }
-  };
-
   // Every test attempt leases an exclusive isolated `BrowserContext` (`P0-01`).
   const ensureContextAndPage = async (): Promise<{ context: BrowserContext; page: Page }> => {
     if (holder.context && holder.page) {
       return { context: holder.context, page: holder.page };
     }
-    const effectiveTimezoneId = mergedUse.timezoneId ?? resolveEnvTimezoneId();
-    const { value: lease } = await port.requestJson<{
+    const effectiveTimezoneId = mergedUse.timezoneId ?? resolveEffectiveTimezoneId();
+    const preSubId = allocatePageSubId();
+    const earlyEvents: Array<{ seq: number; rawEv: unknown }> = [];
+    port.registerSubscription(preSubId, (seq, rawEv) => {
+      earlyEvents.push({ seq, rawEv });
+    });
+    let lease: {
       slotId: number;
       slotGen: number;
       pageId: number;
       browserContextId: string;
       eventSeq: number;
-    }>({
-      opcode: Opcode.OpCtxLease,
-      timeoutMs: testInfo.timeout,
-      body: {
-        viewport_width: mergedUse.viewport === null ? 1280 : (mergedUse.viewport?.width ?? 1280),
-        viewport_height: mergedUse.viewport === null ? 720 : (mergedUse.viewport?.height ?? 720),
-        device_scale_factor: mergedUse.deviceScaleFactor ?? 1,
-        is_mobile: Boolean(mergedUse.isMobile),
-        has_touch: Boolean(mergedUse.hasTouch),
-        user_agent: mergedUse.userAgent ?? null,
-        timezone_id: effectiveTimezoneId,
-        offline: Boolean(mergedUse.offline),
-        extra_http_headers: mergedUse.extraHTTPHeaders ?? null,
-        http_credentials: mergedUse.httpCredentials
-          ? [mergedUse.httpCredentials.username, mergedUse.httpCredentials.password]
-          : null,
-      },
-    });
+      subscribed?: boolean;
+    };
+    try {
+      ({ value: lease } = await port.requestJson<typeof lease>({
+        opcode: Opcode.OpCtxLease,
+        timeoutMs: testInfo.timeout,
+        body: {
+          auto_subscribe_sub_id: preSubId,
+          viewport_width: mergedUse.viewport === null ? 1280 : (mergedUse.viewport?.width ?? 1280),
+          viewport_height: mergedUse.viewport === null ? 720 : (mergedUse.viewport?.height ?? 720),
+          device_scale_factor: mergedUse.deviceScaleFactor ?? 1,
+          is_mobile: Boolean(mergedUse.isMobile),
+          has_touch: Boolean(mergedUse.hasTouch),
+          user_agent: mergedUse.userAgent ?? null,
+          timezone_id: effectiveTimezoneId,
+          color_scheme: mergedUse.colorScheme ?? null,
+          offline: Boolean(mergedUse.offline),
+          extra_http_headers: mergedUse.extraHTTPHeaders ?? null,
+          http_credentials: mergedUse.httpCredentials
+            ? [mergedUse.httpCredentials.username, mergedUse.httpCredentials.password]
+            : null,
+        },
+      }));
+    } catch (err) {
+      port.unregisterSubscription(preSubId);
+      throw err;
+    }
+    if (!lease.subscribed) {
+      port.unregisterSubscription(preSubId);
+    }
 
     const ctx = new BrowserContext(
       port,
@@ -342,6 +372,7 @@ export async function executeSingleCaseInLane(
       useOptions: mergedUse,
       defaultTimeoutMs: testInfo.timeout,
       expectTimeoutMs: expectTimeout,
+      ...(lease.subscribed ? { preSubscribedSubId: preSubId, earlyEvents } : {}),
     });
     ctx._attachPrimaryPage(page);
     holder.context = ctx;
