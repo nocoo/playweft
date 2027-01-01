@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   computeMicrokernelSha256,
   DaemonEngineClient,
+  PLAYWEFT_DAEMON_VERSION,
   queryDaemonStatus,
   resolveEffectiveTimezoneId,
   stopRunningDaemon,
@@ -1002,7 +1003,7 @@ describe("Playweft adversarial accuracy, sensitivity, and strict isolation gates
           raw.write(
             `${JSON.stringify({
               kind: "control_init",
-              version: "0.1.0",
+              version: PLAYWEFT_DAEMON_VERSION,
               abi_version: 1,
               renderer_limit: 1,
               warm_target: 1,

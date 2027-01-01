@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import pkgJson from "../package.json";
 import { parseCliArgs, PLAYWEFT_VERSION } from "../src/cli-main.ts";
 import { scanDirectoryCompat, scanSourceForSafariEdgeIssues } from "../src/compat-guard.ts";
+import { PLAYWEFT_DAEMON_VERSION } from "../src/daemon-client.ts";
 import { globToRegExp, matchesUrl, resolveWithBaseUrl } from "../src/glob.ts";
+import { PLAYWEFT_VERSION as INDEX_PLAYWEFT_VERSION } from "../src/index.ts";
 import {
   decodeCompletionHeader,
   decodeLargeBlobRef,
@@ -145,7 +148,10 @@ describe("Safari / Edge shift-left static guard", () => {
   });
 
   test("parses CLI arguments across test, check-compat, version, help, and shard flags", () => {
-    expect(PLAYWEFT_VERSION).toBe("0.1.0");
+    expect(PLAYWEFT_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(PLAYWEFT_VERSION).toBe(pkgJson.version);
+    expect(INDEX_PLAYWEFT_VERSION).toBe(pkgJson.version);
+    expect(PLAYWEFT_DAEMON_VERSION).toBe(pkgJson.version);
     expect(parseCliArgs(["--version"]).command).toBe("version");
     expect(parseCliArgs(["-h"]).command).toBe("help");
     expect(parseCliArgs(["check-compat", "src"]).compatDir).toBe("src");
