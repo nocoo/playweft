@@ -104,7 +104,6 @@ dependencies = [
  "bytes",
  "libc",
  "parking_lot",
- "playweft-protocol",
  "serde",
  "serde_json",
  "tokio",
@@ -146,7 +145,6 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "serde",
- "serde_json",
 ]
 
 [[package]]

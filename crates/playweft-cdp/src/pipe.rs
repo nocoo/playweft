@@ -92,6 +92,7 @@ fn scan_headless_shell_in_dir(cache_dir: &Path) -> Option<PathBuf> {
         "chrome-headless-shell-mac-arm64/chrome-headless-shell",
         "chrome-headless-shell-mac-x64/chrome-headless-shell",
         "chrome-headless-shell-linux64/chrome-headless-shell",
+        "chrome-headless-shell-linux-arm64/chrome-headless-shell",
         "chrome-linux/headless_shell",
         "chrome-mac/headless_shell",
     ];
@@ -163,7 +164,7 @@ pub fn resolve_headless_shell_binary() -> Result<PathBuf, CdpError> {
     }
 
     let status = Command::new("bunx")
-        .args(["playwright@1.56.1", "install", "chromium-headless-shell"])
+        .args(["playwright@1.66.1", "install", "chromium-headless-shell"])
         .env("PLAYWRIGHT_BROWSERS_PATH", &cache_dir)
         .status();
     let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };

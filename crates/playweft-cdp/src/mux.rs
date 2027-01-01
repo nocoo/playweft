@@ -1815,11 +1815,18 @@ impl CdpBrowserMux {
         allow_recycle: bool,
     ) -> (bool, u32, Vec<String>, Vec<String>, HashSet<String>) {
         if self.active_permits.lock().contains_key(browser_context_id) {
-            let _ =
-                self.current_active_leases
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                        Some(v.saturating_sub(1))
-                    });
+            let mut cur = self.current_active_leases.load(Ordering::Acquire);
+            while cur > 0 {
+                match self.current_active_leases.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
         }
         let page_ids = {
             self.context_to_pages
