@@ -4,17 +4,18 @@
 
 ## 这是什么
 
-`playweft`（`@nocoo/playweft`）是一个兼容 `@playwright/test` 主流 Chromium 用例的端到端浏览器测试框架。它通过单进程 `chromium_headless_shell` 的 `--remote-debugging-pipe`（FD3/FD4）在 Rust 2024 内核中多路复用隔离的 `BrowserContext`，并配合驻留热浏览器守护进程 `playweftd` 与多 Bun `Worker` 并行车道执行 `.spec.ts` 用例。
+`playweft`（`@nocoo/playweft`）是一个零第三方运行时 JS 依赖、兼容 `@playwright/test` 主流 Chromium 用例的端到端浏览器测试框架。它通过单进程 `chromium_headless_shell` 的 `--remote-debugging-pipe`（FD3/FD4）在 Rust 2024 内核中多路复用隔离的 `BrowserContext`，并配合驻留热浏览器守护进程 `playweftd` 与默认进程内异步车道（`--isolate-workers` 可选隔离 Worker，`{ lock }` 自动隔离）执行 `.spec.ts` / `.test.ts` 用例。
 
-项目面向现代 Web 应用与 AI 辅助编码闭环：测试代码无需改写即可直接运行，同时明确限定仅把 Chrome（`chromium_headless_shell`）作为唯一浏览器运行时目标；Safari 与 Edge 兼容性问题改由静态扫描命令 `playweft check-compat` 左移发现，不以运行时降速换取跨内核兼容。
+项目面向现代 Web 应用与 AI 辅助编码闭环：测试代码无需改写即可直接运行，同时明确限定仅把 Chrome（`chromium_headless_shell`）作为唯一浏览器运行时目标；Safari 与 Edge 兼容性问题改由静态扫描命令 `playweft check-compat` 左移发现，并提供 5 套职责正交的 Agent Skills 帮助用户项目消除 `dev server`、重复导航与串行瓶颈。
 
 ## 功能
 
-- **零改 `.spec.ts` 切换**：覆盖 `test`、`expect`、`Page`、`Frame`、`Locator`、`BrowserContext`、`Clock`、`Route`、`APIRequestContext`、`Keyboard`、`Mouse` 与 `devices` 等 188 个核心公开符号，并通过 269 条上游 Playwright 官方一致性测试校验。
-- **单浏览器 CDP 多路复用与热守护进程**：`playweftd` 通过用户私有 UDS 管理常驻热 `chromium_headless_shell`、SHA-256 微内核指纹校验、CSPRNG 会话令牌、连接级 `RunLease` 自动回收与流水线化 Context 复用；实测同分母基准 Track B1 达 `5.04x`、Track B2 达 `5.89x`、45 用例真实 Next.js 套件达 `7.27x`，峰值内存降至约 `25%`。
-- **双极端硬件自适应调度**：基于非负饱和内存与文件描述符预算以及四态 AIMD 闭环控制器，在 4 核受限 CI 容器与多核本地工作站之间自动调节并发水位，避免超售抖动。
-- **隔离世界 DOM 微内核与真浏览器语义**：选择器解析运行在独立 CDP Isolated World 中以规避页面原型污染，而 `Locator.evaluate` 桥接回主世界执行，保留真实 Blink 布局、命中检测与逐事件输入序列。
-- **零噪音 AI 诊断与跨端静态守卫**：全绿运行录制器磁盘写入为 `0 B`；失败时输出严格 `<= 2,048 B`（UTF-8）且隔离不可信页面证据的结构化 JSONL/YAML 诊断帧，并提供 `playweft check-compat` 扫描 Safari/Edge 常见陷阱。
+- **零改 `.spec.ts` 切换与零运行时 JS 依赖**：覆盖 `test`、`expect`、`Page`、`Frame`、`Locator`、`BrowserContext`、`Clock`（`install`/`pauseAt`/`fastForward`/`runFor`/`resume`）、`Route`、`APIRequestContext`、`Keyboard`、`Mouse` 与 `devices` 等核心公开符号，内置完整 Mozilla PSL（11,397 条规则、按需解压），零第三方 npm 运行时依赖；通过 269 条上游 Playwright 官方一致性测试与真实 45 用例 Next.js 项目（`pew` 45/45）验证。
+- **单浏览器 CDP 多路复用与热守护进程**：`playweftd` 通过用户私有 UDS 管理常驻热 `chromium_headless_shell`、SHA-256 微内核指纹校验、CSPRNG 会话令牌、连接级 `RunLease` 自动回收与流水线化 `target_swap` Context 复用；在 45 用例同分母隔离浏览器基准（`N=20`）中：`w=1` 达 `544.3 ms`（`6.17x` vs PW `w=2`）且峰值内存仅 `263.4 MB`（`23.1%`），`w=2` 达 `357.8 ms`（`9.39x`，最佳 `10.01x`），`w=4` 达 `267.0 ms`（`12.58x`），`w=6` 达 `254.4 ms`（`7.31x` vs PW `w=6`、`13.20x` vs PW `w=2`，内存 `28.6%`）。
+- **双极端硬件自适应调度**：基于非负饱和内存与文件描述符预算以及四态 `R_ttfb` AIMD 闭环控制器，支持 `workers: "adaptive"`（CLI `--workers=adaptive` 可覆盖固定配置），在受限 CI 容器与多核本地工作站之间自动调节并发水位。
+- **隔离世界 DOM 微内核与真浏览器语义**：选择器解析运行在独立 CDP Isolated World 中以规避页面原型污染，`Locator.evaluate` 桥接回主世界执行，保留真实 Blink 布局、命中检测、兄弟动画两帧稳定性校验与逐事件输入序列。
+- **AI-Native 零噪音诊断与左移守卫**：`--reporter=ai` / `--reporter=jsonl` 在全绿运行时录制器磁盘写入为 `0 B`；失败时输出严格 `<= 2,048 B`（UTF-8）且包含因果事件链（`dt_ms <= 0`）、受控词表 `heuristic_hint` 与 `test.step()` 定位的结构化诊断帧；内置 `playweft audit` 套件反模式与路由缺口分析、`playweft check-compat`（8 条 Safari/Edge 规则）、`webServer.staticDir` 零子进程静态服务、`use: { strictReadiness }` 与 `describe.configure({ lock })`。
+- **5 套正交用户项目 Agent Skills**：仓库根目录 `skills/` 提供覆盖迁移、存量重构、覆盖率架构、预构建服务端接线与跨端静态守卫的 5 套专业 Skill，帮助 AI 编码助手在消费项目中实现覆盖率与速度双赢。
 - **Node 入口透明重入**：`cli.js` 在被 `node` 调用时自动重入 `bun`，兼容硬编码 `node node_modules/@playwright/test/cli.js` 的既有脚本。
 
 ## 使用
@@ -51,16 +52,27 @@ test("renders interactive counter", async ({ page }) => {
 常用 CLI 命令：
 
 ```bash
-# 运行测试套件（支持 --config、--workers、--grep、--shard、--retries、--list 等参数）
-bunx playwright test
+# 运行测试套件（支持 --config、--workers=adaptive、--reporter=ai、--isolate-workers、--grep、--shard、--list 等）
+bunx playwright test --reporter=ai
 
-# 静态扫描源码中的 Safari / Edge 兼容性隐患
-bunx playweft check-compat src
+# 扫描既有测试套件的速度反模式与路由覆盖缺口
+bunx playweft audit . --json
+
+# 静态扫描源码中的 Safari / Edge 兼容性隐患（支持 .ts/.tsx/.js/.jsx/.css/.vue/.svelte/.astro）
+bunx playweft check-compat src --json
 
 # 查看或停止本机常驻热浏览器守护进程 playweftd
 bunx playweft daemon status
 bunx playweft daemon stop
 ```
+
+用户项目 Agent Skills（位于 `skills/`）：
+
+- [playweft-migrate](skills/playweft-migrate/SKILL.md)：零改依赖切换、Chromium 逐用例对账基线与 `--reporter=ai` 诊断排障。
+- [playweft-refactor-orthogonal](skills/playweft-refactor-orthogonal/SKILL.md)：存量套件去重、失败边界拆分、自动重试断言、`{ lock }` 与 `page.clock` 重构。
+- [playweft-coverage-architect](skills/playweft-coverage-architect/SKILL.md)：从零启动或扩充覆盖率、风险分层路由（Tier 1 单元 / Tier 2 `{ request }` / Tier 3 `{ page }`）与 `strictReadiness`。
+- [playweft-prebuilt-wiring](skills/playweft-prebuilt-wiring/SKILL.md)：`webServer.staticDir` 零子进程静态服务与预构建 SSR/Standalone 服务端接线。
+- [playweft-safari-edge-guard](skills/playweft-safari-edge-guard/SKILL.md)：8 条 Safari/Edge 静态兼容性守卫规则、保语义修复与 CI 门禁。
 
 ## 开发
 
@@ -88,6 +100,7 @@ bun run release -- --dry-run
 - `PLAYWRIGHT_BROWSERS_PATH`：自定义 `chromium_headless_shell` 缓存目录。
 - `PLAYWEFT_CHROMIUM_EXECUTABLE`：显式指定 `chromium_headless_shell` 可执行文件路径。
 - `PLAYWEFT_NO_DAEMON=1`：跳过 `playweftd` UDS 守护进程，强制使用进程内 FFI 直连模式。
+- `PLAYWEFT_ISOLATE_WORKERS=1`：强制所有非锁用例使用独立 Bun `Worker` 线程隔离执行。
 - `PLAYWEFT_DAEMON_DIR`：自定义 `playweftd` 套接字与锁文件目录（须为当前用户私有 `0700` 目录）。
 
 ## 测试
@@ -113,8 +126,8 @@ bun run bench:b1
 
 ## 技术栈
 
-- **Rust 2024（MSRV 1.97）**：`playweft-protocol`（24B 定长二进制帧与 `LargeBlobRef`）、`playweft-cdp`（FD3/FD4 CDP 多路复用与目标隔离）、`playweft-scheduler`（四态 AIMD 调度器）、`playweft-recorder`（`<= 2,048 B` 五级裁剪诊断帧）、`playweft-ffi`（`cdylib` C ABI）、`playweft-daemon`（`playweftd` 热守护进程）与 `playweft-watchdog`（孤儿浏览器进程 EOF 收割器）。
-- **Bun 1.5.0+**：TypeScript 运行时、`bun:ffi` 原生绑定、多 `Worker` 并行测试运行器、`bun:test` 单测与打包验证。
+- **Rust 2024（MSRV 1.97）**：`playweft-protocol`（24B 定长二进制帧与 `LargeBlobRef`）、`playweft-cdp`（FD3/FD4 CDP 多路复用与目标隔离）、`playweft-scheduler`（四态 `R_ttfb` AIMD 调度器）、`playweft-recorder`（`<= 2,048 B` 五级裁剪诊断帧）、`playweft-ffi`（`cdylib` C ABI）、`playweft-daemon`（`playweftd` 热守护进程）与 `playweft-watchdog`（孤儿浏览器进程 EOF 收割器）。
+- **Bun 1.5.0+**：TypeScript 运行时、`bun:ffi` 原生绑定、进程内异步车道与可选 `Worker` 并行运行器、内置 `Bun.serve` 静态服务、`bun:test` 单测与打包验证。
 - **Chromium Headless Shell**：唯一浏览器目标，通过 `--remote-debugging-pipe` 提供真实 Blink 渲染与输入分发。
 
 ## 文档
