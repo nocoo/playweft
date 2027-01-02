@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## v0.3.0
+
+### Added
+
+- Add popup event and multi-tab context pages
+- Add browser, cdp, dialog, file, hook apis
+- Add optional platform native binary packages
+
+### Changed
+
+- Scope optional native pkgs for v0.3
+- Optimize click/static cache and install cli
+
 ## v0.2.0
 
 ### Added

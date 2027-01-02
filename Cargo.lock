@@ -99,7 +99,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "playweft-cdp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "libc",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "playweft-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "libc",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "playweft-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "libc",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "playweft-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "serde",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "playweft-recorder"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -157,14 +157,14 @@ dependencies = [
 
 [[package]]
 name = "playweft-scheduler"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "playweft-watchdog"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
 ]

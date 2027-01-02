@@ -6,7 +6,7 @@ import { resolveDaemonBinPath } from "./ffi-client";
 import { EXPECTED_MICROKERNEL_SHA256 } from "./microkernel-hash";
 
 export const PLAYWEFT_ABI_VERSION = 1;
-export const PLAYWEFT_DAEMON_VERSION = "0.2.0";
+export const PLAYWEFT_DAEMON_VERSION = "0.3.0";
 const CONTROL_RPC_TIMEOUT_MS = 3_000;
 
 const DAEMON_BYPASS_ENV_VARS = [

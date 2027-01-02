@@ -1,6 +1,6 @@
 {
   "name": "@nocoo/playweft",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Drop-in Chromium E2E test framework built on Rust 2024 and Bun 1.5",
   "license": "MIT",
   "type": "module",
@@ -20,7 +20,7 @@
     "src"
   ],
   "optionalDependencies": {
-    "@nocoo/playweft-darwin-arm64": "0.2.0",
-    "@nocoo/playweft-linux-x64": "0.2.0"
+    "@nocoo/playweft-darwin-arm64": "0.3.0",
+    "@nocoo/playweft-linux-x64": "0.3.0"
   }
 }

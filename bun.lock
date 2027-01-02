@@ -10,31 +10,31 @@
     },
     "packages/playweft": {
       "name": "@nocoo/playweft",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "bin": {
         "playwright": "./cli.js",
         "playweft": "./cli.js",
       },
       "optionalDependencies": {
-        "@nocoo/playweft-darwin-arm64": "0.2.0",
-        "@nocoo/playweft-linux-x64": "0.2.0",
+        "@nocoo/playweft-darwin-arm64": "0.3.0",
+        "@nocoo/playweft-linux-x64": "0.3.0",
       },
     },
     "packages/playweft-darwin-arm64": {
       "name": "@nocoo/playweft-darwin-arm64",
-      "version": "0.2.0",
+      "version": "0.3.0",
     },
     "packages/playweft-darwin-x64": {
       "name": "@nocoo/playweft-darwin-x64",
-      "version": "0.2.0",
+      "version": "0.3.0",
     },
     "packages/playweft-linux-arm64": {
       "name": "@nocoo/playweft-linux-arm64",
-      "version": "0.2.0",
+      "version": "0.3.0",
     },
     "packages/playweft-linux-x64": {
       "name": "@nocoo/playweft-linux-x64",
-      "version": "0.2.0",
+      "version": "0.3.0",
     },
   },
   "packages": {

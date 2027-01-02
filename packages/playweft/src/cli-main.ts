@@ -1,6 +1,6 @@
 import { runPlayweftSuite, type RunnerCliOptions } from "./runner";
 
-export const PLAYWEFT_VERSION = "0.2.0";
+export const PLAYWEFT_VERSION = "0.3.0";
 
 function requireFlagValue(argv: string[], idx: number, flag: string): string {
   const val = argv[idx];
