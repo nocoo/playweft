@@ -236,6 +236,7 @@ struct SlotLease {
     browser_epoch: u64,
     browser_context_id: String,
     page_id: u64,
+    owns_context: bool,
     sub_id: Option<u32>,
     sub_stop: Arc<AtomicBool>,
     lifecycle: Arc<LeaseLifecycle>,
@@ -1569,7 +1570,7 @@ impl Engine {
             );
         }
 
-        let leased_slots: Vec<(Arc<CdpBrowserMux>, u64, String, Arc<LeaseLifecycle>)> = {
+        let leased_slots: Vec<_> = {
             let mut slots = port.slots.lock();
             slots
                 .drain()
@@ -1582,7 +1583,13 @@ impl Engine {
                     if let Some(w) = sl.mux.wake_notify(sl.page_id) {
                         w.notify_waiters();
                     }
-                    (sl.mux, sl.page_id, sl.browser_context_id, sl.lifecycle)
+                    (
+                        sl.mux,
+                        sl.page_id,
+                        sl.browser_context_id,
+                        sl.owns_context,
+                        sl.lifecycle,
+                    )
                 })
                 .collect()
         };
@@ -1595,13 +1602,20 @@ impl Engine {
             // recycling and disposes the context (`R4-P1-04`).
             if sync_release {
                 self.rt_handle.block_on(async move {
-                    for (mux, _pid, cid, lc) in leased_slots {
+                    let mut released_contexts = std::collections::HashSet::new();
+                    for (mux, _pid, cid, owns_ctx, lc) in leased_slots {
                         let _ = lc.await_quiesced(Duration::from_secs(2)).await;
-                        let _ = mux.release_context_with_policy(&cid, false).await;
+                        if owns_ctx && released_contexts.insert(cid.clone()) {
+                            let _ = mux.release_context_with_policy(&cid, false).await;
+                        }
                     }
                 });
             } else {
-                for (mux, _pid, cid, lc) in leased_slots {
+                let mut released_contexts = std::collections::HashSet::new();
+                for (mux, _pid, cid, owns_ctx, lc) in leased_slots {
+                    if !owns_ctx || !released_contexts.insert(cid.clone()) {
+                        continue;
+                    }
                     let mux_ref = Arc::clone(&mux);
                     mux_ref.spawn_tracked_cleanup(async move {
                         let _ = lc.await_quiesced(Duration::from_secs(2)).await;
@@ -2408,6 +2422,121 @@ impl Engine {
         };
 
         match op {
+            RequestOpcode::OpCtxLease if hdr.subcode == 1 || hdr.subcode == 2 => {
+                // subcode 1: attach an existing secondary popup page_id in the same BrowserContext.
+                // subcode 2: create a new secondary page tab inside the same BrowserContext (`context.newPage()`).
+                let (mux, parent_page_id, _, _parent_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                let parent_bcid = mux
+                    .browser_context_id(parent_page_id)
+                    .map_err(|e| map_cdp_err(&mux, Some(parent_page_id), e))?;
+                let mux_conn_id = mux.conn_id();
+                let browser_epoch = mux.current_epoch();
+                let auto_sub_id = args
+                    .get("auto_subscribe_sub_id")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as u32)
+                    .filter(|&n| n > 0);
+                let page_id = if hdr.subcode == 1 {
+                    let target_pid =
+                        args.get("page_id").and_then(Value::as_u64).ok_or_else(|| {
+                            (
+                                WireStatus::InputErr,
+                                "missing page_id for popup attach".into(),
+                            )
+                        })?;
+                    let target_bcid = mux
+                        .browser_context_id(target_pid)
+                        .map_err(|e| map_cdp_err(&mux, Some(target_pid), e))?;
+                    if target_bcid != parent_bcid {
+                        return Err((
+                            WireStatus::InputErr,
+                            "popup page does not belong to parent BrowserContext".into(),
+                        ));
+                    }
+                    target_pid
+                } else {
+                    mux.mark_page_non_recyclable(parent_page_id);
+                    mux.create_secondary_page_in_context(&parent_bcid)
+                        .await
+                        .map_err(|e| map_cdp_err(&mux, Some(parent_page_id), e))?
+                };
+                let (slot_id, slot_gen) = port
+                    .allocate_slot_id()
+                    .map_err(|e| (WireStatus::InputErr, e))?;
+                let lifecycle = Arc::new(LeaseLifecycle::new());
+                let sub_stop = Arc::new(AtomicBool::new(false));
+                port.slots.lock().insert(
+                    slot_id,
+                    SlotLease {
+                        slot_gen,
+                        mux: Arc::clone(&mux),
+                        mux_conn_id,
+                        browser_epoch,
+                        browser_context_id: parent_bcid.clone(),
+                        page_id,
+                        owns_context: false,
+                        sub_id: auto_sub_id,
+                        sub_stop: Arc::clone(&sub_stop),
+                        lifecycle: Arc::clone(&lifecycle),
+                    },
+                );
+                if port.inbox.lock().closing || cancel_flag.load(Ordering::Acquire) {
+                    sub_stop.store(true, Ordering::Release);
+                    let mut slots = port.slots.lock();
+                    if slots
+                        .get(&slot_id)
+                        .is_some_and(|sl| sl.slot_gen == slot_gen)
+                    {
+                        slots.remove(&slot_id);
+                    }
+                    return Err((
+                        WireStatus::Cancelled,
+                        "secondary page lease cancelled".into(),
+                    ));
+                }
+                let seq = mux.current_event_seq(page_id) as u32;
+                let url = mux.current_page_url(page_id);
+                if let Some(sub_id) = auto_sub_id
+                    && let Some(notify) = mux.page_notify(page_id)
+                {
+                    let mux_sub = Arc::clone(&mux);
+                    let port_sub = Arc::clone(port);
+                    let mut cursor = seq as u64;
+                    tokio::spawn(async move {
+                        loop {
+                            let notified = notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if sub_stop.load(Ordering::Acquire) || port_sub.inbox.lock().closing {
+                                break;
+                            }
+                            let batch = mux_sub.events_since(page_id, cursor);
+                            for ev in batch {
+                                cursor = ev.seq;
+                                port_sub.push_subscription_event(
+                                    sub_id,
+                                    slot_id,
+                                    slot_gen,
+                                    ev.seq as u32,
+                                    json_bytes(&ev),
+                                );
+                            }
+                            notified.await;
+                        }
+                    });
+                }
+                let resp = json!({
+                    "slotId": slot_id,
+                    "slotGen": slot_gen,
+                    "pageId": page_id,
+                    "browserContextId": parent_bcid,
+                    "eventSeq": seq,
+                    "url": url,
+                    "subscribed": auto_sub_id.is_some(),
+                });
+                Ok((seq, json_bytes(&resp)))
+            }
             RequestOpcode::OpCtxLease => {
                 let mux = self
                     .ensure_mux()
@@ -2455,6 +2584,7 @@ impl Engine {
                         browser_epoch,
                         browser_context_id: ctx_id.clone(),
                         page_id,
+                        owns_context: true,
                         sub_id: auto_sub_id,
                         sub_stop: Arc::clone(&sub_stop),
                         lifecycle: Arc::clone(&lifecycle),
@@ -2559,7 +2689,9 @@ impl Engine {
                         }
                         // If operations failed to quiesce within the bound, prohibit recycling and force full dispose (`R3-P1-03`)!
                         let quiesced = sl.lifecycle.await_quiesced(Duration::from_secs(3)).await;
-                        let res = if quiesced {
+                        let res = if !sl.owns_context {
+                            sl.mux.close_secondary_page(sl.page_id).await
+                        } else if quiesced {
                             sl.mux
                                 .release_context_fast_async(&sl.browser_context_id, true)
                                 .await

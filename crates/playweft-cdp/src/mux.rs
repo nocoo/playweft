@@ -380,7 +380,7 @@ impl TargetInventory {
         }
     }
 
-    fn on_target_created(&mut self, bcid: &str, tid: &str) {
+    fn on_target_created(&mut self, bcid: &str, tid: &str) -> bool {
         self.target_to_context
             .insert(tid.to_string(), bcid.to_string());
         self.context_to_targets
@@ -388,7 +388,7 @@ impl TargetInventory {
             .or_default()
             .insert(tid.to_string());
         if self.internal_targets.contains(tid) {
-            return;
+            return false;
         }
         if self
             .creating_internal_targets
@@ -402,8 +402,10 @@ impl TargetInventory {
                 .entry(bcid.to_string())
                 .or_default()
                 .insert(tid.to_string());
+            false
         } else {
             self.had_secondary_target.insert(bcid.to_string());
+            true
         }
     }
 
@@ -1188,6 +1190,14 @@ impl CdpBrowserMux {
         }));
 
         self.pages.lock().insert(page_id, Arc::clone(&page_state));
+        self.page_notifies
+            .lock()
+            .entry(page_id)
+            .or_insert_with(|| Arc::new(Notify::new()));
+        self.wake_notifies
+            .lock()
+            .entry(page_id)
+            .or_insert_with(|| Arc::new(Notify::new()));
         self.session_to_page
             .lock()
             .insert(session_id.clone(), page_id);
@@ -1234,6 +1244,136 @@ impl CdpBrowserMux {
             .await?;
         self.attach_and_init_page_target(browser_context_id, page_id, target_id)
             .await
+    }
+
+    pub async fn create_secondary_page_in_context(
+        &self,
+        browser_context_id: &str,
+    ) -> Result<u64, CdpError> {
+        self.target_inventory
+            .lock()
+            .mark_non_recyclable(browser_context_id);
+        self.create_page_in_context(browser_context_id).await
+    }
+
+    pub fn current_page_url(&self, page_id: u64) -> String {
+        self.get_page(page_id)
+            .map(|p| p.lock().current_url.clone())
+            .unwrap_or_else(|| "about:blank".to_string())
+    }
+
+    async fn attach_popup_target(
+        self: &Arc<Self>,
+        opener_pid: u64,
+        popup_page_id: u64,
+        bcid: String,
+        target_id: String,
+        initial_url: String,
+    ) {
+        if self
+            .attach_and_init_page_target(&bcid, popup_page_id, target_id.clone())
+            .await
+            .is_err()
+        {
+            self.target_to_page.lock().remove(&target_id);
+            return;
+        }
+        let mut live_url = initial_url;
+        if let Ok(sid) = self.main_session_id(popup_page_id)
+            && let Ok(tree) = self
+                .transport
+                .send_command(
+                    Some(&sid),
+                    "Page.getFrameTree",
+                    json!({}),
+                    Some(Duration::from_secs(2)),
+                )
+                .await
+            && let Some(u) = tree.pointer("/frameTree/frame/url").and_then(Value::as_str)
+            && !u.is_empty()
+        {
+            live_url = u.to_string();
+        }
+        if let Some(p) = self.get_page(popup_page_id) {
+            let mut g = p.lock();
+            if !live_url.is_empty() && g.current_url == "about:blank" {
+                g.current_url = live_url.clone();
+            } else {
+                live_url = g.current_url.clone();
+            }
+            g.non_recyclable_state = true;
+        }
+        if let Some(opener) = self.get_page(opener_pid) {
+            opener.lock().push_event(
+                "popup",
+                json!({
+                    "pageId": popup_page_id,
+                    "targetId": target_id,
+                    "url": live_url,
+                }),
+            );
+        }
+        self.notify_page(opener_pid);
+    }
+
+    pub async fn close_secondary_page(self: &Arc<Self>, page_id: u64) -> Result<(), CdpError> {
+        let removed = { self.pages.lock().remove(&page_id) };
+        let Some(page) = removed else {
+            return Ok(());
+        };
+        let (bcid, target_id, sessions) = {
+            let mut g = page.lock();
+            g.closed = true;
+            g.paused_requests.clear();
+            (
+                g.browser_context_id.clone(),
+                g.main_target_id.clone(),
+                g.sessions.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+        {
+            if let Some(list) = self.context_to_pages.lock().get_mut(&bcid) {
+                list.retain(|&id| id != page_id);
+            }
+        }
+        {
+            self.download_to_page.lock().retain(|_, p| *p != page_id);
+        }
+        {
+            self.target_to_page.lock().remove(&target_id);
+        }
+        {
+            let mut s2p = self.session_to_page.lock();
+            for s in &sessions {
+                s2p.remove(s);
+            }
+        }
+        {
+            let mut ec = self.exec_contexts.lock();
+            ec.retain(|k, _| !sessions.contains(&k.session_id));
+        }
+        {
+            let mut ro = self.remote_objects.lock();
+            ro.retain(|(p, _), o| *p != page_id && !sessions.contains(&o.session_id));
+        }
+        if let Some(n) = self.page_notifies.lock().remove(&page_id) {
+            n.notify_waiters();
+        }
+        if let Some(n) = self.wake_notifies.lock().remove(&page_id) {
+            n.notify_waiters();
+        }
+        if !target_id.is_empty() && self.is_healthy() {
+            let _ = self
+                .transport
+                .send_command(
+                    None,
+                    "Target.closeTarget",
+                    json!({ "targetId": target_id }),
+                    Some(Duration::from_secs(2)),
+                )
+                .await;
+        }
+        Ok(())
     }
 
     /// Initializes an attached CDP target strictly by `target_type` (`docs/03` §1.2),
@@ -4790,7 +4930,54 @@ impl CdpBrowserMux {
                     let ttype = ti.get("type").and_then(Value::as_str).unwrap_or("");
                     if !tid.is_empty() && !bcid.is_empty() {
                         if ttype == "page" {
-                            self.target_inventory.lock().on_target_created(bcid, tid);
+                            let is_external =
+                                self.target_inventory.lock().on_target_created(bcid, tid);
+                            if is_external {
+                                let opener_tid =
+                                    ti.get("openerId").and_then(Value::as_str).unwrap_or("");
+                                let opener_pid = if !opener_tid.is_empty() {
+                                    self.target_to_page.lock().get(opener_tid).copied()
+                                } else {
+                                    None
+                                }
+                                .or_else(|| {
+                                    self.context_to_pages
+                                        .lock()
+                                        .get(bcid)
+                                        .and_then(|v| v.first().copied())
+                                });
+                                if let Some(opener_pid) = opener_pid {
+                                    let popup_page_id = {
+                                        let mut t2p = self.target_to_page.lock();
+                                        if t2p.contains_key(tid) {
+                                            None
+                                        } else {
+                                            let pid =
+                                                self.next_page_id.fetch_add(1, Ordering::Relaxed);
+                                            t2p.insert(tid.to_string(), pid);
+                                            Some(pid)
+                                        }
+                                    };
+                                    if let Some(popup_pid) = popup_page_id {
+                                        let mux_c = Arc::clone(self);
+                                        let bcid_owned = bcid.to_string();
+                                        let tid_owned = tid.to_string();
+                                        let init_url = ti
+                                            .get("url")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("about:blank")
+                                            .to_string();
+                                        tokio::spawn(async move {
+                                            mux_c
+                                                .attach_popup_target(
+                                                    opener_pid, popup_pid, bcid_owned, tid_owned,
+                                                    init_url,
+                                                )
+                                                .await;
+                                        });
+                                    }
+                                }
+                            }
                         } else if matches!(
                             ttype,
                             "service_worker" | "shared_worker" | "iframe" | "webview"
@@ -4802,6 +4989,25 @@ impl CdpBrowserMux {
             }
             "Target.targetDestroyed" => {
                 if let Some(tid) = ev.params.get("targetId").and_then(Value::as_str) {
+                    let destroyed_pid = { self.target_to_page.lock().get(tid).copied() };
+                    if let Some(pid) = destroyed_pid
+                        && let Some(page) = self.get_page(pid)
+                    {
+                        let became_closed = {
+                            let mut g = page.lock();
+                            if !g.closed {
+                                g.closed = true;
+                                g.push_event("close", json!({ "reason": "target_destroyed" }));
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if became_closed {
+                            self.notify_page(pid);
+                            self.notify_wake(pid);
+                        }
+                    }
                     let should_notify = self.target_inventory.lock().on_target_destroyed(tid);
                     if should_notify {
                         self.target_destroyed_notify.notify_waiters();
@@ -4825,11 +5031,15 @@ impl CdpBrowserMux {
                     .to_string();
 
                 let by_target = { self.target_to_page.lock().get(&target_id).copied() };
-                let owner_page = by_target.or_else(|| {
-                    ev.session_id
-                        .as_ref()
-                        .and_then(|parent_sid| self.lookup_session_page(parent_sid))
-                });
+                let owner_page = if target_type == "page" {
+                    by_target
+                } else {
+                    by_target.or_else(|| {
+                        ev.session_id
+                            .as_ref()
+                            .and_then(|parent_sid| self.lookup_session_page(parent_sid))
+                    })
+                };
 
                 if let Some(pid) = owner_page {
                     {

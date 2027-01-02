@@ -38,6 +38,12 @@ describe("High-leverage Playwright drop-in APIs", () => {
             },
           });
         }
+        if (u.pathname === "/popup-dest") {
+          return new Response(
+            `<!doctype html><html><head><title>Popup Dest</title></head><body><main><h1>Popup Destination</h1><button id="self-close" type="button" onclick="window.close()">Close Me</button></main></body></html>`,
+            { headers: { "content-type": "text/html; charset=utf-8" } },
+          );
+        }
         return new Response(
           `<!doctype html><html><head><title>Top APIs</title></head><body style="margin:0;background:#fff;height:1400px">
             <main id="card" style="width:240px;height:100px;background:#eef;padding:12px">
@@ -48,6 +54,8 @@ describe("High-leverage Playwright drop-in APIs", () => {
               <button id="btn-confirm" type="button" onclick="window.__confirmRes = confirm('confirm?')">Confirm</button>
               <button id="btn-prompt" type="button" onclick="window.__promptRes = prompt('name?', 'guest')">Prompt</button>
               <a id="dl-link" href="/download">Download Report</a>
+              <a id="popup-link" href="/popup-dest" target="_blank">Open Popup Link</a>
+              <button id="popup-btn" type="button" onclick="window.open('/popup-dest', '_blank')">Open Popup JS</button>
             </main>
             <script>
               document.getElementById('file-input').addEventListener('change', async (ev) => {
@@ -251,12 +259,57 @@ test("dialogs (alert, confirm, prompt, auto-dismiss), downloads, and file upload
   await dl.delete();
   expect(existsSync(tempPath!)).toBe(false);
 });
+
+test("popups via target=_blank and window.open, context.waitForEvent('page'), and multi-tab context.newPage()", async ({ page, context }) => {
+  await page.goto("/");
+  await page.evaluate(() => localStorage.setItem("shared_ctx_key", "from-parent"));
+
+  // 1. target="_blank" link -> page.waitForEvent("popup")
+  const [popup1] = await Promise.all([
+    page.waitForEvent("popup"),
+    page.locator("#popup-link").click(),
+  ]);
+  await popup1.waitForLoadState("domcontentloaded");
+  expect(popup1.opener()).toBe(page);
+  expect(popup1.context()).toBe(context);
+  expect(context.pages().length).toBe(2);
+  await expect(popup1).toHaveURL(/\\/popup-dest$/);
+  await expect(popup1.getByRole("heading", { name: "Popup Destination" })).toBeVisible();
+  expect(await popup1.evaluate(() => localStorage.getItem("shared_ctx_key"))).toBe("from-parent");
+  await popup1.close();
+  expect(popup1.isClosed()).toBe(true);
+  expect(context.pages().length).toBe(1);
+  // Parent page MUST remain alive and interactive after closing secondary popup!
+  await expect(page.getByRole("heading", { name: "API Matrix" })).toBeVisible();
+
+  // 2. window.open -> context.waitForEvent("page") + self-close via window.close()
+  const [popup2] = await Promise.all([
+    context.waitForEvent("page"),
+    page.locator("#popup-btn").click(),
+  ]);
+  await expect(popup2.getByRole("heading", { name: "Popup Destination" })).toBeVisible();
+  const closeEventPromise = popup2.waitForEvent("close");
+  await popup2.locator("#self-close").click();
+  await closeEventPromise;
+  expect(popup2.isClosed()).toBe(true);
+
+  // 3. Same-context multi-tab via context.newPage()
+  let seenFromOnce: any = null;
+  context.once("page", (p) => { seenFromOnce = p; });
+  const tab2 = await context.newPage();
+  expect(seenFromOnce).toBe(tab2);
+  await tab2.goto("/popup-dest");
+  await expect(tab2.getByRole("heading", { name: "Popup Destination" })).toBeVisible();
+  expect(await tab2.evaluate(() => localStorage.getItem("shared_ctx_key"))).toBe("from-parent");
+  await tab2.close();
+  await expect(page.getByRole("heading", { name: "API Matrix" })).toBeVisible();
+});
 `,
     );
 
     try {
       const summary = await runPlayweftSuite({ cwd: dir, noDaemon: true, reporter: "ai" });
-      expect(summary.passed).toBe(3);
+      expect(summary.passed).toBe(4);
       expect(summary.failed).toBe(0);
 
       const hookOrder = readFileSync(hookLogPath, "utf8").trim().split("\n");

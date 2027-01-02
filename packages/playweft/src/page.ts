@@ -1101,6 +1101,8 @@ export class BrowserContext {
   private readonly pagesList: Page[] = [];
   private readonly contextRoutes: RegisteredRoute[] = [];
   private readonly closeCallbacks: Array<() => void> = [];
+  private readonly ctxListeners = new Map<string, Set<EventHandler>>();
+  private readonly ctxWaiters = new Set<ActiveWaiter>();
   private unclaimedPrimaryPage = false;
   private closed = false;
   private leaseReleasePromise: Promise<void> | null = null;
@@ -1249,6 +1251,137 @@ export class BrowserContext {
   }
 
   /** @internal */
+  _attachSecondaryPage(page: Page): void {
+    if (!this.pagesList.includes(page)) {
+      this.pagesList.push(page);
+    }
+  }
+
+  /** @internal */
+  _detachSecondaryPage(page: Page): void {
+    const idx = this.pagesList.indexOf(page);
+    if (idx > 0) {
+      this.pagesList.splice(idx, 1);
+    }
+  }
+
+  /** @internal */
+  _emitPage(page: Page): void {
+    const set = this.ctxListeners.get("page");
+    if (!set) return;
+    for (const fn of [...set]) {
+      try {
+        fn(page);
+      } catch {
+        // user context event errors do not disrupt dispatch
+      }
+    }
+  }
+
+  on(event: "page", listener: (page: Page) => void): this;
+  on(event: string, listener: EventHandler): this;
+  on(event: string, listener: EventHandler): this {
+    let set = this.ctxListeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.ctxListeners.set(event, set);
+    }
+    set.add(listener);
+    if (!this.closed && this.pagesList[0]) {
+      void this.pagesList[0]._startEventSubscription().catch(() => {});
+    }
+    return this;
+  }
+
+  off(event: "page", listener: (page: Page) => void): this;
+  off(event: string, listener: EventHandler): this;
+  off(event: string, listener: EventHandler): this {
+    this.ctxListeners.get(event)?.delete(listener);
+    return this;
+  }
+
+  once(event: "page", listener: (page: Page) => void): this;
+  once(event: string, listener: EventHandler): this;
+  once(event: string, listener: EventHandler): this {
+    const wrapper: EventHandler = (...args) => {
+      this.off(event, wrapper);
+      listener(...args);
+    };
+    return this.on(event, wrapper);
+  }
+
+  waitForEvent(
+    event: "page",
+    optionsOrPredicate?:
+      | ((page: Page) => boolean | Promise<boolean>)
+      | { predicate?: (page: Page) => boolean | Promise<boolean>; timeout?: number },
+  ): Promise<Page>;
+  waitForEvent<T = any>(
+    event: string,
+    optionsOrPredicate?:
+      | ((item: T) => boolean | Promise<boolean>)
+      | { predicate?: (item: T) => boolean | Promise<boolean>; timeout?: number },
+  ): Promise<T>;
+  waitForEvent<T = any>(
+    event: string,
+    optionsOrPredicate?:
+      | ((item: T) => boolean | Promise<boolean>)
+      | { predicate?: (item: T) => boolean | Promise<boolean>; timeout?: number },
+  ): Promise<T> {
+    if (this.closed) {
+      return Promise.reject(
+        new Error("TargetClosedError: Target page, context or browser has been closed"),
+      );
+    }
+    const pred =
+      typeof optionsOrPredicate === "function" ? optionsOrPredicate : optionsOrPredicate?.predicate;
+    const timeoutMs =
+      typeof optionsOrPredicate === "object" && optionsOrPredicate?.timeout !== undefined
+        ? optionsOrPredicate.timeout
+        : (this.pagesList[0]?.defaultActionTimeoutMs ?? 30_000);
+
+    return new Promise<T>((resolveWait, rejectWait) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (err: Error | null, value?: T) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        this.ctxWaiters.delete(waiter);
+        this.off(event, onItem);
+        if (err) rejectWait(err);
+        else resolveWait(value as T);
+      };
+      const waiter: ActiveWaiter = { reject: (err) => finish(err) };
+      this.ctxWaiters.add(waiter);
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          finish(new Error(`context.waitForEvent('${event}') timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+      const onItem = async (item: T) => {
+        if (settled) return;
+        try {
+          if (!pred || Boolean(await pred(item))) {
+            finish(null, item);
+          }
+        } catch (err) {
+          finish(err instanceof Error ? err : new Error(String(err)));
+        }
+      };
+      this.on(event, onItem);
+      if (this.pagesList[0]) {
+        this.pagesList[0]._startEventSubscription().catch((err) => {
+          finish(err instanceof Error ? err : new Error(String(err)));
+        });
+      }
+    });
+  }
+
+  /** @internal */
   _markPrimaryPageUnclaimed(): void {
     this.unclaimedPrimaryPage = true;
   }
@@ -1280,9 +1413,54 @@ export class BrowserContext {
       this.unclaimedPrimaryPage = false;
       return this.pagesList[0]!;
     }
-    throw new Error(
-      "Playweft BrowserContext currently supports one active page per isolated context; use browser.newContext() for additional isolated pages",
-    );
+    const primary = this.pagesList[0];
+    if (!primary) {
+      throw new Error("BrowserContext has no active primary page slot");
+    }
+    const preSubId = allocatePageSubId();
+    const earlyEvents: Array<{ seq: number; rawEv: unknown }> = [];
+    this.port.registerSubscription(preSubId, (seq, rawEv) => {
+      earlyEvents.push({ seq, rawEv });
+    });
+    let lease: {
+      slotId: number;
+      slotGen: number;
+      pageId: number;
+      eventSeq: number;
+      url?: string;
+      subscribed?: boolean;
+    };
+    try {
+      ({ value: lease } = await this.port.requestJson<typeof lease>({
+        opcode: Opcode.OpCtxLease,
+        subcode: 2,
+        slotId: primary.slotId,
+        slotGen: primary.slotGen,
+        timeoutMs: primary.defaultActionTimeoutMs,
+        body: { auto_subscribe_sub_id: preSubId },
+      }));
+    } catch (err) {
+      this.port.unregisterSubscription(preSubId);
+      throw err;
+    }
+    if (!lease.subscribed) {
+      this.port.unregisterSubscription(preSubId);
+    }
+    const page = new Page({
+      port: this.port,
+      context: this,
+      slotId: lease.slotId,
+      slotGen: lease.slotGen,
+      initialEventSeq: lease.eventSeq,
+      initialUrl: lease.url,
+      useOptions: this.useOptions,
+      defaultTimeoutMs: primary.defaultActionTimeoutMs,
+      expectTimeoutMs: primary.defaultExpectTimeoutMs,
+      ...(lease.subscribed ? { preSubscribedSubId: preSubId, earlyEvents } : {}),
+    });
+    this._attachSecondaryPage(page);
+    this._emitPage(page);
+    return page;
   }
 
   async route(
@@ -1558,12 +1736,25 @@ export class BrowserContext {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    const closeErr = new Error(
+      "TargetClosedError: Target page, context or browser has been closed",
+    );
+    for (const w of [...this.ctxWaiters]) {
+      w.reject(closeErr);
+    }
+    this.ctxWaiters.clear();
     for (const cb of this.closeCallbacks.splice(0)) {
       cb();
     }
     await this.request.dispose().catch(() => {});
-    for (const p of [...this.pagesList]) {
-      await p.close();
+    // Close secondary pages first so the primary slot releases the BrowserContext last.
+    const secondary = this.pagesList.slice(1);
+    for (const p of secondary) {
+      await p.close().catch(() => {});
+    }
+    const primary = this.pagesList[0];
+    if (primary) {
+      await primary.close();
     }
   }
 }
@@ -1581,6 +1772,7 @@ export class Page implements LocatorOwner {
   readonly request: APIRequestContext;
 
   private readonly ctx: BrowserContext;
+  private readonly openerPage: Page | null;
   private readonly baseURL?: string;
   private readonly mainFrameObj: Frame;
   private readonly childFramesById = new Map<string, Frame>();
@@ -1730,6 +1922,8 @@ export class Page implements LocatorOwner {
     slotId: number;
     slotGen: number;
     initialEventSeq: number;
+    initialUrl?: string;
+    opener?: Page | null;
     useOptions: UseOptions;
     defaultTimeoutMs: number;
     expectTimeoutMs: number;
@@ -1738,9 +1932,13 @@ export class Page implements LocatorOwner {
   }) {
     this.port = init.port;
     this.ctx = init.context;
+    this.openerPage = init.opener ?? null;
     this.slotId = init.slotId;
     this.slotGen = init.slotGen;
     this.lastDrainedSeq = init.initialEventSeq;
+    if (init.initialUrl) {
+      this.currentUrlValue = init.initialUrl;
+    }
     this.baseURL = init.useOptions.baseURL;
     this.readinessUseOptions = init.useOptions;
     this.mainFrameObj = new Frame(this, null);
@@ -1781,6 +1979,10 @@ export class Page implements LocatorOwner {
 
   mainFrame(): Frame {
     return this.mainFrameObj;
+  }
+
+  opener(): Page | null {
+    return this.openerPage && !this.openerPage.isClosed() ? this.openerPage : null;
   }
 
   async frames(): Promise<Frame[]> {
@@ -2237,6 +2439,14 @@ export class Page implements LocatorOwner {
         }
         break;
       }
+      case "popup": {
+        const popupPageId = Number(d.pageId ?? 0);
+        if (popupPageId > 0 && !this.closed) {
+          const initUrl = typeof d.url === "string" ? d.url : "about:blank";
+          void this._attachPopupPage(popupPageId, initUrl).catch(() => {});
+        }
+        break;
+      }
       case "close":
       case "crash": {
         this.closed = true;
@@ -2366,6 +2576,7 @@ export class Page implements LocatorOwner {
   on(event: "dialog", listener: (dialog: Dialog) => void): this;
   on(event: "download", listener: (download: Download) => void): this;
   on(event: "filechooser", listener: (chooser: FileChooser) => void): this;
+  on(event: "popup", listener: (popup: Page) => void): this;
   on(
     event: "console",
     listener: (message: { type: () => string; text: () => string }) => void,
@@ -2387,6 +2598,57 @@ export class Page implements LocatorOwner {
       }
     }
     return this;
+  }
+
+  /** @internal */
+  async _attachPopupPage(popupPageId: number, initialUrl: string): Promise<Page | null> {
+    if (this.closed) return null;
+    const preSubId = allocatePageSubId();
+    const earlyEvents: Array<{ seq: number; rawEv: unknown }> = [];
+    this.port.registerSubscription(preSubId, (seq, rawEv) => {
+      earlyEvents.push({ seq, rawEv });
+    });
+    let lease: {
+      slotId: number;
+      slotGen: number;
+      pageId: number;
+      eventSeq: number;
+      url?: string;
+      subscribed?: boolean;
+    };
+    try {
+      ({ value: lease } = await this.port.requestJson<typeof lease>({
+        opcode: Opcode.OpCtxLease,
+        subcode: 1,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        timeoutMs: this.defaultActionTimeoutMs,
+        body: { page_id: popupPageId, auto_subscribe_sub_id: preSubId },
+      }));
+    } catch {
+      this.port.unregisterSubscription(preSubId);
+      return null;
+    }
+    if (!lease.subscribed) {
+      this.port.unregisterSubscription(preSubId);
+    }
+    const popupPage = new Page({
+      port: this.port,
+      context: this.ctx,
+      slotId: lease.slotId,
+      slotGen: lease.slotGen,
+      initialEventSeq: lease.eventSeq,
+      initialUrl: lease.url && lease.url !== "about:blank" ? lease.url : initialUrl,
+      opener: this,
+      useOptions: this.readinessUseOptions,
+      defaultTimeoutMs: this.defaultActionTimeoutMs,
+      expectTimeoutMs: this.defaultExpectTimeoutMs,
+      ...(lease.subscribed ? { preSubscribedSubId: preSubId, earlyEvents } : {}),
+    });
+    this.ctx._attachSecondaryPage(popupPage);
+    this.emit("popup", popupPage);
+    this.ctx._emitPage(popupPage);
+    return popupPage;
   }
 
   /** @internal */
@@ -2901,6 +3163,12 @@ export class Page implements LocatorOwner {
       | { predicate?: (item: FileChooser) => boolean | Promise<boolean>; timeout?: number },
   ): Promise<FileChooser>;
   waitForEvent(
+    event: "popup",
+    optionsOrPredicate?:
+      | ((item: Page) => boolean | Promise<boolean>)
+      | { predicate?: (item: Page) => boolean | Promise<boolean>; timeout?: number },
+  ): Promise<Page>;
+  waitForEvent(
     event: "request" | "requestfinished" | "requestfailed",
     optionsOrPredicate?:
       | ((item: Request) => boolean | Promise<boolean>)
@@ -3144,6 +3412,7 @@ export class Page implements LocatorOwner {
   async close(): Promise<void> {
     if (!this.closed) {
       this.closed = true;
+      this.ctx._detachSecondaryPage(this);
       this.rejectAllWaiters(
         new Error("TargetClosedError: Target page, context or browser has been closed"),
       );
