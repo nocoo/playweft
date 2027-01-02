@@ -3808,20 +3808,49 @@ impl Engine {
                     Bytes::from_static(b"{\"ok\":true}"),
                 ))
             }
+            RequestOpcode::OpCtxPermissions => {
+                let (mux, page_id, _, _lease_guard) =
+                    resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                match hdr.subcode {
+                    1 => {
+                        let permissions: Vec<String> = args
+                            .get("permissions")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let origin = args.get("origin").and_then(Value::as_str);
+                        mux.grant_permissions(page_id, &permissions, origin, Some(cdp_timeout))
+                            .await
+                            .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
+                        Ok((
+                            mux.current_event_seq(page_id) as u32,
+                            json_bytes(&json!({})),
+                        ))
+                    }
+                    2 => {
+                        mux.clear_permissions(page_id, Some(cdp_timeout))
+                            .await
+                            .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
+                        Ok((
+                            mux.current_event_seq(page_id) as u32,
+                            json_bytes(&json!({})),
+                        ))
+                    }
+                    other => Err((
+                        WireStatus::InputErr,
+                        format!("unknown OpCtxPermissions subcode {other}"),
+                    )),
+                }
+            }
             RequestOpcode::OpScreenshot => {
                 let (mux, page_id, _, _lease_guard) =
                     resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
-                let sid = mux
-                    .main_session_id(page_id)
-                    .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                 let res = mux
-                    .transport()
-                    .send_command(
-                        Some(&sid),
-                        "Page.captureScreenshot",
-                        json!({ "format": "png" }),
-                        Some(cdp_timeout),
-                    )
+                    .capture_screenshot(page_id, &args, Some(cdp_timeout))
                     .await
                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
                 Ok((mux.current_event_seq(page_id) as u32, json_bytes(&res)))
@@ -3829,6 +3858,14 @@ impl Engine {
             RequestOpcode::OpCdpPassthrough => {
                 let (mux, page_id, _, _lease_guard) =
                     resolve_page(port, hdr.slot_id, hdr.slot_gen)?;
+                if hdr.subcode == 1 {
+                    let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    mux.set_cdp_event_passthrough(page_id, enabled);
+                    return Ok((
+                        mux.current_event_seq(page_id) as u32,
+                        json_bytes(&json!({ "ok": true })),
+                    ));
+                }
                 let sid = mux
                     .main_session_id(page_id)
                     .map_err(|e| map_cdp_err(&mux, Some(page_id), e))?;
@@ -3838,6 +3875,11 @@ impl Engine {
                     .ok_or_else(|| (WireStatus::InputErr, "missing CDP method".into()))?;
                 let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
                 let use_root = args.get("root").and_then(Value::as_bool).unwrap_or(false);
+                if method == "Browser.setDownloadBehavior"
+                    || method == "Page.setInterceptFileChooserDialog"
+                {
+                    mux.mark_page_non_recyclable(page_id);
+                }
                 let res = mux
                     .transport()
                     .send_command(

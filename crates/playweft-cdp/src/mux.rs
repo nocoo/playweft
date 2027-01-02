@@ -204,6 +204,8 @@ struct PageState {
     extra_headers_dirty: bool,
     media_dirty: bool,
     offline_dirty: bool,
+    cdp_event_passthru: bool,
+    non_recyclable_state: bool,
     route_enabled: bool,
     route_epoch: u64,
     http_credentials: Option<(String, String)>,
@@ -616,6 +618,7 @@ pub struct CdpBrowserMux {
     target_destroyed_notify: Notify,
     exec_contexts: Mutex<HashMap<ContextIdentityKey, ContextOrigin>>,
     remote_objects: Mutex<HashMap<(u64, String), RemoteHandleOrigin>>,
+    download_to_page: Mutex<HashMap<String, u64>>,
     warm_pool: Mutex<VecDeque<WarmEntry>>,
     warm_notify: Notify,
     slot_semaphore: Arc<Semaphore>,
@@ -687,6 +690,7 @@ impl CdpBrowserMux {
             target_destroyed_notify: Notify::new(),
             exec_contexts: Mutex::new(HashMap::new()),
             remote_objects: Mutex::new(HashMap::new()),
+            download_to_page: Mutex::new(HashMap::new()),
             warm_pool: Mutex::new(VecDeque::new()),
             warm_notify: Notify::new(),
             slot_semaphore: Arc::new(Semaphore::new(lease_capacity)),
@@ -1150,6 +1154,8 @@ impl CdpBrowserMux {
             extra_headers_dirty: false,
             media_dirty: false,
             offline_dirty: false,
+            cdp_event_passthru: false,
+            non_recyclable_state: false,
             route_enabled: false,
             route_epoch: 0,
             http_credentials: None,
@@ -1969,7 +1975,16 @@ impl CdpBrowserMux {
         for pid in page_ids {
             let removed_page = { self.pages.lock().remove(&pid) };
             if let Some(page) = removed_page {
-                let (target_id, sessions, crashed, bytes_loaded, rcount, has_auth, origins) = {
+                let (
+                    target_id,
+                    sessions,
+                    crashed,
+                    bytes_loaded,
+                    rcount,
+                    has_auth,
+                    non_recyclable,
+                    origins,
+                ) = {
                     let mut g = page.lock();
                     g.closed = true;
                     // Dropping `paused_requests` triggers `PausedRequestGuard::drop`, aborting pending interceptions.
@@ -1981,16 +1996,21 @@ impl CdpBrowserMux {
                         g.bytes_loaded,
                         g.recycle_count,
                         g.http_credentials.is_some() || !g.auth_attempted.is_empty(),
+                        g.non_recyclable_state,
                         g.visited_origins.drain().collect::<Vec<_>>(),
                     )
                 };
                 next_recycle_count = rcount.saturating_add(1);
                 if crashed
                     || has_auth
+                    || non_recyclable
                     || bytes_loaded >= FAST_RECYCLE_MAX_BYTES
                     || rcount >= max_recycles
                 {
                     can_recycle = false;
+                }
+                {
+                    self.download_to_page.lock().retain(|_, p| *p != pid);
                 }
                 for o in origins {
                     all_origins.insert(o);
@@ -4584,7 +4604,181 @@ impl CdpBrowserMux {
         }
     }
 
+    pub fn set_cdp_event_passthrough(&self, page_id: u64, enabled: bool) {
+        if let Some(page) = self.get_page(page_id) {
+            let mut g = page.lock();
+            g.cdp_event_passthru = enabled;
+            if enabled {
+                g.non_recyclable_state = true;
+            }
+        }
+    }
+
+    pub fn mark_page_non_recyclable(&self, page_id: u64) {
+        if let Some(page) = self.get_page(page_id) {
+            page.lock().non_recyclable_state = true;
+        }
+    }
+
+    pub async fn grant_permissions(
+        self: &Arc<Self>,
+        page_id: u64,
+        permissions: &[String],
+        origin: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<(), CdpError> {
+        let bcid = self.browser_context_id(page_id)?;
+        self.mark_page_non_recyclable(page_id);
+        let mapped: Vec<String> = permissions
+            .iter()
+            .map(|p| map_playwright_permission_to_cdp(p))
+            .collect();
+        let mut params = Map::new();
+        params.insert("browserContextId".into(), json!(bcid));
+        params.insert("permissions".into(), json!(mapped));
+        if let Some(orig) = origin
+            && !orig.is_empty()
+        {
+            params.insert("origin".into(), json!(orig));
+        }
+        self.transport
+            .send_command(
+                None,
+                "Browser.grantPermissions",
+                Value::Object(params),
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn clear_permissions(
+        self: &Arc<Self>,
+        page_id: u64,
+        timeout: Option<Duration>,
+    ) -> Result<(), CdpError> {
+        let bcid = self.browser_context_id(page_id)?;
+        self.mark_page_non_recyclable(page_id);
+        self.transport
+            .send_command(
+                None,
+                "Browser.resetPermissions",
+                json!({ "browserContextId": bcid }),
+                timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn capture_screenshot(
+        self: &Arc<Self>,
+        page_id: u64,
+        opts: &Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, CdpError> {
+        let sid = self.main_session_id(page_id)?;
+        let format = match opts.get("type").and_then(Value::as_str) {
+            Some("jpeg") => "jpeg",
+            _ => "png",
+        };
+        let mut params = Map::new();
+        params.insert("format".into(), json!(format));
+        params.insert("fromSurface".into(), json!(true));
+        if format == "jpeg"
+            && let Some(q) = opts.get("quality").and_then(Value::as_u64)
+        {
+            params.insert("quality".into(), json!(q.min(100)));
+        }
+        if opts.get("fullPage").and_then(Value::as_bool) == Some(true) {
+            params.insert("captureBeyondViewport".into(), json!(true));
+        }
+        if let Some(clip) = opts.get("clip").and_then(Value::as_object) {
+            let x = clip.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let y = clip.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let width = clip.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+            let height = clip.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+            let scale = clip.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+            params.insert(
+                "clip".into(),
+                json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale }),
+            );
+            params.insert("captureBeyondViewport".into(), json!(true));
+        }
+
+        let omit_bg = opts.get("omitBackground").and_then(Value::as_bool) == Some(true);
+        if omit_bg {
+            self.transport
+                .send_command(
+                    Some(&sid),
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } }),
+                    timeout,
+                )
+                .await?;
+        }
+        let res = self
+            .transport
+            .send_command(
+                Some(&sid),
+                "Page.captureScreenshot",
+                Value::Object(params),
+                timeout,
+            )
+            .await;
+        if omit_bg {
+            let _ = self
+                .transport
+                .send_command(
+                    Some(&sid),
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    json!({}),
+                    Some(Duration::from_secs(2)),
+                )
+                .await;
+        }
+        res
+    }
+
+    fn lookup_page_by_frame(&self, frame_id: &str) -> Option<u64> {
+        let entries: Vec<(u64, Arc<Mutex<PageState>>)> = {
+            self.pages
+                .lock()
+                .iter()
+                .map(|(&pid, page)| (pid, Arc::clone(page)))
+                .collect()
+        };
+        for (pid, page) in entries {
+            if page.lock().main_frame_id == frame_id {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
     async fn handle_cdp_event(self: &Arc<Self>, ev: CdpEvent) {
+        if let Some(ref sid) = ev.session_id
+            && let Some(pid) = self.lookup_session_page(sid)
+            && let Some(page) = self.get_page(pid)
+        {
+            let should_emit = {
+                let mut g = page.lock();
+                if g.cdp_event_passthru {
+                    g.push_event(
+                        "cdp_event",
+                        json!({
+                            "method": ev.method,
+                            "params": ev.params,
+                        }),
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_emit {
+                self.notify_page(pid);
+            }
+        }
         match ev.method.as_str() {
             "Target.targetCreated" => {
                 if let Some(ti) = ev.params.get("targetInfo") {
@@ -5693,6 +5887,107 @@ impl CdpBrowserMux {
                 }
                 self.notify_page(pid);
             }
+            "Page.javascriptDialogOpening" => {
+                let Some(ref sid) = ev.session_id else {
+                    return;
+                };
+                let Some(pid) = self.lookup_session_page(sid) else {
+                    return;
+                };
+                if let Some(page) = self.get_page(pid) {
+                    page.lock().push_event(
+                        "dialog",
+                        json!({
+                            "type": ev.params.get("type").and_then(Value::as_str).unwrap_or("alert"),
+                            "message": ev.params.get("message").and_then(Value::as_str).unwrap_or(""),
+                            "defaultPrompt": ev.params.get("defaultPrompt").and_then(Value::as_str).unwrap_or(""),
+                            "url": ev.params.get("url").and_then(Value::as_str).unwrap_or(""),
+                        }),
+                    );
+                }
+                self.notify_page(pid);
+            }
+            "Page.fileChooserOpened" => {
+                let Some(ref sid) = ev.session_id else {
+                    return;
+                };
+                let Some(pid) = self.lookup_session_page(sid) else {
+                    return;
+                };
+                if let Some(page) = self.get_page(pid) {
+                    page.lock().push_event(
+                        "filechooser",
+                        json!({
+                            "frameId": ev.params.get("frameId").and_then(Value::as_str).unwrap_or(""),
+                            "mode": ev.params.get("mode").and_then(Value::as_str).unwrap_or("selectSingle"),
+                            "backendNodeId": ev.params.get("backendNodeId").and_then(Value::as_i64),
+                        }),
+                    );
+                }
+                self.notify_page(pid);
+            }
+            "Browser.downloadWillBegin" => {
+                let guid = ev
+                    .params
+                    .get("guid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let frame_id = ev
+                    .params
+                    .get("frameId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if guid.is_empty() || frame_id.is_empty() {
+                    return;
+                }
+                let Some(pid) = self.lookup_page_by_frame(frame_id) else {
+                    return;
+                };
+                self.download_to_page.lock().insert(guid.clone(), pid);
+                if let Some(page) = self.get_page(pid) {
+                    page.lock().push_event(
+                        "download_begin",
+                        json!({
+                            "guid": guid,
+                            "url": ev.params.get("url").and_then(Value::as_str).unwrap_or(""),
+                            "suggestedFilename": ev.params.get("suggestedFilename").and_then(Value::as_str).unwrap_or(""),
+                        }),
+                    );
+                }
+                self.notify_page(pid);
+            }
+            "Browser.downloadProgress" => {
+                let guid = ev.params.get("guid").and_then(Value::as_str).unwrap_or("");
+                if guid.is_empty() {
+                    return;
+                }
+                let state = ev
+                    .params
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("inProgress");
+                let pid = if state == "completed" || state == "canceled" {
+                    self.download_to_page.lock().remove(guid)
+                } else {
+                    self.download_to_page.lock().get(guid).copied()
+                };
+                let Some(pid) = pid else {
+                    return;
+                };
+                if let Some(page) = self.get_page(pid) {
+                    page.lock().push_event(
+                        "download_progress",
+                        json!({
+                            "guid": guid,
+                            "state": state,
+                            "totalBytes": ev.params.get("totalBytes").and_then(Value::as_f64).unwrap_or(0.0),
+                            "receivedBytes": ev.params.get("receivedBytes").and_then(Value::as_f64).unwrap_or(0.0),
+                        }),
+                    );
+                }
+                self.notify_page(pid);
+            }
             "Runtime.consoleAPICalled" => {
                 let Some(ref sid) = ev.session_id else {
                     return;
@@ -5733,6 +6028,42 @@ impl CdpBrowserMux {
                 self.notify_page(pid);
             }
             _ => {}
+        }
+    }
+}
+
+fn map_playwright_permission_to_cdp(perm: &str) -> String {
+    match perm {
+        "clipboard-read" => "clipboardReadWrite".to_string(),
+        "clipboard-write" => "clipboardSanitizedWrite".to_string(),
+        "geolocation" => "geolocation".to_string(),
+        "notifications" => "notifications".to_string(),
+        "midi" => "midi".to_string(),
+        "midi-sysex" => "midiSysex".to_string(),
+        "background-sync" => "backgroundSync".to_string(),
+        "accelerometer" | "gyroscope" | "magnetometer" | "ambient-light-sensor" => {
+            "sensors".to_string()
+        }
+        "accessibility-events" => "accessibilityEvents".to_string(),
+        "payment-handler" => "paymentHandler".to_string(),
+        "camera" => "videoCapture".to_string(),
+        "microphone" => "audioCapture".to_string(),
+        "local-fonts" => "localFonts".to_string(),
+        "storage-access" => "storageAccess".to_string(),
+        other => {
+            let mut out = String::with_capacity(other.len());
+            let mut upper_next = false;
+            for ch in other.chars() {
+                if ch == '-' {
+                    upper_next = true;
+                } else if upper_next {
+                    out.push(ch.to_ascii_uppercase());
+                    upper_next = false;
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
         }
     }
 }
@@ -6356,6 +6687,7 @@ mod tests {
             target_destroyed_notify: Notify::new(),
             exec_contexts: Mutex::new(HashMap::new()),
             remote_objects: Mutex::new(HashMap::new()),
+            download_to_page: Mutex::new(HashMap::new()),
             warm_pool: Mutex::new(VecDeque::new()),
             warm_notify: Notify::new(),
             slot_semaphore: Arc::new(Semaphore::new(2)),
@@ -6407,6 +6739,8 @@ mod tests {
                     extra_headers_dirty: false,
                     media_dirty: false,
                     offline_dirty: false,
+                    cdp_event_passthru: false,
+                    non_recyclable_state: false,
                     route_enabled: false,
                     route_epoch: 0,
                     http_credentials: None,

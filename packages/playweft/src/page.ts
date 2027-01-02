@@ -1,6 +1,18 @@
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { PlayweftWireError, type PortClient } from "./ffi-client";
 import { matchesUrl, resolveWithBaseUrl } from "./glob";
 import {
+  type ActionOptions,
   ElementHandle,
   type FilterOptions,
   JSHandle,
@@ -25,7 +37,17 @@ import {
   type RouteHandler,
 } from "./network";
 import { Opcode, WireStatus } from "./protocol";
-import type { UrlMatcher, UseOptions, ViewportSize } from "./types";
+import type {
+  FilePayload,
+  ScreenshotOptions,
+  SetInputFilesInput,
+  StorageStateCookie,
+  StorageStateData,
+  StorageStateOrigin,
+  UrlMatcher,
+  UseOptions,
+  ViewportSize,
+} from "./types";
 
 let nextGlobalSubId = 1;
 const MAX_CACHED_NETWORK_ENTRIES = 512;
@@ -742,6 +764,335 @@ interface ActiveWaiter {
   reject: (err: Error) => void;
 }
 
+export class Dialog {
+  private readonly ownerPage: Page;
+  private readonly dialogType: string;
+  private readonly dialogMessage: string;
+  private readonly dialogDefaultValue: string;
+  private handled = false;
+
+  constructor(page: Page, type: string, message: string, defaultValue: string) {
+    this.ownerPage = page;
+    this.dialogType = type;
+    this.dialogMessage = message;
+    this.dialogDefaultValue = defaultValue;
+  }
+
+  type(): string {
+    return this.dialogType;
+  }
+
+  message(): string {
+    return this.dialogMessage;
+  }
+
+  defaultValue(): string {
+    return this.dialogDefaultValue;
+  }
+
+  page(): Page {
+    return this.ownerPage;
+  }
+
+  async accept(promptText?: string): Promise<void> {
+    if (this.handled) return;
+    this.handled = true;
+    await this.ownerPage.port.requestJson({
+      opcode: Opcode.OpCdpPassthrough,
+      slotId: this.ownerPage.slotId,
+      slotGen: this.ownerPage.slotGen,
+      timeoutMs: this.ownerPage.defaultActionTimeoutMs,
+      body: {
+        method: "Page.handleJavaScriptDialog",
+        params: {
+          accept: true,
+          ...(promptText !== undefined ? { promptText } : {}),
+        },
+      },
+    });
+  }
+
+  async dismiss(): Promise<void> {
+    if (this.handled) return;
+    this.handled = true;
+    await this.ownerPage.port.requestJson({
+      opcode: Opcode.OpCdpPassthrough,
+      slotId: this.ownerPage.slotId,
+      slotGen: this.ownerPage.slotGen,
+      timeoutMs: this.ownerPage.defaultActionTimeoutMs,
+      body: {
+        method: "Page.handleJavaScriptDialog",
+        params: { accept: false },
+      },
+    });
+  }
+}
+
+export class FileChooser {
+  private readonly ownerPage: Page;
+  private readonly multiple: boolean;
+  private readonly backendNodeId: number | null;
+
+  constructor(page: Page, multiple: boolean, backendNodeId: number | null) {
+    this.ownerPage = page;
+    this.multiple = multiple;
+    this.backendNodeId = backendNodeId;
+  }
+
+  page(): Page {
+    return this.ownerPage;
+  }
+
+  isMultiple(): boolean {
+    return this.multiple;
+  }
+
+  async setFiles(files: SetInputFilesInput): Promise<void> {
+    if (this.backendNodeId === null) {
+      throw new Error("FileChooser.setFiles failed: missing backendNodeId from browser");
+    }
+    const resolvedPaths = this.ownerPage._materializeInputFiles(files);
+    await this.ownerPage.port.requestJson({
+      opcode: Opcode.OpCdpPassthrough,
+      slotId: this.ownerPage.slotId,
+      slotGen: this.ownerPage.slotGen,
+      timeoutMs: this.ownerPage.defaultActionTimeoutMs,
+      body: {
+        method: "DOM.setFileInputFiles",
+        params: {
+          backendNodeId: this.backendNodeId,
+          files: resolvedPaths,
+        },
+      },
+    });
+    this.ownerPage.port.drainOnce();
+  }
+}
+
+export class Download {
+  private readonly ownerPage: Page;
+  private readonly guid: string;
+  private readonly downloadUrl: string;
+  private readonly filename: string;
+  private readonly filePath: string;
+  private readonly donePromise: Promise<string | null>;
+  private resolveDone!: (failureReason: string | null) => void;
+  private settled = false;
+
+  constructor(
+    page: Page,
+    guid: string,
+    url: string,
+    suggestedFilename: string,
+    downloadDir: string,
+  ) {
+    this.ownerPage = page;
+    this.guid = guid;
+    this.downloadUrl = url;
+    this.filename = suggestedFilename;
+    this.filePath = join(downloadDir, guid);
+    this.donePromise = new Promise<string | null>((res) => {
+      this.resolveDone = (reason) => {
+        if (this.settled) return;
+        this.settled = true;
+        res(reason);
+      };
+    });
+  }
+
+  /** @internal */
+  _onProgress(state: string): void {
+    if (state === "completed") {
+      this.resolveDone(null);
+    } else if (state === "canceled") {
+      this.resolveDone("canceled");
+    }
+  }
+
+  /** @internal */
+  _onAbort(reason: string): void {
+    this.resolveDone(reason);
+  }
+
+  page(): Page {
+    return this.ownerPage;
+  }
+
+  url(): string {
+    return this.downloadUrl;
+  }
+
+  suggestedFilename(): string {
+    return this.filename;
+  }
+
+  async failure(): Promise<string | null> {
+    return await this.donePromise;
+  }
+
+  async path(): Promise<string | null> {
+    const err = await this.donePromise;
+    if (err) return null;
+    return this.filePath;
+  }
+
+  async saveAs(destPath: string): Promise<void> {
+    const src = await this.path();
+    if (!src) {
+      throw new Error("Download.saveAs failed: download did not complete");
+    }
+    const absDest = resolve(destPath);
+    mkdirSync(dirname(absDest), { recursive: true });
+    copyFileSync(src, absDest);
+  }
+
+  async delete(): Promise<void> {
+    await this.donePromise;
+    if (existsSync(this.filePath)) {
+      rmSync(this.filePath, { force: true });
+    }
+  }
+
+  async cancel(): Promise<void> {
+    if (this.settled) return;
+    await this.ownerPage.port.requestJson({
+      opcode: Opcode.OpCdpPassthrough,
+      slotId: this.ownerPage.slotId,
+      slotGen: this.ownerPage.slotGen,
+      timeoutMs: this.ownerPage.defaultActionTimeoutMs,
+      body: {
+        method: "Browser.cancelDownload",
+        root: true,
+        params: {
+          guid: this.guid,
+          browserContextId: this.ownerPage.context().browserContextId,
+        },
+      },
+    });
+    this.resolveDone("canceled");
+  }
+}
+
+export class CDPSession {
+  private readonly ownerPage: Page;
+  private readonly listeners = new Map<string, Set<(params: any) => void>>();
+  private detached = false;
+
+  constructor(page: Page) {
+    this.ownerPage = page;
+  }
+
+  /** @internal */
+  _dispatchEvent(method: string, params: any): void {
+    if (this.detached) return;
+    const set = this.listeners.get(method);
+    if (!set) return;
+    for (const fn of [...set]) {
+      try {
+        fn(params);
+      } catch {
+        // user CDP listener errors do not break event dispatch
+      }
+    }
+  }
+
+  async send<T = any>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    if (this.detached) {
+      throw new Error("TargetClosedError: CDP session has been detached");
+    }
+    const { value } = await this.ownerPage.port.requestJson<T>({
+      opcode: Opcode.OpCdpPassthrough,
+      slotId: this.ownerPage.slotId,
+      slotGen: this.ownerPage.slotGen,
+      timeoutMs: this.ownerPage.defaultActionTimeoutMs,
+      body: { method, params },
+    });
+    this.ownerPage.port.drainOnce();
+    return value;
+  }
+
+  on(event: string, listener: (params: any) => void): this {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(listener);
+    return this;
+  }
+
+  once(event: string, listener: (params: any) => void): this {
+    const wrapped = (params: any) => {
+      this.off(event, wrapped);
+      listener(params);
+    };
+    return this.on(event, wrapped);
+  }
+
+  off(event: string, listener: (params: any) => void): this {
+    this.listeners.get(event)?.delete(listener);
+    return this;
+  }
+
+  async detach(): Promise<void> {
+    if (this.detached) return;
+    this.detached = true;
+    this.listeners.clear();
+    await this.ownerPage._detachCdpSession(this);
+  }
+}
+
+export class Browser {
+  private readonly leaseFactory: (
+    overrides?: UseOptions,
+  ) => Promise<{ context: BrowserContext; page: Page }>;
+  private readonly trackedContexts = new Set<BrowserContext>();
+  private connected = true;
+
+  constructor(
+    leaseFactory: (overrides?: UseOptions) => Promise<{ context: BrowserContext; page: Page }>,
+  ) {
+    this.leaseFactory = leaseFactory;
+  }
+
+  async newContext(options: UseOptions = {}): Promise<BrowserContext> {
+    if (!this.connected) {
+      throw new Error("TargetClosedError: Browser has been closed");
+    }
+    const { context } = await this.leaseFactory(options);
+    context._markPrimaryPageUnclaimed();
+    this.trackedContexts.add(context);
+    context._onClose(() => {
+      this.trackedContexts.delete(context);
+    });
+    return context;
+  }
+
+  async newPage(options: UseOptions = {}): Promise<Page> {
+    const ctx = await this.newContext(options);
+    return await ctx.newPage();
+  }
+
+  contexts(): BrowserContext[] {
+    return [...this.trackedContexts];
+  }
+
+  isConnected(): boolean {
+    return this.connected;
+  }
+
+  version(): string {
+    return "chromium-headless-shell";
+  }
+
+  async close(): Promise<void> {
+    for (const ctx of [...this.trackedContexts]) {
+      await ctx.close().catch(() => {});
+    }
+    this.trackedContexts.clear();
+  }
+}
+
 export class BrowserContext {
   readonly port: PortClient;
   readonly browserContextId: string;
@@ -749,6 +1100,8 @@ export class BrowserContext {
   readonly request: APIRequestContext;
   private readonly pagesList: Page[] = [];
   private readonly contextRoutes: RegisteredRoute[] = [];
+  private readonly closeCallbacks: Array<() => void> = [];
+  private unclaimedPrimaryPage = false;
   private closed = false;
   private leaseReleasePromise: Promise<void> | null = null;
 
@@ -896,12 +1249,40 @@ export class BrowserContext {
   }
 
   /** @internal */
+  _markPrimaryPageUnclaimed(): void {
+    this.unclaimedPrimaryPage = true;
+  }
+
+  /** @internal */
+  _markPrimaryPageClaimed(): void {
+    this.unclaimedPrimaryPage = false;
+  }
+
+  /** @internal */
+  _onClose(cb: () => void): void {
+    this.closeCallbacks.push(cb);
+  }
+
+  /** @internal */
   _contextRoutes(): RegisteredRoute[] {
     return this.contextRoutes;
   }
 
   pages(): Page[] {
     return [...this.pagesList];
+  }
+
+  async newPage(): Promise<Page> {
+    if (this.closed) {
+      throw new Error("TargetClosedError: BrowserContext has been closed");
+    }
+    if (this.unclaimedPrimaryPage && this.pagesList.length > 0) {
+      this.unclaimedPrimaryPage = false;
+      return this.pagesList[0]!;
+    }
+    throw new Error(
+      "Playweft BrowserContext currently supports one active page per isolated context; use browser.newContext() for additional isolated pages",
+    );
   }
 
   async route(
@@ -1058,9 +1439,128 @@ export class BrowserContext {
     }
   }
 
+  async grantPermissions(permissions: string[], options: { origin?: string } = {}): Promise<void> {
+    const primary = this.pagesList[0];
+    if (!primary) return;
+    await this.port.requestJson({
+      opcode: Opcode.OpCtxPermissions,
+      subcode: 1,
+      slotId: primary.slotId,
+      slotGen: primary.slotGen,
+      body: {
+        permissions,
+        ...(options.origin ? { origin: options.origin } : {}),
+      },
+    });
+  }
+
+  async clearPermissions(): Promise<void> {
+    const primary = this.pagesList[0];
+    if (!primary) return;
+    await this.port.requestJson({
+      opcode: Opcode.OpCtxPermissions,
+      subcode: 2,
+      slotId: primary.slotId,
+      slotGen: primary.slotGen,
+    });
+  }
+
+  async newCDPSession(page: Page | Frame): Promise<CDPSession> {
+    const targetPage = page instanceof Page ? page : page.page();
+    return await targetPage._createCdpSession();
+  }
+
+  async storageState(options: { path?: string } = {}): Promise<StorageStateData> {
+    const rawCookies = await this.cookies();
+    const cookies: StorageStateCookie[] = rawCookies.map((c: any) => ({
+      name: String(c.name ?? ""),
+      value: String(c.value ?? ""),
+      domain: String(c.domain ?? ""),
+      path: String(c.path ?? "/"),
+      expires: typeof c.expires === "number" ? c.expires : -1,
+      httpOnly: Boolean(c.httpOnly),
+      secure: Boolean(c.secure),
+      ...(c.sameSite === "Strict" || c.sameSite === "Lax" || c.sameSite === "None"
+        ? { sameSite: c.sameSite }
+        : {}),
+    }));
+    const originsMap = new Map<string, Array<{ name: string; value: string }>>();
+    for (const p of this.pagesList) {
+      const url = p.url();
+      if (!url || url === "about:blank" || url.startsWith("data:")) continue;
+      try {
+        const snap = await p.evaluate(() => {
+          const origin = window.location.origin;
+          if (!origin || origin === "null") return null;
+          const items: Array<{ name: string; value: string }> = [];
+          for (let i = 0; i < window.localStorage.length; i++) {
+            const k = window.localStorage.key(i);
+            if (k !== null) {
+              items.push({ name: k, value: window.localStorage.getItem(k) ?? "" });
+            }
+          }
+          return { origin, localStorage: items };
+        });
+        if (snap && snap.origin && snap.localStorage.length > 0) {
+          originsMap.set(snap.origin, snap.localStorage);
+        }
+      } catch {
+        // ignore pages whose execution context is unavailable
+      }
+    }
+    const origins: StorageStateOrigin[] = [...originsMap.entries()].map(
+      ([origin, localStorage]) => ({ origin, localStorage }),
+    );
+    const state: StorageStateData = { cookies, origins };
+    if (options.path) {
+      const absPath = resolve(options.path);
+      mkdirSync(dirname(absPath), { recursive: true });
+      writeFileSync(absPath, JSON.stringify(state, null, 2), "utf8");
+    }
+    return state;
+  }
+
+  /** @internal */
+  async _applyStorageState(stateOrPath: string | StorageStateData): Promise<void> {
+    const state: StorageStateData =
+      typeof stateOrPath === "string"
+        ? (JSON.parse(readFileSync(resolve(stateOrPath), "utf8")) as StorageStateData)
+        : stateOrPath;
+    if (Array.isArray(state.cookies) && state.cookies.length > 0) {
+      await this.addCookies(state.cookies as unknown as Array<Record<string, unknown>>);
+    }
+    if (Array.isArray(state.origins) && state.origins.length > 0) {
+      const originPayload = state.origins.filter(
+        (o) => o && typeof o.origin === "string" && Array.isArray(o.localStorage),
+      );
+      if (originPayload.length > 0) {
+        const script = `((origins) => {
+          try {
+            const key = "__pw_ss_hydrated__";
+            if (window.sessionStorage.getItem(key)) return;
+            const cur = window.location.origin;
+            for (const entry of origins) {
+              if (entry.origin === cur) {
+                for (const item of entry.localStorage) {
+                  window.localStorage.setItem(item.name, item.value);
+                }
+                window.sessionStorage.setItem(key, "1");
+                break;
+              }
+            }
+          } catch {}
+        })(${JSON.stringify(originPayload)});`;
+        await this.addInitScript(script);
+      }
+    }
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    for (const cb of this.closeCallbacks.splice(0)) {
+      cb();
+    }
     await this.request.dispose().catch(() => {});
     for (const p of [...this.pagesList]) {
       await p.close();
@@ -1101,6 +1601,12 @@ export class Page implements LocatorOwner {
   private readonly pageRoutes: RegisteredRoute[] = [];
   private readonly activeRouteTasks = new Set<Promise<void>>();
   private readonly urlWaiters = new Set<() => void>();
+  private readonly cdpSessions = new Set<CDPSession>();
+  private readonly downloadsByGuid = new Map<string, Download>();
+  private downloadDir: string | null = null;
+  private downloadsEnablePromise: Promise<void> | null = null;
+  private fileChooserEnablePromise: Promise<void> | null = null;
+  private tempFilesDir: string | null = null;
   private subscriptionReady = false;
   private drainingRoutes = false;
   private readonly unhandledRouteErrors: Error[] = [];
@@ -1671,12 +2177,76 @@ export class Page implements LocatorOwner {
         this.emit("console", msg);
         break;
       }
+      case "dialog": {
+        const dialog = new Dialog(
+          this,
+          String(d.type ?? "alert"),
+          String(d.message ?? ""),
+          String(d.defaultPrompt ?? ""),
+        );
+        const dialogListeners = this.listeners.get("dialog");
+        if (!dialogListeners || dialogListeners.size === 0) {
+          void dialog.dismiss().catch(() => {});
+        } else {
+          this.emit("dialog", dialog);
+        }
+        break;
+      }
+      case "filechooser": {
+        const chooser = new FileChooser(
+          this,
+          String(d.mode ?? "selectSingle") === "selectMultiple",
+          typeof d.backendNodeId === "number" ? d.backendNodeId : null,
+        );
+        this.emit("filechooser", chooser);
+        break;
+      }
+      case "download_begin": {
+        const guid = String(d.guid ?? "");
+        if (guid && this.downloadDir) {
+          const dl = new Download(
+            this,
+            guid,
+            String(d.url ?? ""),
+            String(d.suggestedFilename ?? ""),
+            this.downloadDir,
+          );
+          this.downloadsByGuid.set(guid, dl);
+          this.emit("download", dl);
+        }
+        break;
+      }
+      case "download_progress": {
+        const guid = String(d.guid ?? "");
+        const state = String(d.state ?? "inProgress");
+        const dl = this.downloadsByGuid.get(guid);
+        if (dl) {
+          dl._onProgress(state);
+          if (state === "completed" || state === "canceled") {
+            this.downloadsByGuid.delete(guid);
+          }
+        }
+        break;
+      }
+      case "cdp_event": {
+        const method = String(d.method ?? "");
+        if (method) {
+          for (const sess of [...this.cdpSessions]) {
+            sess._dispatchEvent(method, d.params ?? {});
+          }
+        }
+        break;
+      }
       case "close":
       case "crash": {
         this.closed = true;
         if (this.subId) {
           this.port.unregisterSubscription(this.subId);
         }
+        for (const dl of this.downloadsByGuid.values()) {
+          dl._onAbort("page closed");
+        }
+        this.downloadsByGuid.clear();
         const termErr =
           ev.kind === "crash"
             ? new Error("TargetCrashedError: Page crashed")
@@ -1793,6 +2363,9 @@ export class Page implements LocatorOwner {
   ): this;
   on(event: "response", listener: (response: Response) => void): this;
   on(event: "pageerror", listener: (error: Error) => void): this;
+  on(event: "dialog", listener: (dialog: Dialog) => void): this;
+  on(event: "download", listener: (download: Download) => void): this;
+  on(event: "filechooser", listener: (chooser: FileChooser) => void): this;
   on(
     event: "console",
     listener: (message: { type: () => string; text: () => string }) => void,
@@ -1807,8 +2380,120 @@ export class Page implements LocatorOwner {
     set.add(listener);
     if (!this.closed) {
       void this._startEventSubscription().catch(() => {});
+      if (event === "download") {
+        void this._ensureDownloadsEnabled().catch(() => {});
+      } else if (event === "filechooser") {
+        void this._ensureFileChooserEnabled().catch(() => {});
+      }
     }
     return this;
+  }
+
+  /** @internal */
+  async _createCdpSession(): Promise<CDPSession> {
+    await this._startEventSubscription();
+    const first = this.cdpSessions.size === 0;
+    const sess = new CDPSession(this);
+    this.cdpSessions.add(sess);
+    if (first) {
+      await this.port.requestJson({
+        opcode: Opcode.OpCdpPassthrough,
+        subcode: 1,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        timeoutMs: this.defaultActionTimeoutMs,
+        body: { enabled: true },
+      });
+    }
+    return sess;
+  }
+
+  /** @internal */
+  async _detachCdpSession(sess: CDPSession): Promise<void> {
+    this.cdpSessions.delete(sess);
+    if (this.cdpSessions.size === 0 && !this.closed) {
+      await this.port
+        .requestJson({
+          opcode: Opcode.OpCdpPassthrough,
+          subcode: 1,
+          slotId: this.slotId,
+          slotGen: this.slotGen,
+          timeoutMs: 2_000,
+          body: { enabled: false },
+        })
+        .catch(() => {});
+    }
+  }
+
+  /** @internal */
+  _ensureDownloadsEnabled(): Promise<void> {
+    if (this.downloadsEnablePromise) {
+      return this.downloadsEnablePromise;
+    }
+    if (!this.downloadDir) {
+      this.downloadDir = mkdtempSync(join(tmpdir(), "playweft-dl-"));
+    }
+    const dir = this.downloadDir;
+    this.downloadsEnablePromise = this.port
+      .requestJson({
+        opcode: Opcode.OpCdpPassthrough,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        timeoutMs: this.defaultActionTimeoutMs,
+        body: {
+          method: "Browser.setDownloadBehavior",
+          root: true,
+          params: {
+            behavior: "allowAndName",
+            browserContextId: this.ctx.browserContextId,
+            downloadPath: dir,
+            eventsEnabled: true,
+          },
+        },
+      })
+      .then(() => undefined);
+    return this.downloadsEnablePromise;
+  }
+
+  /** @internal */
+  _ensureFileChooserEnabled(): Promise<void> {
+    if (this.fileChooserEnablePromise) {
+      return this.fileChooserEnablePromise;
+    }
+    this.fileChooserEnablePromise = this.port
+      .requestJson({
+        opcode: Opcode.OpCdpPassthrough,
+        slotId: this.slotId,
+        slotGen: this.slotGen,
+        timeoutMs: this.defaultActionTimeoutMs,
+        body: {
+          method: "Page.setInterceptFileChooserDialog",
+          params: { enabled: true },
+        },
+      })
+      .then(() => undefined);
+    return this.fileChooserEnablePromise;
+  }
+
+  /** @internal */
+  _materializeInputFiles(files: SetInputFilesInput): string[] {
+    const items = Array.isArray(files) ? files : [files];
+    const out: string[] = [];
+    for (const item of items) {
+      if (typeof item === "string") {
+        out.push(resolve(item));
+      } else if (item && typeof item === "object" && "buffer" in item) {
+        const payload = item as FilePayload;
+        if (!this.tempFilesDir) {
+          this.tempFilesDir = mkdtempSync(join(tmpdir(), "playweft-files-"));
+        }
+        const safeName = basename(payload.name || "upload.bin") || "upload.bin";
+        const filePath = join(this.tempFilesDir, safeName);
+        writeFileSync(filePath, payload.buffer);
+        out.push(filePath);
+      }
+    }
+    return out;
   }
 
   off(
@@ -2197,6 +2882,42 @@ export class Page implements LocatorOwner {
     return this.waitForEventInternal<Response>("response", urlOrPredicate, timeoutMs);
   }
 
+  waitForEvent(
+    event: "dialog",
+    optionsOrPredicate?:
+      | ((item: Dialog) => boolean | Promise<boolean>)
+      | { predicate?: (item: Dialog) => boolean | Promise<boolean>; timeout?: number },
+  ): Promise<Dialog>;
+  waitForEvent(
+    event: "download",
+    optionsOrPredicate?:
+      | ((item: Download) => boolean | Promise<boolean>)
+      | { predicate?: (item: Download) => boolean | Promise<boolean>; timeout?: number },
+  ): Promise<Download>;
+  waitForEvent(
+    event: "filechooser",
+    optionsOrPredicate?:
+      | ((item: FileChooser) => boolean | Promise<boolean>)
+      | { predicate?: (item: FileChooser) => boolean | Promise<boolean>; timeout?: number },
+  ): Promise<FileChooser>;
+  waitForEvent(
+    event: "request" | "requestfinished" | "requestfailed",
+    optionsOrPredicate?:
+      | ((item: Request) => boolean | Promise<boolean>)
+      | { predicate?: (item: Request) => boolean | Promise<boolean>; timeout?: number },
+  ): Promise<Request>;
+  waitForEvent(
+    event: "response",
+    optionsOrPredicate?:
+      | ((item: Response) => boolean | Promise<boolean>)
+      | { predicate?: (item: Response) => boolean | Promise<boolean>; timeout?: number },
+  ): Promise<Response>;
+  waitForEvent<T = any>(
+    event: string,
+    optionsOrPredicate?:
+      | ((item: T) => boolean | Promise<boolean>)
+      | { predicate?: (item: T) => boolean | Promise<boolean>; timeout?: number },
+  ): Promise<T>;
   waitForEvent<T = any>(
     event: string,
     optionsOrPredicate?:
@@ -2282,7 +3003,13 @@ export class Page implements LocatorOwner {
       }
       set.add(onItem);
 
-      this._startEventSubscription().catch((err) => {
+      const setupTasks: Array<Promise<unknown>> = [this._startEventSubscription()];
+      if (event === "download") {
+        setupTasks.push(this._ensureDownloadsEnabled());
+      } else if (event === "filechooser") {
+        setupTasks.push(this._ensureFileChooserEnabled());
+      }
+      Promise.all(setupTasks).catch((err) => {
         finish(err instanceof Error ? err : new Error(String(err)));
       });
     });
@@ -2351,14 +3078,35 @@ export class Page implements LocatorOwner {
     await Bun.sleep(Math.max(0, timeout));
   }
 
-  async screenshot(): Promise<Buffer> {
+  async screenshot(options: ScreenshotOptions = {}): Promise<Buffer> {
+    const body: Record<string, unknown> = {};
+    if (options.type) body.type = options.type;
+    if (options.quality !== undefined) body.quality = options.quality;
+    if (options.fullPage) body.fullPage = true;
+    if (options.clip) body.clip = options.clip;
+    if (options.omitBackground) body.omitBackground = true;
     const { value } = await this.port.requestJson<{ data?: string }>({
       opcode: Opcode.OpScreenshot,
       slotId: this.slotId,
       slotGen: this.slotGen,
-      timeoutMs: this.defaultActionTimeoutMs,
+      timeoutMs: options.timeout ?? this.defaultActionTimeoutMs,
+      body,
     });
-    return Buffer.from(value.data ?? "", "base64");
+    const buf = Buffer.from(value.data ?? "", "base64");
+    if (options.path) {
+      const absPath = resolve(options.path);
+      mkdirSync(dirname(absPath), { recursive: true });
+      writeFileSync(absPath, buf);
+    }
+    return buf;
+  }
+
+  async setInputFiles(
+    selector: string,
+    files: SetInputFilesInput,
+    options: ActionOptions = {},
+  ): Promise<void> {
+    await this.locator(selector).setInputFiles(files, options);
   }
 
   locator(selector: string, options?: FilterOptions): Locator {
@@ -2425,5 +3173,13 @@ export class Page implements LocatorOwner {
         });
     }
     await this.leaseReleasePromise;
+    if (this.tempFilesDir) {
+      rmSync(this.tempFilesDir, { recursive: true, force: true });
+      this.tempFilesDir = null;
+    }
+    if (this.downloadDir) {
+      rmSync(this.downloadDir, { recursive: true, force: true });
+      this.downloadDir = null;
+    }
   }
 }

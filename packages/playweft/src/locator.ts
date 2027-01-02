@@ -1,6 +1,6 @@
 import type { PortClient } from "./ffi-client";
 import { Opcode } from "./protocol";
-import type { SelectorStep } from "./types";
+import type { ScreenshotOptions, SelectorStep, SetInputFilesInput } from "./types";
 
 export interface RoleOptions {
   name?: string | RegExp;
@@ -1107,5 +1107,62 @@ export class Locator {
       },
       { type, eventInit },
     );
+  }
+
+  async screenshot(options: ScreenshotOptions = {}): Promise<Buffer> {
+    await this.scrollIntoViewIfNeeded({ timeout: options.timeout });
+    const box = await this.boundingBox();
+    if (!box || box.width <= 0 || box.height <= 0) {
+      throw new Error("Locator.screenshot failed: element is not visible or has zero size");
+    }
+    const page = typeof this.owner.page === "function" ? this.owner.page() : (this.owner as any);
+    if (!page || typeof page.screenshot !== "function") {
+      throw new Error("Locator.screenshot is unavailable on this owner");
+    }
+    return await page.screenshot({ ...options, clip: box });
+  }
+
+  async setInputFiles(files: SetInputFilesInput, options: ActionOptions = {}): Promise<void> {
+    await this.waitFor({ state: "attached", timeout: options.timeout });
+    const handle = await this.evaluateHandle((el) => el);
+    const page = typeof this.owner.page === "function" ? this.owner.page() : (this.owner as any);
+    try {
+      const resolvedPaths: string[] =
+        page && typeof page._materializeInputFiles === "function"
+          ? page._materializeInputFiles(files)
+          : (Array.isArray(files) ? files : [files]).filter(
+              (f): f is string => typeof f === "string",
+            );
+      const hadFilesBeforeClear =
+        resolvedPaths.length === 0
+          ? await this.evaluate((el) => ((el as HTMLInputElement).files?.length ?? 0) > 0).catch(
+              () => false,
+            )
+          : false;
+      await this.owner.port.requestJson({
+        opcode: Opcode.OpCdpPassthrough,
+        slotId: this.owner.slotId,
+        slotGen: this.owner.slotGen,
+        timeoutMs: options.timeout ?? this.owner.defaultActionTimeoutMs,
+        body: {
+          method: "DOM.setFileInputFiles",
+          params: {
+            objectId: handle.objectId,
+            files: resolvedPaths,
+          },
+        },
+      });
+      if (resolvedPaths.length === 0 && hadFilesBeforeClear) {
+        await this.evaluate((el) => {
+          const inp = el as HTMLInputElement;
+          inp.value = "";
+          inp.dispatchEvent(new Event("input", { bubbles: true }));
+          inp.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+      }
+      this.owner.port.drainOnce();
+    } finally {
+      await handle.dispose().catch(() => {});
+    }
   }
 }

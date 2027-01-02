@@ -1125,6 +1125,29 @@ async function startManagedWebServers(
   return unwindAll;
 }
 
+async function runGlobalHook(
+  hook: PlaywrightTestConfig["globalSetup"],
+  configDir: string,
+  config: PlaywrightTestConfig,
+): Promise<(() => unknown | Promise<unknown>) | null> {
+  if (!hook) return null;
+  let fn: ((cfg: PlaywrightTestConfig) => unknown | Promise<unknown>) | null = null;
+  if (typeof hook === "function") {
+    fn = hook;
+  } else if (typeof hook === "string") {
+    const abs = resolve(configDir, hook);
+    const mod = await import(abs);
+    const exported = mod.default ?? mod;
+    if (typeof exported !== "function") {
+      throw new Error(`Global hook module '${hook}' must export a default function`);
+    }
+    fn = exported as (cfg: PlaywrightTestConfig) => unknown | Promise<unknown>;
+  }
+  if (!fn) return null;
+  const ret = await fn(config);
+  return typeof ret === "function" ? (ret as () => unknown | Promise<unknown>) : null;
+}
+
 export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunSummary> {
   const startedAt = performance.now();
   const cwd = resolve(cli.cwd ?? process.cwd());
@@ -1192,6 +1215,9 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
   let engine: EngineController | null = null;
   let daemonPid: number | null = null;
   let stopWebServers: (() => Promise<void>) | null = null;
+  let globalSetupExecuted = false;
+  let globalSetupTeardown: (() => unknown | Promise<unknown>) | null = null;
+  let globalTeardownErr: Error | null = null;
   let peakActiveLeases = 0;
   let runCancelled = false;
   const allLanes = new Set<TerminableWorkerLane>();
@@ -1398,7 +1424,10 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
             fullyParallel,
             tests,
             quietPass,
-          ),
+          ).map((u) => ({
+            ...u,
+            ...(config.outputDir ? { outputDir: resolve(configDir, config.outputDir) } : {}),
+          })),
         );
       }
       return {
@@ -1566,6 +1595,8 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     }
 
     stopWebServers = await startManagedWebServers(wsList, configDir, cwd);
+    globalSetupExecuted = true;
+    globalSetupTeardown = await runGlobalHook(config.globalSetup, configDir, config);
 
     const shardStr = cli.shard ? `${cli.shard.index}/${cli.shard.total}` : "1/1";
 
@@ -1995,12 +2026,33 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
     if (engine) {
       peakActiveLeases = Math.max(peakActiveLeases, await engine.finishAndShutdown());
     }
+    if (globalSetupTeardown) {
+      try {
+        await globalSetupTeardown();
+      } catch (err) {
+        if (!globalTeardownErr) {
+          globalTeardownErr = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+    }
+    if (globalSetupExecuted && config.globalTeardown && !cli.listOnly) {
+      try {
+        await runGlobalHook(config.globalTeardown, configDir, config);
+      } catch (err) {
+        if (!globalTeardownErr) {
+          globalTeardownErr = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+    }
     if (stopWebServers) {
       await stopWebServers();
     }
   }
   if (shutdownTimeoutErr) {
     throw shutdownTimeoutErr;
+  }
+  if (globalTeardownErr) {
+    throw globalTeardownErr;
   }
 
   const durationMs = performance.now() - startedAt;
@@ -2120,6 +2172,7 @@ async function executeWorkUnitInLanes(
     serialGroup: unit.serialGroup,
     lockKey: unit.lockKey,
     quietPass: unit.quietPass,
+    outputDir: unit.outputDir,
   };
 
   const reportCleanupFailure = (t: CollectedTest, attempt: number, rawErr: string) => {

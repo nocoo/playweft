@@ -12,6 +12,45 @@ export interface DeviceDescriptor {
   defaultBrowserType: "chromium" | "webkit" | "firefox";
 }
 
+export interface StorageStateCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires: number;
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite?: "Strict" | "Lax" | "None";
+}
+
+export interface StorageStateOrigin {
+  origin: string;
+  localStorage: Array<{ name: string; value: string }>;
+}
+
+export interface StorageStateData {
+  cookies: StorageStateCookie[];
+  origins: StorageStateOrigin[];
+}
+
+export interface ScreenshotOptions {
+  path?: string;
+  type?: "png" | "jpeg";
+  quality?: number;
+  fullPage?: boolean;
+  clip?: { x: number; y: number; width: number; height: number };
+  omitBackground?: boolean;
+  timeout?: number;
+}
+
+export interface FilePayload {
+  name: string;
+  mimeType: string;
+  buffer: Buffer | Uint8Array;
+}
+
+export type SetInputFilesInput = string | string[] | FilePayload | FilePayload[];
+
 export interface UseOptions {
   baseURL?: string;
   headless?: boolean;
@@ -29,6 +68,8 @@ export interface UseOptions {
   colorScheme?: "light" | "dark" | "no-preference" | null;
   defaultBrowserType?: string;
   browserName?: string;
+  storageState?: string | StorageStateData;
+  acceptDownloads?: boolean;
   /** Opt-in shift-left guard: fail tests on unexempted pageerror, console.error, or HTTP >= 500. */
   strictReadiness?: boolean;
   /** Exempt status codes (e.g. 503), URL substrings, or RegExps under `strictReadiness`. */
@@ -74,6 +115,9 @@ export interface PlaywrightTestConfig {
   retries?: number | "smart";
   workers?: number | string;
   reporter?: unknown;
+  outputDir?: string;
+  globalSetup?: string | ((config: PlaywrightTestConfig) => unknown | Promise<unknown>);
+  globalTeardown?: string | ((config: PlaywrightTestConfig) => unknown | Promise<unknown>);
   use?: UseOptions;
   projects?: PlaywrightProjectConfig[];
   webServer?: WebServerConfig | WebServerConfig[];

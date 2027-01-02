@@ -1,9 +1,10 @@
-import { relative } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { basename, join, relative, resolve } from "node:path";
 import { setDefaultExpectTimeout, withSoftErrorCollector } from "./expect";
 import { type PortClient, redactSensitiveNative } from "./ffi-client";
 import { APIRequestContext } from "./network";
 import { resolveEffectiveTimezoneId } from "./daemon-client";
-import { allocatePageSubId, BrowserContext, Page } from "./page";
+import { allocatePageSubId, Browser, BrowserContext, Page } from "./page";
 import { Opcode } from "./protocol";
 import {
   type CollectedTest,
@@ -12,6 +13,7 @@ import {
   getStepPathForError,
   runWithRuntimeTestInfo,
   type SuiteNode,
+  type TestAttachment,
   type TestInfo,
   TestSkippedSignal,
 } from "./test-api";
@@ -29,6 +31,61 @@ export interface WorkUnitMeta {
   lockKey?: string;
   lockKeys?: string[];
   quietPass?: boolean;
+  outputDir?: string;
+}
+
+function sanitizeOutputSegment(raw: string): string {
+  return (
+    raw
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 80) || "test"
+  );
+}
+
+function buildTestInfoHelpers(
+  baseOutputDir: string,
+  file: string,
+  attachments: TestAttachment[],
+): Pick<TestInfo, "outputDir" | "attachments" | "attach" | "outputPath" | "snapshotPath"> {
+  const ensureDir = () => {
+    mkdirSync(baseOutputDir, { recursive: true });
+    return baseOutputDir;
+  };
+  return {
+    outputDir: baseOutputDir,
+    attachments,
+    outputPath(...pathSegments: string[]): string {
+      const dir = ensureDir();
+      return pathSegments.length > 0 ? join(dir, ...pathSegments) : dir;
+    },
+    snapshotPath(...pathSegments: string[]): string {
+      const snapDir = `${file}-snapshots`;
+      return pathSegments.length > 0 ? join(snapDir, ...pathSegments) : snapDir;
+    },
+    async attach(
+      name: string,
+      options: { body?: string | Buffer; contentType?: string; path?: string } = {},
+    ): Promise<void> {
+      const contentType =
+        options.contentType ??
+        (typeof options.body === "string" ? "text/plain" : "application/octet-stream");
+      if (options.path) {
+        attachments.push({ name, contentType, path: resolve(options.path) });
+        return;
+      }
+      const buf =
+        options.body === undefined
+          ? Buffer.alloc(0)
+          : typeof options.body === "string"
+            ? Buffer.from(options.body, "utf8")
+            : Buffer.from(options.body);
+      const safeName = basename(sanitizeOutputSegment(name)) || "attachment";
+      const target = join(ensureDir(), `${attachments.length + 1}-${safeName}`);
+      writeFileSync(target, buf);
+      attachments.push({ name, contentType, body: buf, path: target });
+    },
+  };
 }
 
 function evaluateStrictReadinessViolation(page: Page | null, useOpts: UseOptions): Error | null {
@@ -188,6 +245,7 @@ export async function runSuiteAfterAllHooks(
     project: { name: projectName },
     timeout,
     annotations: [],
+    ...buildTestInfoHelpers(resolve(process.cwd(), "test-results"), "", []),
     setTimeout(ms: number) {
       dummyInfo.timeout = ms;
     },
@@ -326,6 +384,11 @@ export async function executeSingleCaseInLane(
   }
 
   const deadlineCtrl = new AttemptDeadlineController(caseTimeout);
+  const caseOutputDir = resolve(
+    unit.outputDir ?? resolve(cwd, "test-results"),
+    `${sanitizeOutputSegment(unit.projectName)}-${sanitizeOutputSegment(t.titlePath.join("-"))}-retry${attempt - 1}`,
+  );
+  const attachments: TestAttachment[] = [];
   const testInfo: TestInfo = {
     title: t.title,
     titlePath: t.titlePath,
@@ -334,6 +397,7 @@ export async function executeSingleCaseInLane(
     project: { name: unit.projectName },
     timeout: caseTimeout,
     annotations: [...(t.annotations ?? [])],
+    ...buildTestInfoHelpers(caseOutputDir, t.file, attachments),
     setTimeout(ms: number) {
       testInfo.timeout = ms;
       deadlineCtrl.reschedule(ms);
@@ -348,12 +412,12 @@ export async function executeSingleCaseInLane(
     context: null,
   };
 
-  // Every test attempt leases an exclusive isolated `BrowserContext` (`P0-01`).
-  const ensureContextAndPage = async (): Promise<{ context: BrowserContext; page: Page }> => {
-    if (holder.context && holder.page) {
-      return { context: holder.context, page: holder.page };
-    }
-    const effectiveTimezoneId = mergedUse.timezoneId ?? resolveEffectiveTimezoneId();
+  const leaseIsolatedContext = async (
+    overrides: UseOptions = {},
+    trackInAttemptTeardown = true,
+  ): Promise<{ context: BrowserContext; page: Page }> => {
+    const effectiveUse: UseOptions = { ...mergedUse, ...overrides };
+    const effectiveTimezoneId = effectiveUse.timezoneId ?? resolveEffectiveTimezoneId();
     const preSubId = allocatePageSubId();
     const earlyEvents: Array<{ seq: number; rawEv: unknown }> = [];
     port.registerSubscription(preSubId, (seq, rawEv) => {
@@ -373,18 +437,20 @@ export async function executeSingleCaseInLane(
         timeoutMs: testInfo.timeout,
         body: {
           auto_subscribe_sub_id: preSubId,
-          viewport_width: mergedUse.viewport === null ? 1280 : (mergedUse.viewport?.width ?? 1280),
-          viewport_height: mergedUse.viewport === null ? 720 : (mergedUse.viewport?.height ?? 720),
-          device_scale_factor: mergedUse.deviceScaleFactor ?? 1,
-          is_mobile: Boolean(mergedUse.isMobile),
-          has_touch: Boolean(mergedUse.hasTouch),
-          user_agent: mergedUse.userAgent ?? null,
+          viewport_width:
+            effectiveUse.viewport === null ? 1280 : (effectiveUse.viewport?.width ?? 1280),
+          viewport_height:
+            effectiveUse.viewport === null ? 720 : (effectiveUse.viewport?.height ?? 720),
+          device_scale_factor: effectiveUse.deviceScaleFactor ?? 1,
+          is_mobile: Boolean(effectiveUse.isMobile),
+          has_touch: Boolean(effectiveUse.hasTouch),
+          user_agent: effectiveUse.userAgent ?? null,
           timezone_id: effectiveTimezoneId,
-          color_scheme: mergedUse.colorScheme ?? null,
-          offline: Boolean(mergedUse.offline),
-          extra_http_headers: mergedUse.extraHTTPHeaders ?? null,
-          http_credentials: mergedUse.httpCredentials
-            ? [mergedUse.httpCredentials.username, mergedUse.httpCredentials.password]
+          color_scheme: effectiveUse.colorScheme ?? null,
+          offline: Boolean(effectiveUse.offline),
+          extra_http_headers: effectiveUse.extraHTTPHeaders ?? null,
+          http_credentials: effectiveUse.httpCredentials
+            ? [effectiveUse.httpCredentials.username, effectiveUse.httpCredentials.password]
             : null,
         },
       }));
@@ -401,7 +467,7 @@ export async function executeSingleCaseInLane(
       lease.browserContextId,
       lease.slotId,
       lease.slotGen,
-      mergedUse,
+      effectiveUse,
     );
     const page = new Page({
       port,
@@ -409,19 +475,41 @@ export async function executeSingleCaseInLane(
       slotId: lease.slotId,
       slotGen: lease.slotGen,
       initialEventSeq: lease.eventSeq,
-      useOptions: mergedUse,
+      useOptions: effectiveUse,
       defaultTimeoutMs: testInfo.timeout,
       expectTimeoutMs: expectTimeout,
       ...(lease.subscribed ? { preSubscribedSubId: preSubId, earlyEvents } : {}),
     });
     ctx._attachPrimaryPage(page);
+    if (effectiveUse.storageState) {
+      await ctx._applyStorageState(effectiveUse.storageState);
+    }
+    if (effectiveUse.acceptDownloads) {
+      await page._ensureDownloadsEnabled();
+    }
+
+    if (trackInAttemptTeardown) {
+      deadlineCtrl.onAbort(() => {
+        void ctx.close().catch(() => {});
+      });
+    }
+    return { context: ctx, page };
+  };
+
+  // Every test attempt leases an exclusive isolated `BrowserContext` (`P0-01`).
+  const ensureContextAndPage = async (
+    claimPage: boolean,
+  ): Promise<{ context: BrowserContext; page: Page }> => {
+    if (holder.context && holder.page) {
+      if (claimPage) holder.context._markPrimaryPageClaimed();
+      return { context: holder.context, page: holder.page };
+    }
+    const { context: ctx, page } = await leaseIsolatedContext({}, true);
+    if (!claimPage) {
+      ctx._markPrimaryPageUnclaimed();
+    }
     holder.context = ctx;
     holder.page = page;
-
-    // On attempt timeout, immediately release the browser slot so ongoing DOM/nav calls abort (`P1-13`)!
-    deadlineCtrl.onAbort(() => {
-      void ctx.close().catch(() => {});
-    });
 
     teardowns.push(async () => {
       const routeErr = await page._drainActiveRoutes(2_000);
@@ -452,6 +540,9 @@ export async function executeSingleCaseInLane(
   const getFixtureScope = (name: string): "test" | "worker" | null => {
     if (name in t.fixtures) {
       return t.fixtures[name]!.scope;
+    }
+    if (name === "browser") {
+      return "worker";
     }
     if (name === "page" || name === "context" || name === "request") {
       return "test";
@@ -506,6 +597,32 @@ export async function executeSingleCaseInLane(
       return created.value;
     }
 
+    if (name === "browser") {
+      if (requiringScope === "worker") {
+        const workerBrowserKey = "__builtin__:browser";
+        const existing = slot.workerFixtures.get(workerBrowserKey);
+        if (existing) {
+          resolvedFixtures.browser = existing.value;
+          return existing.value;
+        }
+        const workerBrowser = new Browser((opts) => leaseIsolatedContext(opts, false));
+        slot.workerFixtures.set(workerBrowserKey, {
+          value: workerBrowser,
+          teardown: async () => {
+            await workerBrowser.close();
+          },
+        });
+        resolvedFixtures.browser = workerBrowser;
+        return workerBrowser;
+      }
+      const testBrowser = new Browser((opts) => leaseIsolatedContext(opts, true));
+      resolvedFixtures.browser = testBrowser;
+      teardowns.push(async () => {
+        await testBrowser.close();
+      });
+      return testBrowser;
+    }
+
     if (requiringScope === "worker") {
       throw new Error(
         `Worker-scoped fixture cannot depend on test-scoped builtin fixture '${name}'`,
@@ -513,12 +630,12 @@ export async function executeSingleCaseInLane(
     }
 
     if (name === "page") {
-      const { page } = await ensureContextAndPage();
+      const { page } = await ensureContextAndPage(true);
       resolvedFixtures.page = page;
       return page;
     }
     if (name === "context") {
-      const { context } = await ensureContextAndPage();
+      const { context } = await ensureContextAndPage(false);
       resolvedFixtures.context = context;
       return context;
     }
@@ -999,6 +1116,10 @@ export async function runCaseAfterEachOnCleanLane(
       }
     }
   }
+  const cleanOutDir = resolve(
+    unit.outputDir ?? resolve(process.cwd(), "test-results"),
+    `${sanitizeOutputSegment(unit.projectName)}-${sanitizeOutputSegment(t.titlePath.join("-"))}-clean`,
+  );
   const testInfo: TestInfo = {
     title: t.title,
     titlePath: t.titlePath,
@@ -1007,6 +1128,7 @@ export async function runCaseAfterEachOnCleanLane(
     project: { name: unit.projectName },
     timeout: unit.projectTimeout,
     annotations: [...(t.annotations ?? [])],
+    ...buildTestInfoHelpers(cleanOutDir, t.file, []),
     status: "timedOut",
     setTimeout(ms: number) {
       testInfo.timeout = ms;

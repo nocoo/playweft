@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { APIRequestContext } from "./network";
-import type { BrowserContext, Page } from "./page";
+import type { Browser, BrowserContext, Page } from "./page";
 import type { DeviceDescriptor, PlaywrightTestConfig, UseOptions } from "./types";
 
 export function defineConfig(config: PlaywrightTestConfig): PlaywrightTestConfig {
@@ -44,6 +44,15 @@ export const devices: Record<string, DeviceDescriptor> = {
     hasTouch: false,
     defaultBrowserType: "webkit",
   },
+  "Pixel 5": {
+    viewport: { width: 393, height: 851 },
+    userAgent:
+      "Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36",
+    deviceScaleFactor: 2.75,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: "chromium",
+  },
   "Pixel 7": {
     viewport: { width: 412, height: 915 },
     userAgent:
@@ -53,11 +62,47 @@ export const devices: Record<string, DeviceDescriptor> = {
     hasTouch: true,
     defaultBrowserType: "chromium",
   },
+  "iPhone 12": {
+    viewport: { width: 390, height: 844 },
+    userAgent:
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    deviceScaleFactor: 3,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: "webkit",
+  },
+  "iPhone 13": {
+    viewport: { width: 390, height: 844 },
+    userAgent:
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    deviceScaleFactor: 3,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: "webkit",
+  },
+  "iPhone 14": {
+    viewport: { width: 390, height: 844 },
+    userAgent:
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+    deviceScaleFactor: 3,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: "webkit",
+  },
   "iPhone 15": {
     viewport: { width: 393, height: 852 },
     userAgent:
       "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
     deviceScaleFactor: 3,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: "webkit",
+  },
+  "iPad (gen 7)": {
+    viewport: { width: 810, height: 1080 },
+    userAgent:
+      "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
     defaultBrowserType: "webkit",
@@ -103,6 +148,13 @@ export interface TestDetails {
   annotation?: TestAnnotation | TestAnnotation[];
 }
 
+export interface TestAttachment {
+  name: string;
+  contentType: string;
+  path?: string;
+  body?: Buffer;
+}
+
 export interface TestInfo {
   title: string;
   titlePath: string[];
@@ -111,8 +163,16 @@ export interface TestInfo {
   project: { name: string };
   timeout: number;
   annotations: TestAnnotation[];
+  attachments: TestAttachment[];
+  outputDir: string;
   status?: "passed" | "failed" | "skipped" | "timedOut";
   setTimeout: (ms: number) => void;
+  attach: (
+    name: string,
+    options?: { body?: string | Buffer; contentType?: string; path?: string },
+  ) => Promise<void>;
+  outputPath: (...pathSegments: string[]) => string;
+  snapshotPath: (...pathSegments: string[]) => string;
 }
 
 export class TestSkippedSignal extends Error {
@@ -583,6 +643,7 @@ function hashHex(input: string): string {
 }
 
 export interface BuiltinTestFixtures {
+  browser: Browser;
   page: Page;
   context: BrowserContext;
   request: APIRequestContext;

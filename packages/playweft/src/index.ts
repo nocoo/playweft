@@ -46,7 +46,19 @@ export {
   type RouteFulfillOptions,
   type RouteHandler,
 } from "./network";
-export { BrowserContext, Clock, Frame, Keyboard, Mouse, Page } from "./page";
+export {
+  Browser,
+  BrowserContext,
+  CDPSession,
+  Clock,
+  Dialog,
+  Download,
+  FileChooser,
+  Frame,
+  Keyboard,
+  Mouse,
+  Page,
+} from "./page";
 export type { RunnerCliOptions, RunSummary } from "./runner";
 export async function runPlayweftSuite(
   options: import("./runner").RunnerCliOptions = {},
@@ -54,11 +66,17 @@ export async function runPlayweftSuite(
   const { runPlayweftSuite: run } = await import("./runner");
   return run(options);
 }
-export { defineConfig, devices, type TestInfo, test } from "./test-api";
+export { defineConfig, devices, type TestAttachment, type TestInfo, test } from "./test-api";
 export type {
   DeviceDescriptor,
+  FilePayload,
   PlaywrightProjectConfig,
   PlaywrightTestConfig,
+  ScreenshotOptions,
+  SetInputFilesInput,
+  StorageStateCookie,
+  StorageStateData,
+  StorageStateOrigin,
   UrlMatcher,
   UseOptions,
   ViewportSize,
