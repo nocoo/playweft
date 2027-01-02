@@ -12,6 +12,7 @@ import {
   resolvePlaywrightBrowserVersion,
 } from "../src/browser-install";
 import { parseCliArgs } from "../src/cli-main";
+import { resolvePlatformPackageName } from "../src/ffi-client";
 import { runPlayweftSuite } from "../src/runner";
 
 describe("Decoupled browser install & standard cache alignment", () => {
@@ -217,6 +218,14 @@ describe("Decoupled browser install & standard cache alignment", () => {
 
     expect(parseCliArgs(["install", "--help"]).command).toBe("help");
     expect(() => parseCliArgs(["install", "--unknown-flag"])).toThrow("Unknown CLI option");
+  });
+
+  test("maps host platform/arch to optionalDependencies native package names", () => {
+    expect(resolvePlatformPackageName("darwin", "arm64")).toBe("@nocoo/playweft-darwin-arm64");
+    expect(resolvePlatformPackageName("darwin", "x64")).toBe("@nocoo/playweft-darwin-x64");
+    expect(resolvePlatformPackageName("linux", "x64")).toBe("@nocoo/playweft-linux-x64");
+    expect(resolvePlatformPackageName("linux", "arm64")).toBe("@nocoo/playweft-linux-arm64");
+    expect(resolvePlatformPackageName("win32", "x64")).toBeNull();
   });
 });
 

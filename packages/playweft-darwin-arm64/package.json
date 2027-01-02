@@ -1,0 +1,15 @@
+{
+  "name": "@nocoo/playweft-darwin-arm64",
+  "version": "0.2.0",
+  "description": "Prebuilt macOS arm64 native binaries for @nocoo/playweft",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "native"
+  ]
+}

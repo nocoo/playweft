@@ -36,6 +36,32 @@ export class PlayweftWireError extends Error {
   }
 }
 
+export function resolvePlatformPackageName(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string | null {
+  if (platform === "darwin" && arch === "arm64") return "@nocoo/playweft-darwin-arm64";
+  if (platform === "darwin" && arch === "x64") return "@nocoo/playweft-darwin-x64";
+  if (platform === "linux" && arch === "x64") return "@nocoo/playweft-linux-x64";
+  if (platform === "linux" && arch === "arm64") return "@nocoo/playweft-linux-arm64";
+  return null;
+}
+
+function resolveOptionalPlatformNativeDir(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string | null {
+  const pkgName = resolvePlatformPackageName(platform, arch);
+  if (!pkgName) return null;
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgJsonPath = req.resolve(`${pkgName}/package.json`);
+    return resolve(dirname(pkgJsonPath), "native");
+  } catch {
+    return null;
+  }
+}
+
 export function resolveNativeLibPath(): string {
   if (process.env.PLAYWEFT_NATIVE_LIB && existsSync(process.env.PLAYWEFT_NATIVE_LIB)) {
     return process.env.PLAYWEFT_NATIVE_LIB;
@@ -43,7 +69,9 @@ export function resolveNativeLibPath(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   const ext = process.platform === "darwin" ? "dylib" : process.platform === "win32" ? "dll" : "so";
   const libName = `libplayweft.${ext}`;
+  const platformNativeDir = resolveOptionalPlatformNativeDir();
   const candidates = [
+    ...(platformNativeDir ? [resolve(platformNativeDir, libName)] : []),
     resolve(here, "../native", libName),
     resolve(here, "../../../target/release", libName),
     resolve(here, "../../../target/debug", libName),
@@ -54,7 +82,7 @@ export function resolveNativeLibPath(): string {
     }
   }
   throw new Error(
-    `Playweft native library (${libName}) not found. Run 'bun run build:rust' first.`,
+    `Playweft native library (${libName}) not found. Install the platform binary package (${resolvePlatformPackageName() ?? "unsupported platform"}) or run 'bun run build:rust'.`,
   );
 }
 
@@ -64,7 +92,9 @@ export function resolveWatchdogBinPath(): string {
   }
   const here = dirname(fileURLToPath(import.meta.url));
   const binName = process.platform === "win32" ? "playweft-watchdog.exe" : "playweft-watchdog";
+  const platformNativeDir = resolveOptionalPlatformNativeDir();
   const candidates = [
+    ...(platformNativeDir ? [resolve(platformNativeDir, binName)] : []),
     resolve(here, "../native", binName),
     resolve(here, "../../../target/release", binName),
     resolve(here, "../../../target/debug", binName),
@@ -75,7 +105,7 @@ export function resolveWatchdogBinPath(): string {
     }
   }
   throw new Error(
-    `Playweft watchdog binary (${binName}) not found. Run 'bun run build:rust' first.`,
+    `Playweft watchdog binary (${binName}) not found. Install the platform binary package (${resolvePlatformPackageName() ?? "unsupported platform"}) or run 'bun run build:rust'.`,
   );
 }
 
@@ -88,7 +118,9 @@ export function resolveDaemonBinPath(): string {
   }
   const here = dirname(fileURLToPath(import.meta.url));
   const binName = process.platform === "win32" ? "playweftd.exe" : "playweftd";
+  const platformNativeDir = resolveOptionalPlatformNativeDir();
   const candidates = [
+    ...(platformNativeDir ? [resolve(platformNativeDir, binName)] : []),
     resolve(here, "../native", binName),
     resolve(here, "../../../target/daemon-release", binName),
     resolve(here, "../../../target/release", binName),
@@ -99,7 +131,9 @@ export function resolveDaemonBinPath(): string {
       return cand;
     }
   }
-  throw new Error(`Playweft daemon binary (${binName}) not found. Run 'bun run build:rust' first.`);
+  throw new Error(
+    `Playweft daemon binary (${binName}) not found. Install the platform binary package (${resolvePlatformPackageName() ?? "unsupported platform"}) or run 'bun run build:rust'.`,
+  );
 }
 
 type BunFfiModule = typeof import("bun:ffi");

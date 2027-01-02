@@ -36,6 +36,10 @@ interface VersionTarget {
 const VERSION_TARGETS: VersionTarget[] = [
   { path: "package.json", pattern: "json-version" },
   { path: "packages/playweft/package.json", pattern: "json-version" },
+  { path: "packages/playweft-darwin-arm64/package.json", pattern: "json-version" },
+  { path: "packages/playweft-darwin-x64/package.json", pattern: "json-version" },
+  { path: "packages/playweft-linux-arm64/package.json", pattern: "json-version" },
+  { path: "packages/playweft-linux-x64/package.json", pattern: "json-version" },
   { path: "Cargo.toml", pattern: "cargo-version" },
   { path: "packages/playweft/src/index.ts", pattern: "const-version" },
   { path: "packages/playweft/src/cli-main.ts", pattern: "const-version" },
@@ -196,7 +200,9 @@ function updateVersionInFile(
       console.error(`  [fail] ${target.path} — pattern not found: ${pattern}`);
       return false;
     }
-    updated = content.replace(pattern, replacement);
+    const escaped = oldVersion.replace(/\./g, "\\.");
+    const optDepRe = new RegExp(`("@nocoo/playweft-[^"]+":\\s*)"${escaped}"`, "g");
+    updated = content.replace(pattern, replacement).replace(optDepRe, `$1"${newVersion}"`);
   } else if (target.pattern === "cargo-version") {
     const escaped = oldVersion.replace(/\./g, "\\.");
     const re = new RegExp(`^version\\s*=\\s*"${escaped}"`, "m");
@@ -316,6 +322,15 @@ export function syncBunLockWorkspaceVersions(
     }
 
     lines[versionLine] = `${found[1] ?? ""}"version": "${newVersion}"${found[3] ?? ""}`;
+    const escapedOld = oldVersion.replace(/\./g, "\\.");
+    const optDepRe = new RegExp(`("@nocoo/playweft-[^"]+":\\s*)"${escapedOld}"`, "g");
+    for (let i = block.start + 1; i < block.end; i++) {
+      const line = lines[i];
+      if (line && optDepRe.test(line)) {
+        lines[i] = line.replace(optDepRe, `$1"${newVersion}"`);
+      }
+      optDepRe.lastIndex = 0;
+    }
     updated.push(dir || "(root)");
   }
 

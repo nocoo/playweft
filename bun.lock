@@ -15,17 +15,47 @@
         "playwright": "./cli.js",
         "playweft": "./cli.js",
       },
+      "optionalDependencies": {
+        "@nocoo/playweft-darwin-arm64": "0.2.0",
+        "@nocoo/playweft-darwin-x64": "0.2.0",
+        "@nocoo/playweft-linux-arm64": "0.2.0",
+        "@nocoo/playweft-linux-x64": "0.2.0",
+      },
+    },
+    "packages/playweft-darwin-arm64": {
+      "name": "@nocoo/playweft-darwin-arm64",
+      "version": "0.2.0",
+    },
+    "packages/playweft-darwin-x64": {
+      "name": "@nocoo/playweft-darwin-x64",
+      "version": "0.2.0",
+    },
+    "packages/playweft-linux-arm64": {
+      "name": "@nocoo/playweft-linux-arm64",
+      "version": "0.2.0",
+    },
+    "packages/playweft-linux-x64": {
+      "name": "@nocoo/playweft-linux-x64",
+      "version": "0.2.0",
     },
   },
   "packages": {
     "@nocoo/playweft": ["@nocoo/playweft@workspace:packages/playweft"],
 
-    "@types/bun": ["@types/bun@1.5.0", "", { "dependencies": { "bun-types": "1.5.0" } }, "sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ=="],
+    "@nocoo/playweft-darwin-arm64": ["@nocoo/playweft-darwin-arm64@workspace:packages/playweft-darwin-arm64"],
 
-    "@types/node": ["@types/node@26.6.12", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],
+    "@nocoo/playweft-darwin-x64": ["@nocoo/playweft-darwin-x64@workspace:packages/playweft-darwin-x64"],
 
-    "bun-types": ["bun-types@1.5.0", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
+    "@nocoo/playweft-linux-arm64": ["@nocoo/playweft-linux-arm64@workspace:packages/playweft-linux-arm64"],
 
-    "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
+    "@nocoo/playweft-linux-x64": ["@nocoo/playweft-linux-x64@workspace:packages/playweft-linux-x64"],
+
+    "@types/bun": ["@types/bun@1.5.0", "https://packagefeedproxy.microsoft.io/npm/@types/bun/-/bun-1.5.0.tgz", { "dependencies": { "bun-types": "1.5.0" } }, "sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ=="],
+
+    "@types/node": ["@types/node@26.6.12", "https://packagefeedproxy.microsoft.io/npm/@types/node/-/node-26.6.12.tgz", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],
+
+    "bun-types": ["bun-types@1.5.0", "https://packagefeedproxy.microsoft.io/npm/bun-types/-/bun-types-1.5.0.tgz", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
+
+    "undici-types": ["undici-types@8.9.0", "https://packagefeedproxy.microsoft.io/npm/undici-types/-/undici-types-8.9.0.tgz", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
   }
 }

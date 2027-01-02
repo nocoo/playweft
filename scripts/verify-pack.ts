@@ -2,15 +2,40 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+const PLATFORM_TARGETS = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"] as const;
+
+async function packPackage(pkgDir: string, destination: string): Promise<string> {
+  const before = new Set(readdirSync(destination));
+  const packProc = Bun.spawn(["bun", "pm", "pack", "--destination", destination], {
+    cwd: pkgDir,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const packCode = await packProc.exited;
+  const packOut = await new Response(packProc.stdout).text();
+  const packErr = await new Response(packProc.stderr).text();
+  if (packCode !== 0) {
+    throw new Error(`bun pm pack failed for ${pkgDir} (exit=${packCode}):\n${packOut}\n${packErr}`);
+  }
+  const created = readdirSync(destination).find((f) => f.endsWith(".tgz") && !before.has(f));
+  if (!created) {
+    throw new Error(`No .tgz artifact produced for ${pkgDir} in ${destination}`);
+  }
+  return join(destination, created);
+}
+
 /**
- * Packs `@nocoo/playweft` into an actual `.tgz` release tarball, installs it into an isolated
- * clean consumer directory outside the monorepo, and verifies both `exports` imports and the
- * `playwright` CLI binary (`P2-09`).
+ * Packs `@nocoo/playweft` (pure JS/TS main package) and its cross-platform `optionalDependencies`
+ * native binary packages into real `.tgz` release tarballs, installs them with `--ignore-scripts`
+ * into an isolated consumer outside the monorepo, and verifies zero-postinstall native resolution
+ * in both `daemon` and `ffi` modes (`P1`).
  */
 async function main() {
   const repoRoot = resolve(import.meta.dir, "..");
   const pkgDir = resolve(repoRoot, "packages/playweft");
-  const nativeDir = resolve(pkgDir, "native");
+  const hostTarget = `${process.platform}-${process.arch}`;
+  const hostPkgDir = resolve(repoRoot, `packages/playweft-${hostTarget}`);
+  const nativeDir = resolve(hostPkgDir, "native");
   const dylibOk =
     existsSync(join(nativeDir, "libplayweft.dylib")) ||
     existsSync(join(nativeDir, "libplayweft.so"));
@@ -18,7 +43,7 @@ async function main() {
   const daemonOk = existsSync(join(nativeDir, "playweftd"));
   if (!dylibOk || !watchdogOk || !daemonOk) {
     throw new Error(
-      `packages/playweft/native is missing built binaries (dylib=${dylibOk}, watchdog=${watchdogOk}, playweftd=${daemonOk}). Run 'bun run build:rust' first.`,
+      `packages/playweft-${hostTarget}/native is missing built binaries (dylib=${dylibOk}, watchdog=${watchdogOk}, playweftd=${daemonOk}). Run 'bun run build:rust' first.`,
     );
   }
 
@@ -32,23 +57,13 @@ async function main() {
   };
 
   try {
-    const packProc = Bun.spawn(["bun", "pm", "pack", "--destination", packOutDir], {
-      cwd: pkgDir,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const packCode = await packProc.exited;
-    const packOut = await new Response(packProc.stdout).text();
-    const packErr = await new Response(packProc.stderr).text();
-    if (packCode !== 0) {
-      throw new Error(`bun pm pack failed (exit=${packCode}):\n${packOut}\n${packErr}`);
+    const mainTgz = await packPackage(pkgDir, packOutDir);
+    const overrides: Record<string, string> = {};
+    for (const target of PLATFORM_TARGETS) {
+      const targetPkgDir = resolve(repoRoot, `packages/playweft-${target}`);
+      const tgz = await packPackage(targetPkgDir, packOutDir);
+      overrides[`@nocoo/playweft-${target}`] = `file:${tgz}`;
     }
-
-    const tgzName = readdirSync(packOutDir).find((f) => f.endsWith(".tgz"));
-    if (!tgzName) {
-      throw new Error(`No .tgz artifact found in ${packOutDir}`);
-    }
-    const tgzPath = join(packOutDir, tgzName);
 
     writeFileSync(
       join(consumerDir, "package.json"),
@@ -58,8 +73,9 @@ async function main() {
           private: true,
           type: "module",
           devDependencies: {
-            "@playwright/test": `file:${tgzPath}`,
+            "@playwright/test": `file:${mainTgz}`,
           },
+          overrides,
         },
         null,
         2,
@@ -75,6 +91,21 @@ async function main() {
     if (installCode !== 0) {
       const errText = await new Response(installProc.stderr).text();
       throw new Error(`Clean consumer bun install failed (exit=${installCode}):\n${errText}`);
+    }
+
+    if (existsSync(join(consumerDir, "node_modules/@playwright/test/native"))) {
+      throw new Error(
+        "Main @nocoo/playweft tarball must NOT bundle single-platform native/ binaries directly",
+      );
+    }
+    const hostNativeInstalled = join(
+      consumerDir,
+      `node_modules/@nocoo/playweft-${hostTarget}/native`,
+    );
+    if (!existsSync(hostNativeInstalled)) {
+      throw new Error(
+        `Expected optional platform binary package at ${hostNativeInstalled} after --ignore-scripts install`,
+      );
     }
 
     writeFileSync(
@@ -160,7 +191,7 @@ test("packed consumer browser smoke", async ({ page }) => {
     }
 
     console.log(
-      `✅ Verified packed tarball ${tgzName} in isolated consumer (${verOut}, daemon + ffi)`,
+      `✅ Verified packed tarball + optional platform package @nocoo/playweft-${hostTarget} in isolated consumer (${verOut}, --ignore-scripts, daemon + ffi)`,
     );
   } finally {
     const cliBin = join(consumerDir, "node_modules/.bin/playwright");

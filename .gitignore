@@ -4,6 +4,7 @@ dist/
 coverage/
 .playweft/
 packages/playweft/native/
+packages/playweft-*/native/
 *.tsbuildinfo
 *.dylib
 *.so
