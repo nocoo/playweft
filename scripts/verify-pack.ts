@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-const PLATFORM_TARGETS = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"] as const;
+const PLATFORM_TARGETS = ["darwin-arm64", "linux-x64"] as const;
 
 async function packPackage(pkgDir: string, destination: string): Promise<string> {
   const before = new Set(readdirSync(destination));
