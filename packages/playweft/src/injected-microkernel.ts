@@ -11,6 +11,77 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
 
   const observedRoots = new WeakSet();
   const domWakeListeners = new Set();
+  const NON_GEOMETRIC_CSS_PROPS = new Set([
+    "color",
+    "background-color",
+    "border-color",
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+    "border-block-start-color",
+    "border-block-end-color",
+    "border-inline-start-color",
+    "border-inline-end-color",
+    "outline-color",
+    "text-decoration-color",
+    "caret-color",
+    "column-rule-color",
+    "fill",
+    "stroke",
+    "stop-color",
+    "flood-color",
+    "lighting-color",
+    "opacity",
+    "box-shadow",
+    "text-shadow",
+    "accent-color",
+    "mix-blend-mode",
+    "background-position",
+    "background-position-x",
+    "background-position-y",
+  ]);
+  function isGeometricAnimation(anim) {
+    if (!anim) return false;
+    const st = anim.playState;
+    if (st !== "running" && st !== "pending") return false;
+    if (typeof anim.transitionProperty === "string" && anim.transitionProperty.length > 0) {
+      const tp = anim.transitionProperty.toLowerCase();
+      if (tp !== "all") {
+        return !NON_GEOMETRIC_CSS_PROPS.has(tp);
+      }
+    }
+    const eff = anim.effect;
+    if (!eff || typeof eff.getKeyframes !== "function") return true;
+    let kfs;
+    try {
+      kfs = eff.getKeyframes();
+    } catch {
+      return true;
+    }
+    if (!Array.isArray(kfs) || kfs.length === 0) return true;
+    let sawProp = false;
+    for (let i = 0; i < kfs.length; i++) {
+      const kf = kfs[i];
+      if (!kf || typeof kf !== "object") continue;
+      for (const key in kf) {
+        if (
+          key === "offset" ||
+          key === "computedOffset" ||
+          key === "easing" ||
+          key === "composite"
+        ) {
+          continue;
+        }
+        sawProp = true;
+        const prop = key.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+        if (!NON_GEOMETRIC_CSS_PROPS.has(prop)) {
+          return true;
+        }
+      }
+    }
+    return !sawProp;
+  }
   let wakeScheduled = false;
   let domMutationEpoch = 0;
   let cachedDocShadowRoots = null;
@@ -1198,8 +1269,7 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
       if (typeof document.getAnimations === "function") {
         const docAnims = document.getAnimations();
         for (let i = 0; i < docAnims.length; i++) {
-          const st = docAnims[i] && docAnims[i].playState;
-          if (st === "running" || st === "pending") return true;
+          if (isGeometricAnimation(docAnims[i])) return true;
         }
       }
       let cur = node;
@@ -1208,15 +1278,13 @@ const RAW_MICROKERNEL_SOURCE = `(() => {
         if (root && root !== document && typeof root.getAnimations === "function") {
           const shadowAnims = root.getAnimations();
           for (let i = 0; i < shadowAnims.length; i++) {
-            const st = shadowAnims[i] && shadowAnims[i].playState;
-            if (st === "running" || st === "pending") return true;
+            if (isGeometricAnimation(shadowAnims[i])) return true;
           }
         }
         if (typeof cur.getAnimations === "function") {
           const anims = cur.getAnimations();
           for (let i = 0; i < anims.length; i++) {
-            const st = anims[i] && anims[i].playState;
-            if (st === "running" || st === "pending") return true;
+            if (isGeometricAnimation(anims[i])) return true;
           }
         }
         cur = (root && root.host) || null;

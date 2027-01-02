@@ -57,6 +57,15 @@ pub struct CdpEvent {
     pub params: Value,
 }
 
+const PLAYWRIGHT_BROWSER_VERSION: &str = "1.66.1";
+
+fn resolved_playwright_browser_pkg() -> String {
+    match env::var("PLAYWEFT_PLAYWRIGHT_VERSION") {
+        Ok(ver) if !ver.trim().is_empty() => format!("playwright@{}", ver.trim()),
+        _ => format!("playwright@{PLAYWRIGHT_BROWSER_VERSION}"),
+    }
+}
+
 fn default_browsers_cache_dir() -> Option<PathBuf> {
     if let Ok(custom) = env::var("PLAYWRIGHT_BROWSERS_PATH")
         && !custom.is_empty()
@@ -163,8 +172,9 @@ pub fn resolve_headless_shell_binary() -> Result<PathBuf, CdpError> {
         return Ok(found);
     }
 
+    let pw_pkg = resolved_playwright_browser_pkg();
     let status = Command::new("bunx")
-        .args(["playwright@1.66.1", "install", "chromium-headless-shell"])
+        .args([pw_pkg.as_str(), "install", "chromium-headless-shell"])
         .env("PLAYWRIGHT_BROWSERS_PATH", &cache_dir)
         .status();
     let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };

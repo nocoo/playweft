@@ -1,5 +1,12 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { cpus, totalmem } from "node:os";
 import { dirname, extname, relative, resolve, sep } from "node:path";
 import type { Writable } from "node:stream";
@@ -931,6 +938,13 @@ async function startManagedWebServers(
           }
         }
         const spaFallback = ws.spaFallback !== false;
+        const maxCacheEntryBytes = 4 * 1024 * 1024;
+        const maxCacheTotalBytes = 64 * 1024 * 1024;
+        let cachedBytesTotal = 0;
+        const staticCache = new Map<
+          string,
+          { bytes: Uint8Array<ArrayBuffer>; contentType: string; mtimeMs: number; size: number }
+        >();
         const staticServer = Bun.serve({
           hostname: "127.0.0.1",
           port: targetPort ?? 0,
@@ -942,7 +956,12 @@ async function startManagedWebServers(
               });
             }
             const reqUrl = new URL(req.url);
-            const rawPath = decodeURIComponent(reqUrl.pathname);
+            let rawPath: string;
+            try {
+              rawPath = decodeURIComponent(reqUrl.pathname);
+            } catch {
+              return new Response("Bad Request", { status: 400 });
+            }
             const relPath = rawPath.replace(/^\/+/, "");
             let candidate = resolve(rootDir, relPath);
             if (candidate !== rootDir && !candidate.startsWith(rootDir + sep)) {
@@ -957,14 +976,62 @@ async function startManagedWebServers(
                 candidate = fallbackIndex;
               }
             }
-            if (!existsSync(candidate) || statSync(candidate).isDirectory()) {
+            if (!existsSync(candidate)) {
               return new Response("Not Found", { status: 404 });
             }
+            const st = statSync(candidate);
+            if (st.isDirectory()) {
+              return new Response("Not Found", { status: 404 });
+            }
+            const cached = staticCache.get(candidate);
+            if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+              if (req.method === "HEAD") {
+                return new Response(null, {
+                  status: 200,
+                  headers: { "cache-control": "no-store", "content-type": cached.contentType },
+                });
+              }
+              return new Response(cached.bytes, {
+                headers: { "cache-control": "no-store", "content-type": cached.contentType },
+              });
+            }
             const file = Bun.file(candidate);
+            const contentType = file.type;
             if (req.method === "HEAD") {
               return new Response(null, {
                 status: 200,
-                headers: { "cache-control": "no-store", "content-type": file.type },
+                headers: { "cache-control": "no-store", "content-type": contentType },
+              });
+            }
+            if (st.size <= maxCacheEntryBytes) {
+              if (cached) {
+                cachedBytesTotal -= cached.bytes.byteLength;
+                staticCache.delete(candidate);
+              }
+              const raw = readFileSync(candidate);
+              const bytes: Uint8Array<ArrayBuffer> = new Uint8Array(raw.byteLength);
+              bytes.set(raw);
+              while (
+                cachedBytesTotal + bytes.byteLength > maxCacheTotalBytes &&
+                staticCache.size > 0
+              ) {
+                const oldestKey = staticCache.keys().next().value;
+                if (oldestKey === undefined) break;
+                const oldest = staticCache.get(oldestKey);
+                staticCache.delete(oldestKey);
+                if (oldest) cachedBytesTotal -= oldest.bytes.byteLength;
+              }
+              if (cachedBytesTotal + bytes.byteLength <= maxCacheTotalBytes) {
+                staticCache.set(candidate, {
+                  bytes,
+                  contentType,
+                  mtimeMs: st.mtimeMs,
+                  size: st.size,
+                });
+                cachedBytesTotal += bytes.byteLength;
+              }
+              return new Response(bytes, {
+                headers: { "cache-control": "no-store", "content-type": contentType },
               });
             }
             return new Response(file, {
@@ -974,6 +1041,8 @@ async function startManagedWebServers(
         });
         disposers.push(async () => {
           staticServer.stop(true);
+          staticCache.clear();
+          cachedBytesTotal = 0;
         });
         continue;
       }
@@ -1028,6 +1097,7 @@ async function startManagedWebServers(
 
       if (probeUrl) {
         const deadline = Date.now() + (ws.timeout ?? 60_000);
+        let probeDelayMs = 10;
         while (true) {
           if (exitCode !== null) {
             throw new Error(`webServer '${ws.command}' exited early with code ${exitCode}`);
@@ -1038,10 +1108,12 @@ async function startManagedWebServers(
           } catch {
             // still booting
           }
-          if (Date.now() >= deadline) {
+          const rem = deadline - Date.now();
+          if (rem <= 0) {
             throw new Error(`webServer readiness timed out waiting for ${probeUrl}`);
           }
-          await Bun.sleep(100);
+          await Bun.sleep(Math.min(probeDelayMs, rem));
+          probeDelayMs = Math.min(100, probeDelayMs * 2);
         }
       }
     }
@@ -1195,15 +1267,22 @@ export async function runPlayweftSuite(cli: RunnerCliOptions = {}): Promise<RunS
       }
     }
 
+    let totalDiscoveredFiles = 0;
+    for (const files of discoveredFilesByProj.values()) {
+      totalDiscoveredFiles += files.length;
+    }
+
     const engineAndPrewarmPromise: Promise<void> = (async () => {
-      if (cli.listOnly || primaryProjects.length === 0) {
+      if (cli.listOnly || primaryProjects.length === 0 || totalDiscoveredFiles === 0) {
         return;
       }
       const loadMicrokernelSource = async () =>
         (await import("./injected-microkernel")).MICROKERNEL_SOURCE;
       const totalMemMb = Math.round(totalmem() / (1024 * 1024));
       const rendererLimit = Math.max(1, prelimCaps.globalCap);
-      const warmTarget = Math.min(rendererLimit, 6);
+      const warmTarget = fullyParallel
+        ? Math.min(rendererLimit, 6)
+        : Math.min(rendererLimit, Math.max(1, totalDiscoveredFiles), 6);
       if (requestedTransport === "daemon") {
         try {
           const daemonClient = await DaemonEngineClient.connectOrStart({

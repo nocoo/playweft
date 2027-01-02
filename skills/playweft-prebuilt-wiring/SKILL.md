@@ -47,7 +47,7 @@ Exact runtime guarantees and boundaries of `staticDir`:
 - **Methods**: Accepts `GET` and `HEAD` only; returns `405 Method Not Allowed` (`Allow: GET, HEAD`) for `POST`/`PUT`/`PATCH`/`DELETE` so missing API endpoints never falsely return `200 index.html`.
 - **SPA fallback**: When `spaFallback` is enabled (default `true`), extensionless missing `GET`/`HEAD` paths serve `<staticDir>/index.html`.
 - **Containment boundary**: Uses fast lexical path containment (`resolve(rootDir, relPath)` prefix check) suited for trusted local build output directories; do not point `staticDir` at directories containing untrusted symlinks.
-- **Caching**: Emits `Cache-Control: no-store` so freshly built bundles are never stale.
+- **Caching**: Emits `Cache-Control: no-store` to clients while serving immutable static files (`<= 4 MiB` per file, `<= 64 MiB` total) from an `mtime`/size-validated in-memory cache so parallel contexts avoid redundant disk reads without ever serving stale builds.
 
 ### Mode B: Prebuilt Full-Stack Server (Next.js Standalone Complete Assembly)
 

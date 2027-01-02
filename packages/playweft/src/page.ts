@@ -2328,16 +2328,22 @@ export class Page implements LocatorOwner {
   ): Promise<void> {
     const timeoutMs = options.timeout ?? this.defaultActionTimeoutMs;
     const deadline = timeoutMs > 0 ? performance.now() + timeoutMs : null;
+    let pollStep = 0;
     while (true) {
       if (this.closed) {
         throw new Error("TargetClosedError: Page closed while waiting for function");
       }
+      this.port.drainOnce();
       const val = await this.evaluate(pageFunction as any, arg);
       if (val) return;
       if (deadline !== null && performance.now() >= deadline) {
         throw new Error("page.waitForFunction timed out");
       }
-      await Bun.sleep(20);
+      const delayMs = pollStep === 0 ? 2 : pollStep === 1 ? 5 : pollStep === 2 ? 10 : 20;
+      pollStep += 1;
+      const waitMs =
+        deadline !== null ? Math.max(1, Math.min(delayMs, deadline - performance.now())) : delayMs;
+      await Bun.sleep(waitMs);
     }
   }
 

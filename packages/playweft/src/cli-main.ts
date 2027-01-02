@@ -18,22 +18,35 @@ function parseNonNegInt(raw: string, flag: string): number {
 }
 
 export function parseCliArgs(argv: string[]): {
-  command: "test" | "check-compat" | "audit" | "daemon" | "version" | "help";
+  command:
+    "test" | "install" | "install-deps" | "check-compat" | "audit" | "daemon" | "version" | "help";
   options: RunnerCliOptions;
   compatDir?: string;
   auditDir?: string;
   jsonOutput?: boolean;
   daemonAction?: "status" | "stop";
+  installBrowsers?: string[];
+  installWithDeps?: boolean;
+  installForce?: boolean;
+  installDryRun?: boolean;
+  installPrintPath?: boolean;
 } {
   const options: RunnerCliOptions = {
     fileFilters: [],
     projectsFilter: [],
   };
-  let command: "test" | "check-compat" | "audit" | "daemon" | "version" | "help" = "test";
+  let command:
+    "test" | "install" | "install-deps" | "check-compat" | "audit" | "daemon" | "version" | "help" =
+    "test";
   let compatDir: string | undefined;
   let auditDir: string | undefined;
   let jsonOutput = false;
   let daemonAction: "status" | "stop" | undefined;
+  const installBrowsers: string[] = [];
+  let installWithDeps = false;
+  let installForce = false;
+  let installDryRun = false;
+  let installPrintPath = false;
 
   let i = 0;
   while (i < argv.length) {
@@ -48,6 +61,43 @@ export function parseCliArgs(argv: string[]): {
       command = "test";
       i += 1;
       continue;
+    }
+    if ((arg === "install" || arg === "install-deps") && i === 0) {
+      command = arg;
+      i += 1;
+      while (i < argv.length) {
+        const sub = argv[i]!;
+        if (sub === "--with-deps") {
+          installWithDeps = true;
+        } else if (sub === "--force") {
+          installForce = true;
+        } else if (sub === "--dry-run") {
+          installDryRun = true;
+        } else if (sub === "--print-path") {
+          installPrintPath = true;
+        } else if (sub === "--json") {
+          jsonOutput = true;
+        } else if (sub === "--only-shell" || sub === "--no-shell") {
+          // Accepted for drop-in Playwright CLI flag compatibility.
+        } else if (sub === "--help" || sub === "-h") {
+          return { command: "help", options };
+        } else if (sub.startsWith("-")) {
+          throw new Error(`Unknown CLI option '${sub}' for ${command}`);
+        } else {
+          installBrowsers.push(sub);
+        }
+        i += 1;
+      }
+      return {
+        command,
+        options,
+        jsonOutput,
+        installBrowsers,
+        installWithDeps,
+        installForce,
+        installDryRun,
+        installPrintPath,
+      };
     }
     if (arg === "daemon" && i === 0) {
       command = "daemon";
@@ -258,10 +308,54 @@ export async function runCliMain(argv: string[] = process.argv.slice(2)): Promis
   if (parsed.command === "help") {
     console.log(
       "Usage: playweft [test] [--config <file>] [--project <name>] [--workers <n|adaptive>] [--reporter <line|ai|jsonl>] [--shard <i>/<n>] [--grep <re>] [--pass-with-no-tests] [--no-daemon] [--isolate-workers] [--list]\n" +
+        "       playweft install [browsers...] [--with-deps] [--force] [--dry-run] [--print-path] [--json]\n" +
+        "       playweft install-deps [browsers...] [--dry-run] [--json]\n" +
         "       playweft daemon [status|stop]\n" +
         "       playweft audit [dir] [--json]\n" +
         "       playweft check-compat [dir] [--json]",
     );
+    return;
+  }
+  if (parsed.command === "install" || parsed.command === "install-deps") {
+    const { executeBrowserInstall } = await import("./browser-install");
+    const res = executeBrowserInstall({
+      mode: parsed.command,
+      browsers: parsed.installBrowsers,
+      withDeps: parsed.installWithDeps,
+      force: parsed.installForce,
+      dryRun: parsed.installDryRun,
+    });
+    if (parsed.jsonOutput) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (parsed.installPrintPath) {
+      if (res.executablePath) {
+        console.log(res.executablePath);
+      }
+    } else {
+      if (res.skippedNonChromium.length > 0) {
+        console.log(
+          `playweft: skipping non-Chromium target(s) (${res.skippedNonChromium.join(", ")}); use 'playweft check-compat' for Safari/Edge checks.`,
+        );
+      }
+      if (res.action === "cached") {
+        console.log(
+          `playweft: using cached chromium-headless-shell (rev ${res.cached?.revision ?? "explicit"}) at ${res.executablePath}`,
+        );
+      } else if (res.action === "noop") {
+        console.log(
+          `playweft: no OS browser dependencies required on ${process.platform} (cache: ${res.cacheDir})`,
+        );
+      } else if (parsed.installDryRun) {
+        console.log(
+          `playweft: dry-run (${res.action}): PLAYWRIGHT_BROWSERS_PATH=${res.cacheDir} ${res.command?.join(" ") ?? ""}`,
+        );
+      } else if (res.exitCode === 0 && res.executablePath) {
+        console.log(`playweft: ready chromium-headless-shell at ${res.executablePath}`);
+      }
+    }
+    if (res.exitCode !== 0) {
+      process.exit(res.exitCode);
+    }
     return;
   }
   if (parsed.command === "daemon") {

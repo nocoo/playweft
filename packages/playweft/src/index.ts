@@ -1,5 +1,18 @@
 export const PLAYWEFT_VERSION = "0.2.0";
 export {
+  type BrowserInstallOptions,
+  type BrowserInstallPlan,
+  type BrowserInstallResult,
+  type CachedBrowserInfo,
+  executeBrowserInstall,
+  findCachedHeadlessShell,
+  normalizeInstallTargets,
+  PLAYWRIGHT_BROWSER_VERSION,
+  planBrowserInstall,
+  resolveBrowsersCacheDir,
+  resolvePlaywrightBrowserVersion,
+} from "./browser-install";
+export {
   type CompatFinding,
   scanDirectoryCompat,
   scanSourceForSafariEdgeIssues,

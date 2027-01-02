@@ -32,14 +32,15 @@ Alias `@playwright/test` to `@nocoo/playweft` in `package.json` so existing `imp
 }
 ```
 
-Install dependencies and confirm discovery matches the Chromium baseline:
+Install dependencies, ensure the cached `chromium-headless-shell` binary is aligned, and confirm discovery matches the Chromium baseline:
 
 ```bash
 bun install
+bunx playwright install chromium
 bunx playwright test --list
 ```
 
-Playweft's `cli.js` automatically re-execs under `bun` when invoked through `node`, and resolves `chromium_headless_shell` from `PLAYWRIGHT_BROWSERS_PATH` or the standard Playwright browser cache.
+Playweft's `cli.js` automatically re-execs under `bun` when invoked through `node`. Both `playweft install` / `install-deps` and runtime browser discovery honor standard `PLAYWRIGHT_BROWSERS_PATH` cache directories, map `chromium` requests to the lightweight `chromium-headless-shell` binary, and short-circuit immediately when a cached revision is already present.
 
 ## 3. Minimal Config Alignment & Strict Per-Test Parity
 
